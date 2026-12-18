@@ -15,6 +15,7 @@ import com.music.spotui.stream.ProviderBridge
 import android.net.Uri
 import android.os.Looper
 import android.os.SystemClock
+import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
@@ -30,7 +31,6 @@ import com.music.spotui.di.SpotifyShuffleMode
 import com.music.spotui.di.SpotifyWebPlayer
 import com.music.spotui.lyrics.SessionQueue
 import com.music.spotui.lyrics.SpicyNotification
-import com.music.spotui.stream.ProtectedSpotify
 
 /**
  * A [SimpleBasePlayer] that mirrors the hidden Spotify web player into a media
@@ -45,6 +45,8 @@ class WebMediaPlayer(
     looper: Looper,
     private val currentSongState: CurrentSongState,
     private val onAdvance: (Boolean) -> Unit,
+    private val artworkProvider: () -> ByteArray? = { null },
+    private val onSkipToRow: ((Int) -> Unit)? = null,
 ) : SimpleBasePlayer(looper) {
 
     private var lastBatteryRefreshAtMs = 0L
@@ -67,18 +69,25 @@ class WebMediaPlayer(
             .setArtist(artist)
             .apply {
                 normalizeSessionArtworkUri(cover)?.let(::setArtworkUri)
+                artworkProvider()?.let { bytes ->
+                    setArtworkData(bytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+                }
                 currentSongState.album.value.takeIf { it.isNotBlank() }?.let(::setAlbumTitle)
             }
             .build()
 
-        val durationMs = SpotifyWebPlayer.durationMs
-        val positionMs = SpotifyWebPlayer.positionMs.coerceAtLeast(0L)
         val queue = currentSongState.queue.value
         val currentIndex = webQueueCurrentIndex(
             queue,
             songId,
             currentSongState.songIndex.value,
         )
+        val catalogDurationMs = queue.getOrNull(currentIndex)?.durationMs ?: 0
+        val durationMs = resolveSessionDurationMs(
+            if (SpotifyWebPlayer.durationMs > 0L) SpotifyWebPlayer.durationMs else C.TIME_UNSET,
+            catalogDurationMs,
+        ).takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+        val positionMs = SpotifyWebPlayer.positionMs.coerceAtLeast(0L)
         val windowStart = SessionQueue.start(queue, currentIndex)
         val window = SessionQueue.window(queue, windowStart)
         val windowCurrentIndex = currentIndex - windowStart
@@ -130,25 +139,16 @@ class WebMediaPlayer(
             }
         }
 
-        val commands = Player.Commands.Builder()
-            .addAll(
-                Player.COMMAND_PLAY_PAUSE,
-                Player.COMMAND_GET_CURRENT_MEDIA_ITEM,
-                Player.COMMAND_GET_TIMELINE,
-                Player.COMMAND_GET_METADATA,
-                Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM,
-                Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
-                Player.COMMAND_SEEK_TO_PREVIOUS,
-                Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM,
-                Player.COMMAND_SEEK_TO_NEXT,
-                Player.COMMAND_SET_SPEED_AND_PITCH,
-                Player.COMMAND_SET_SHUFFLE_MODE,
-                Player.COMMAND_SET_VOLUME,
-            )
-            .build()
+        val commands = webMediaPlayerCommands()
 
         return State.Builder()
             .setAvailableCommands(commands)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(C.USAGE_MEDIA)
+                    .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+                    .build(),
+            )
             .setPlaybackState(Player.STATE_READY)
             .setPlayWhenReady(
                 ProviderBridge.current().notificationPlaying(SpotifyWebPlayer.isAudible),
@@ -189,8 +189,29 @@ class WebMediaPlayer(
             Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
             -> onAdvance(true)
 
-            else -> if (positionMs >= 0 && !ProtectedSpotify.seekTo(positionMs)) {
-                SpotifyWebPlayer.seekTo(positionMs)
+            Player.COMMAND_SEEK_TO_MEDIA_ITEM -> {
+                val queue = currentSongState.queue.value
+                val currentIndex = webQueueCurrentIndex(
+                    queue,
+                    currentSongState.songId.value,
+                    currentSongState.songIndex.value,
+                )
+                val windowStart = SessionQueue.start(queue, currentIndex)
+                val targetSong = SessionQueue.window(queue, windowStart).getOrNull(mediaItemIndex)
+                // The chosen window row is passed on as its queue row, so another occurrence of
+                // the playing song is a jump to that row, not a seek.
+                val targetRow = windowStart + mediaItemIndex
+                if (targetSong != null && targetRow != currentIndex) {
+                    onSkipToRow?.invoke(targetRow)
+                } else if (positionMs >= 0) {
+                    SongPlayer.seekWebSession(positionMs)
+                }
+            }
+
+            // A remote output takes the seek first, then a Direct attempt that owns the song,
+            // then the web player (see SongPlayer.seekWebSession).
+            else -> if (positionMs >= 0) {
+                SongPlayer.seekWebSession(positionMs)
             }
         }
         return Futures.immediateVoidFuture()
@@ -198,9 +219,9 @@ class WebMediaPlayer(
 
     /**
      * Pushes the current web state to the session, at most once a second unless
-     * the song, title, queue, playing state or duration changed.
+     * the song, title, queue, playing state, duration or [force] changed.
      */
-    fun refresh() {
+    fun refresh(force: Boolean = false) {
         val now = SystemClock.elapsedRealtime()
         val playing = ProviderBridge.current().notificationPlaying(SpotifyWebPlayer.isAudible)
         val songId = currentSongState.songId.value
@@ -208,7 +229,8 @@ class WebMediaPlayer(
         val cover = currentSongState.coverUri.value
         val queue = currentSongState.queue.value
         val durationMs = SpotifyWebPlayer.durationMs
-        if (lastBatteryTitle == title &&
+        if (!force &&
+            lastBatteryTitle == title &&
             lastBatteryCover == cover &&
             lastBatterySongId == songId &&
             lastBatteryPlaying == playing &&
@@ -228,6 +250,31 @@ class WebMediaPlayer(
         invalidateState()
     }
 }
+
+/** Commands advertised by [WebMediaPlayer] to system, watch, car and lock-screen controllers. */
+internal fun webMediaPlayerCommands(): Player.Commands =
+    Player.Commands.Builder()
+        .addAll(
+            Player.COMMAND_PLAY_PAUSE,
+            Player.COMMAND_GET_CURRENT_MEDIA_ITEM,
+            Player.COMMAND_GET_TIMELINE,
+            Player.COMMAND_GET_METADATA,
+            Player.COMMAND_GET_AUDIO_ATTRIBUTES,
+            Player.COMMAND_GET_VOLUME,
+            Player.COMMAND_SEEK_TO_DEFAULT_POSITION,
+            Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM,
+            Player.COMMAND_SEEK_TO_PREVIOUS,
+            Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM,
+            Player.COMMAND_SEEK_TO_NEXT,
+            Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
+            Player.COMMAND_SEEK_TO_MEDIA_ITEM,
+            Player.COMMAND_SEEK_BACK,
+            Player.COMMAND_SEEK_FORWARD,
+            Player.COMMAND_SET_SPEED_AND_PITCH,
+            Player.COMMAND_SET_SHUFFLE_MODE,
+            Player.COMMAND_SET_VOLUME,
+        )
+        .build()
 
 /** Stable media id for a song at a position in the exposed queue window. */
 internal fun webQueueItemUid(index: Int, song: SongsModel): String =

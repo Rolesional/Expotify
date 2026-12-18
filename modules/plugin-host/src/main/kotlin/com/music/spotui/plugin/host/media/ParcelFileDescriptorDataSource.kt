@@ -34,6 +34,11 @@ import java.nio.ByteBuffer
  * With [growing] set, the seekable file is still being written by the extension. Its final size is
  * [declaredLengthBytes]; a read past the bytes written so far waits until the file grows, and
  * fails after [stallTimeoutMs] without growth.
+ *
+ * [producerLease] keeps the extension bound while it still produces bytes. It is released when the
+ * producer is done (the end of a pipe, or a growing file that reached its declared length), when a
+ * growing file stops growing, and when a pipe source is closed, because a pipe cannot be opened
+ * again.
  */
 @OptIn(UnstableApi::class)
 class ParcelFileDescriptorDataSource(
@@ -43,6 +48,7 @@ class ParcelFileDescriptorDataSource(
     private val closeFdOnClose: Boolean = true,
     private val growing: Boolean = false,
     private val stallTimeoutMs: Long = DEFAULT_STALL_TIMEOUT_MS,
+    private val producerLease: ProducerLease? = null,
 ) : BaseDataSource(/* isNetwork = */ false) {
 
     private var uri: Uri? = null
@@ -51,6 +57,8 @@ class ParcelFileDescriptorDataSource(
     private var bytesRemaining: Long = C.LENGTH_UNSET.toLong()
     private var readPosition: Long = 0L
     private var opened: Boolean = false
+    /** Monotonic time (ms) at which a growing file was last checked for completion. */
+    private var completionCheckedMs: Long = 0L
 
     override fun open(dataSpec: DataSpec): Long {
         uri = dataSpec.uri
@@ -100,6 +108,7 @@ class ParcelFileDescriptorDataSource(
                     -1L
                 }
                 val progressive = growing && declaredLengthBytes > 0L
+                if (progressive && channelSize >= declaredLengthBytes) producerLease?.release()
                 val limit = if (progressive) declaredLengthBytes else channelSize
                 if (limit >= 0L && dataSpec.position > limit) {
                     throw DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE)
@@ -163,9 +172,16 @@ class ParcelFileDescriptorDataSource(
         }
 
         if (bytesRead == -1) {
+            // The writer closed its end of the pipe, so the extension has finished this stream.
+            if (!seekable) producerLease?.release()
             return C.RESULT_END_OF_INPUT
         }
         readPosition += bytesRead
+        // Bytes at the declared end can only be read once the extension has written all of them,
+        // so the hold ends here without waiting for the next throttled size check.
+        if (seekable && growing && declaredLengthBytes > 0L && readPosition >= declaredLengthBytes) {
+            producerLease?.release()
+        }
 
         if (bytesRemaining != C.LENGTH_UNSET.toLong()) {
             bytesRemaining -= bytesRead.toLong()
@@ -185,7 +201,10 @@ class ParcelFileDescriptorDataSource(
         while (true) {
             // Duplicated descriptors share the underlying file offset, so reads are positional.
             val read = channel.read(ByteBuffer.wrap(buffer, offset, length), readPosition)
-            if (read > 0) return read
+            if (read > 0) {
+                checkCompletion(channel)
+                return read
+            }
             val waiting = growing && declaredLengthBytes > 0L && readPosition < declaredLengthBytes
             if (!waiting) return if (read == 0) 0 else -1
             val size = runCatching { channel.size() }.getOrDefault(-1L)
@@ -194,6 +213,9 @@ class ParcelFileDescriptorDataSource(
                 lastSize = size
                 lastGrowthMs = now
             } else if (now - lastGrowthMs >= stallTimeoutMs) {
+                // The extension stopped writing; the hold ends with the failed read, and the
+                // ordinary idle window applies to the extension from now on.
+                producerLease?.release()
                 throw DataSourceException(
                     IOException("Progressive stream stopped growing at $size of $declaredLengthBytes bytes"),
                     PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
@@ -208,10 +230,38 @@ class ParcelFileDescriptorDataSource(
         }
     }
 
+    /**
+     * Releases [producerLease] once a growing file has reached its declared length. The size is
+     * read at most once a second, so reads from a complete stretch of the file stay cheap.
+     */
+    private fun checkCompletion(channel: java.nio.channels.FileChannel) {
+        val lease = producerLease ?: return
+        if (!growing || declaredLengthBytes <= 0L || lease.isReleased) return
+        val now = System.nanoTime() / 1_000_000L
+        if (completionCheckedMs != 0L && now - completionCheckedMs < COMPLETION_CHECK_MS) return
+        completionCheckedMs = now
+        val size = runCatching { channel.size() }.getOrDefault(-1L)
+        if (size >= declaredLengthBytes) lease.release()
+    }
+
+    /**
+     * Checks a growing file's size once more before the reader goes away. A file that completed
+     * within the last throttled check would otherwise keep the extension bound until the bridge
+     * closes the whole stream or the hold reaches its time limit.
+     */
+    private fun releaseIfComplete() {
+        val lease = producerLease ?: return
+        if (!seekable || !growing || declaredLengthBytes <= 0L || lease.isReleased) return
+        val stream = inputStream ?: return
+        val size = runCatching { stream.channel.size() }.getOrDefault(-1L)
+        if (size >= declaredLengthBytes) lease.release()
+    }
+
     override fun getUri(): Uri? = uri
 
     override fun close() {
         uri = null
+        releaseIfComplete()
         try {
             inputStream?.close()
         } catch (io: IOException) {
@@ -230,6 +280,8 @@ class ParcelFileDescriptorDataSource(
                 } catch (_: IOException) {
                 }
             }
+            // A pipe cannot be read again after it is closed, so the producer is no longer needed.
+            if (!seekable) producerLease?.release()
             if (opened) {
                 opened = false
                 transferEnded()
@@ -256,11 +308,13 @@ class ParcelFileDescriptorDataSource(
             } catch (_: IOException) {
             }
         }
+        if (!seekable) producerLease?.release()
     }
 
     private companion object {
         const val DEFAULT_STALL_TIMEOUT_MS: Long = 15_000L
         const val GROWTH_POLL_MS: Long = 15L
+        const val COMPLETION_CHECK_MS: Long = 1_000L
     }
 }
 
@@ -275,6 +329,7 @@ class ParcelFileDescriptorDataSourceFactory(
     private val declaredLengthBytes: Long = C.LENGTH_UNSET.toLong(),
     private val closeFdOnClose: Boolean = true,
     private val growing: Boolean = false,
+    private val producerLease: ProducerLease? = null,
 ) : DataSource.Factory {
 
     override fun createDataSource(): DataSource = ParcelFileDescriptorDataSource(
@@ -283,5 +338,6 @@ class ParcelFileDescriptorDataSourceFactory(
         declaredLengthBytes = declaredLengthBytes,
         closeFdOnClose = closeFdOnClose,
         growing = growing,
+        producerLease = producerLease,
     )
 }

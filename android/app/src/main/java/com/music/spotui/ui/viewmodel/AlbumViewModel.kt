@@ -15,6 +15,7 @@ import androidx.compose.runtime.State
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.music.spotui.data.api.Response
+import com.music.spotui.data.entity.AlbumDetails
 import com.music.spotui.data.entity.AlbumsModel
 import com.music.spotui.data.entity.SongsModel
 import com.music.spotui.di.CurrentSongState
@@ -46,12 +47,16 @@ class AlbumViewModel @Inject constructor(
     private val _songs: MutableStateFlow<Response<List<SongsModel>>> = MutableStateFlow(Response.Loading())
     val songs: StateFlow<Response<List<SongsModel>>> = _songs
 
+    private val _details: MutableStateFlow<AlbumDetails?> = MutableStateFlow(null)
+    /** The release date, label and copyright lines of the album shown; null until they load. */
+    val details: StateFlow<AlbumDetails?> = _details
+
     private val _albums: MutableStateFlow<Response<List<AlbumsModel>>> = MutableStateFlow(Response.Loading())
     val albums: StateFlow<Response<List<AlbumsModel>>> = _albums
 
     val queue: State<List<SongsModel>> get() = currentSongState.queue
 
-    fun updateQueue(songs: List<SongsModel>) = currentSongState.updateQueue(songs)
+    fun updateQueue(songs: List<SongsModel>) = currentSongState.replaceQueueByUser(songs)
 
     fun startShuffled(songs: List<SongsModel>) = currentSongState.startShuffled(songs)
 
@@ -77,8 +82,18 @@ class AlbumViewModel @Inject constructor(
         val key = "$name|$artist"
         if (albumKey == key) return
         albumKey = key
+        _details.value = null
         viewModelScope.launch(Dispatchers.IO) {
-            repository.provideAlbumSongs(name, artist).collect { _songs.value = it }
+            repository.provideAlbumPage(name, artist).collect { response ->
+                _songs.value = when (response) {
+                    is Response.Success -> {
+                        _details.value = response.data.details
+                        Response.Success(response.data.songs)
+                    }
+                    is Response.Error -> Response.Error(response.error)
+                    is Response.Loading -> Response.Loading()
+                }
+            }
         }
     }
 

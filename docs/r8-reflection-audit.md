@@ -1,6 +1,6 @@
 # R8 and lookups by member name
 
-Much of the app reaches its own classes, and some library classes, by member name: `PlaybackReflect`, `DeskKit`, `DjReflect`, `Refl` and plain `getMethod`/`getField` calls. The Gradle release build shrinks with R8 (`-dontobfuscate`, so names are kept but code is still optimized). R8 sees no direct caller for a member that only these lookups use, so it inlines it into its other callers and removes it. The lookup then fails at run time, usually inside a `catch (Throwable ignored)`, and the feature quietly stops working.
+Much of the app reaches its own classes, and some library classes, by member name: `PlaybackReflect`, `DjReflect`, `Refl` and plain `getMethod`/`getField` calls. The Gradle release build shrinks with R8 (`-dontobfuscate`, so names are kept but code is still optimized). R8 sees no direct caller for a member that only these lookups use, so it inlines it into its other callers and removes it. The lookup then fails at run time, usually inside a `catch (Throwable ignored)`, and the feature quietly stops working.
 
 ## Audit tool
 
@@ -32,6 +32,10 @@ Phone test build `2563b73d…` had these broken lookups:
 | `MusicFolder` | `FeedSnapshotCache.getLastSaveError` | Snapshot save error report |
 | `PlaybackButtons` | `ImmutableIntArray.toArray` | Media notification button order and icons (logged "spotify layout unavailable") |
 | `SeekStyle` | `SliderState.isDragging$material3_release` | Imported seek bar skins while dragging |
-| Desk shell, `DjReflect` | `Response$Success.getData`, `Api.getFollowedArtists`, `Api.getSongs`, `SpotifySync.createPlaylistWithTrack`, `LibraryScreeenKt.openLibraryItem`, `SpicyLyrics.build` and others | Desktop shell panels and AI DJ data reads |
+| `DjReflect` | `Response$Success.getData`, `Api.getFollowedArtists`, `Api.getSongs`, `SpotifySync.createPlaylistWithTrack`, `LibraryScreeenKt.openLibraryItem`, `SpicyLyrics.build` and others | AI DJ data reads |
 
-Fixes: the offline snapshot loader is now direct Kotlin in `Api.offlineFlow`/`Api.offlineValue` (the reflective `PlaybackOfflineLibrary.flow` and `PlaybackOfflineValue` were removed), `PlaybackButtons.rebuild` calls `ImmutableIntArray.toArray` directly, and `proguard-rules.pro` keeps the remaining target classes. After the fix the audit reports only `LikedSongsScreenKt.LikedSongsScreen$lambda$36$lambda$35` (called by `DeskPlaylistTools`), which the current Kotlin sources do not produce even before shrinking; that desktop shell hook was already stale.
+Fixes: the offline snapshot loader is now direct Kotlin in `Api.offlineFlow`/`Api.offlineValue` (the reflective `PlaybackOfflineLibrary.flow` and `PlaybackOfflineValue` were removed), `PlaybackButtons.rebuild` calls `ImmutableIntArray.toArray` directly, and `proguard-rules.pro` keeps the remaining target classes. After the fix the audit reports only `LikedSongsScreenKt.LikedSongsScreen$lambda$36$lambda$35` (called by the desktop shell, which was removed on 2026-12-14), which the Kotlin sources did not produce even before shrinking.
+
+## 2026-12-16: Rhino runtime
+
+The audit tool checks app classes only, so it did not see this. Rhino, the JavaScript engine that runs Orpheon extensions, loads parts of its own runtime by class name: `VMBridge` picks `org.mozilla.javascript.jdk18.VMBridge_jdk18`, `Context` loads `regexp.RegExpImpl`, and `ScriptRuntime` creates the typed arrays, `ImporterTopLevel`, `JavaAdapter` and `NativeContinuation` through `LazilyLoadedCtor`. R8 had removed `VMBridge_jdk18`, so `Context.enter()` failed with `ExceptionInInitializerError: Failed to create VMBridge instance` and every Orpheon extension (Lossless FLAC, FLAC Bridge Multi) reported that it had no audio-source hook in release builds. `proguard-rules.pro` now keeps the interpreted Rhino runtime and leaves the bytecode compiler, E4X, CommonJS, the tools and the debugger to R8. `OrpheonEngine.ensureLoaded` also catches a failed `enter()` and stores it as the extension's load error, so the extension reports "could not start: …" instead of a missing hook.

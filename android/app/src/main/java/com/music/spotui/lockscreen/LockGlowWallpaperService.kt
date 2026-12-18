@@ -382,7 +382,8 @@ class LockGlowWallpaperService : WallpaperService() {
         }
 
         private fun motionAllowed(): Boolean = runCatching {
-            !(getSystemService(Context.POWER_SERVICE) as PowerManager).isPowerSaveMode
+            !(getSystemService(Context.POWER_SERVICE) as PowerManager).isPowerSaveMode &&
+                !com.music.spotui.cache.ThermalGuard.still(this@LockGlowWallpaperService)
         }.getOrDefault(true)
 
         private fun drawPicture(canvas: Canvas) {

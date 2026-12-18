@@ -86,8 +86,7 @@ fun TvSignInScreen(onSignedIn: () -> Unit, onBack: () -> Unit) {
             delay(700L)
             val spDc = spotifyCookie("sp_dc")
             if (!spDc.isNullOrBlank()) {
-                SpotifySession.setSpDc(context, spDc)
-                SpotifySession.setSpKey(context, spotifyCookie("sp_key").orEmpty())
+                SpotifySession.setSession(context, spDc, spotifyCookie("sp_key").orEmpty())
                 webView?.stopLoading()
                 signedIn()
                 return@LaunchedEffect
@@ -202,16 +201,21 @@ private fun spotifyCookie(name: String): String? {
 /**
  * Removes the signed-in Spotify session from this device: the stored session values and every
  * cookie and web storage entry the sign-in pages left, so the next sign-in asks for the account.
+ * Clearing the session drops its access token and retires the account data held in memory, and
+ * the signed-out login's offline catalog and queued like changes are removed
+ * ([SpotifySession.logOut]); nothing of a later session is cleared, so a sign-in that starts
+ * meanwhile keeps its token. [expected] is the account the screen showed when Log out was
+ * chosen: when the session was replaced or signed in again since, nothing is cleared and null
+ * is returned (H37). Returns the login that was retired, an empty string when nobody was signed
+ * in, or null when the Log out was not made.
  */
-fun tvSignOut(context: android.content.Context) {
-    SpotifySession.setSpDc(context, "")
-    SpotifySession.setSpKey(context, "")
+internal fun tvSignOut(context: android.content.Context, expected: com.music.spotui.data.api.Api.HomeCache.Scope? = null): String? {
+    val owner = SpotifySession.logOut(context, "", expected) ?: return null
     runCatching {
         CookieManager.getInstance().removeAllCookies(null)
         CookieManager.getInstance().flush()
         WebStorage.getInstance().deleteAllData()
     }
-    runCatching { com.music.spotui.data.api.SpotifyTokenProvider.invalidateReadToken() }
-    com.metrolist.spotify.Spotify.accessToken = null
     com.music.spotui.tvsync.PhoneStreamClient.clear()
+    return owner
 }

@@ -13,15 +13,8 @@ package com.music.spotui.stream;
 
 import android.content.Context;
 import android.content.SharedPreferences;
-import android.content.res.ColorStateList;
-import android.graphics.drawable.GradientDrawable;
-import android.graphics.drawable.RippleDrawable;
-import android.view.Gravity;
-import android.view.HapticFeedbackConstants;
 import android.view.View;
-import android.widget.ImageView;
 import android.widget.LinearLayout;
-import android.widget.TextView;
 import java.lang.reflect.Constructor;
 import java.time.LocalTime;
 import java.util.ArrayList;
@@ -154,11 +147,9 @@ public final class HomeLayout {
         host.open(PAGE, parent, () -> {
             LinearLayout content = host.content();
             SharedPreferences p = prefs(c);
-            SoundSettings.hero(c, content, SoundIcons.HOME, "Make Home yours", "Pick what shows on Home and in which order. Changes appear when you go back to Home.");
-            SoundSettings.switchRow(c, content, SoundIcons.SPARK, "Home greeting", "A short greeting based on your local time", p.getBoolean(GREETING, true), (button, on) -> p.edit().putBoolean(GREETING, on).apply());
-            SoundSettings.group(c, content, "Shortcut tiles");
+            SoundSettings.switchRow(c, content, SoundIcons.SPARK, "Home greeting", "", p.getBoolean(GREETING, true), (button, on) -> p.edit().putBoolean(GREETING, on).apply());
             boolean gridOn = p.getBoolean("grid", true);
-            SoundSettings.switchRow(c, content, SoundIcons.GRID, "Show shortcut tiles", p.getBoolean("grid_seen", true) ? "The quick-access grid at the top of Home" : "Appears when Spotify sends a shortcut grid", gridOn, (b, on) -> {
+            SoundSettings.switchRow(c, content, SoundIcons.GRID, "Show shortcut tiles", p.getBoolean("grid_seen", true) ? "" : "Appears when Spotify sends a shortcut grid", gridOn, (b, on) -> {
                 p.edit().putBoolean("grid", on).apply(); changed(); rerender(c, host, parent);
             });
             if (gridOn) {
@@ -171,21 +162,17 @@ public final class HomeLayout {
             SoundSettings.group(c, content, "Sections");
             List<String> seen = read(p, "seen");
             if (seen.isEmpty()) {
-                SoundSettings.hint(c, content, "Open Home once so Spotishit can see your sections, then come back here.");
+                SoundSettings.hint(c, content, "Open Home once, then come back here.");
                 return;
             }
             List<String> order = arrange(seen, read(p, "order"));
             Set<String> hidden = new HashSet<>(read(p, "hidden"));
-            int visible = 0;
-            for (String t : order) if (!hidden.contains(t)) visible++;
-            SoundSettings.hint(c, content, visible + " of " + order.size() + " sections showing. Use the arrows to move a section, and the eye to hide it.");
             for (int i = 0; i < order.size(); i++) row(c, content, host, parent, order, hidden, i);
-            SoundSettings.group(c, content, "Start fresh");
-            SoundSettings.navRow(c, content, SoundIcons.RESET, "Reset Home layout", "Spotify's order, every section and 8 tiles", () ->
+            SoundSettings.hint(c, content, "New sections appear in their usual place.");
+            SettingsKit.action(SettingsKit.group(content), null, "Reset Home layout", SettingsKit.DANGER, () ->
                     SoundSettings.confirm(c, "Reset Home layout?", "Home goes back to Spotify's own order with every section showing.", "Reset", () -> {
                         p.edit().clear().putString("seen", new JSONArray(seen).toString()).putBoolean("grid_seen", p.getBoolean("grid_seen", true)).apply(); changed(); page(c, host, parent);
                     }));
-            SoundSettings.hint(c, content, "New sections Spotify adds appear in their usual place.");
         });
     }
 
@@ -193,41 +180,14 @@ public final class HomeLayout {
         String t = order.get(index);
         boolean off = hidden.contains(t);
         SharedPreferences p = prefs(c);
-        LinearLayout row = new LinearLayout(c); row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(SoundSettings.dp(c, 12), SoundSettings.dp(c, 6), SoundSettings.dp(c, 8), SoundSettings.dp(c, 6));
-        row.setMinimumHeight(SoundSettings.dp(c, 64));
-        TextView number = SoundSettings.label(c, String.valueOf(index + 1), 13, 1, off ? SoundSettings.muted() : SoundSettings.ink(SoundSettings.brand()));
-        number.setGravity(Gravity.CENTER);
-        GradientDrawable badge = new GradientDrawable(); badge.setShape(GradientDrawable.OVAL); badge.setColor(off ? SoundSettings.raised() : SoundSettings.brand());
-        number.setBackground(badge);
-        LinearLayout.LayoutParams np = new LinearLayout.LayoutParams(SoundSettings.dp(c, 28), SoundSettings.dp(c, 28)); np.leftMargin = SoundSettings.dp(c, 8); np.rightMargin = SoundSettings.dp(c, 14);
-        row.addView(number, np);
-        LinearLayout labels = SoundSettings.labels(c, t, off ? "Hidden from Home" : "Showing", null);
-        labels.setAlpha(off ? 0.55f : 1f);
-        row.addView(labels, new LinearLayout.LayoutParams(0, -2, 1));
-        row.addView(button(c, SoundIcons.UP, "Move " + t + " up", index > 0, () -> move(c, host, parent, order, index, -1)), size(c));
-        row.addView(button(c, SoundIcons.DOWN, "Move " + t + " down", index < order.size() - 1, () -> move(c, host, parent, order, index, 1)), size(c));
-        row.addView(button(c, off ? SoundIcons.EYE_OFF : SoundIcons.EYE, (off ? "Show " : "Hide ") + t, true, () -> {
-            Set<String> next = new HashSet<>(read(p, "hidden"));
-            if (off) next.remove(t); else next.add(t);
-            SharedPreferences.Editor e = p.edit(); write(e, "hidden", new ArrayList<>(next)); e.apply(); changed(); rerender(c, host, parent);
-        }), size(c));
-        Lang.describe(row, t + (off ? ", hidden" : ", showing") + ", position " + (index + 1));
-        content.addView(row, new LinearLayout.LayoutParams(-1, -2));
-    }
-
-    private static LinearLayout.LayoutParams size(Context c) { return new LinearLayout.LayoutParams(SoundSettings.dp(c, 44), SoundSettings.dp(c, 44)); }
-
-    private static View button(Context c, int kind, String description, boolean enabled, Runnable action) {
-        ImageView view = SoundSettings.icon(c, kind, SoundSettings.text(), 22);
-        GradientDrawable mask = new GradientDrawable(); mask.setShape(GradientDrawable.OVAL); mask.setColor(-1);
-        view.setBackground(new RippleDrawable(ColorStateList.valueOf(0x24ffffff), null, mask));
-        view.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
-        Lang.describe(view, description);
-        view.setEnabled(enabled); view.setAlpha(enabled ? 1f : 0.25f);
-        view.setFocusable(enabled); view.setClickable(enabled);
-        if (enabled) view.setOnClickListener(v -> { v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK); action.run(); });
-        return view;
+        TuneUi.orderRow(c, content, -1, t, off ? "Hidden" : "", index + 1, off, index > 0, index < order.size() - 1,
+                () -> move(c, host, parent, order, index, -1),
+                () -> move(c, host, parent, order, index, 1),
+                () -> {
+                    Set<String> next = new HashSet<>(read(p, "hidden"));
+                    if (off) next.remove(t); else next.add(t);
+                    SharedPreferences.Editor e = p.edit(); write(e, "hidden", new ArrayList<>(next)); e.apply(); changed(); rerender(c, host, parent);
+                });
     }
 
     private static void move(Context c, SoundSettings.Host host, String parent, List<String> order, int index, int step) {

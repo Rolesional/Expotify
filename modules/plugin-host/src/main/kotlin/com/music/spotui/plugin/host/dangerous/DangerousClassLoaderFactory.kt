@@ -63,5 +63,22 @@ class AndroidDangerousClassLoaderFactory(
     }
 
     internal fun createPathClassLoader(apkPaths: String, nativeLibraryDir: String?): PathClassLoader =
-        PathClassLoader(apkPaths, nativeLibraryDir, hostClassLoader)
+        PathClassLoader(apkPaths, nativeLibraryDir, HostParentClassLoader(hostClassLoader))
+}
+
+/**
+ * Parent of a Dangerous Mode plugin's class loader: every class resolves through the host's class
+ * loader, except kotlinx.coroutines. The host's copy of that library is reduced by R8 to what the
+ * host itself calls, so a plugin that bundles the library loads its own complete copy instead.
+ * No plugin API type uses kotlinx.coroutines, so host and plugin still share every contract type.
+ */
+internal class HostParentClassLoader(private val host: ClassLoader) : ClassLoader(host) {
+    override fun loadClass(name: String, resolve: Boolean): Class<*> {
+        if (name.startsWith(PLUGIN_OWN_PREFIX)) throw ClassNotFoundException(name)
+        return host.loadClass(name)
+    }
+
+    private companion object {
+        const val PLUGIN_OWN_PREFIX = "kotlinx.coroutines."
+    }
 }

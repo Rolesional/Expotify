@@ -11,18 +11,24 @@
 package com.music.spotui.cache
 
 import android.content.Context
+import android.util.JsonReader
+import android.util.JsonToken
 import android.util.JsonWriter
 import android.util.Log
 import com.music.spotui.data.entity.SongsModel
+import java.io.BufferedReader
 import java.io.BufferedWriter
+import java.io.EOFException
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
+import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import org.json.JSONArray
-import org.json.JSONObject
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Decayed scores ("frecency"): a value that grows with each event and halves every half-life.
@@ -65,6 +71,8 @@ object ListeningSignals {
     internal val CONTEXT_HALF_LIFE = 10 * DAY
 
     private const val MAX_TRACKS = 8000
+    /** Songs are trimmed back to [MAX_TRACKS] only once this many are known, so trimming is rare. */
+    private const val TRIM_TRACKS_AT = MAX_TRACKS + MAX_TRACKS / 10
     private const val MAX_CONTEXTS = 400
     private const val MAX_CONTEXT_TRACKS = 600
     private const val MAX_TRACK_CONTEXTS = 6
@@ -106,8 +114,32 @@ object ListeningSignals {
     private var lastPlayTrack: String? = null
 
     private var file: File? = null
-    private val loaded = AtomicBoolean(false)
+    private val started = AtomicBoolean(false)
     private val dirty = AtomicBoolean(false)
+
+    /**
+     * True while the stored history still has to be read into memory: from process start until
+     * it was read (or found absent or damaged), and again after a read error. Every write reads
+     * it first (see [save]), so neither an early write nor a passing storage error replaces the
+     * stored history. [clear] sets it to false, because the stored history is then meant to go.
+     * Changed under [lock] or [ioLock].
+     */
+    @Volatile
+    private var loadPending = true
+
+    /** Serialises every read and write of the history file, so a write never runs while it is read. */
+    private val ioLock = Any()
+
+    /** Changes each time the history is cleared; see [historyEpoch]. */
+    private val epoch = AtomicLong()
+
+    /** Opens the stored history for reading; tests replace it to cause read errors. */
+    @Volatile
+    internal var openForRead: (File) -> java.io.InputStream = { target -> java.nio.file.Files.newInputStream(target.toPath()) }
+
+    /** Runs after the songs were written to the temporary file; tests use it to stop a write part-way. */
+    @Volatile
+    internal var afterTracksWritten: (() -> Unit)? = null
     private val saver = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "spotishit-cache-signals").apply { isDaemon = true }
     }
@@ -120,16 +152,77 @@ object ListeningSignals {
     private var affinitySnapshot: Map<String, Double> = emptyMap()
     @Volatile
     private var snapshotAt = 0L
+    /** Set while a snapshot refresh is queued, so many stale reads queue only one. */
+    private val refreshQueued = AtomicBoolean(false)
+    /** Number of snapshot refreshes run in this process, for diagnostics and tests. */
+    internal val snapshotRefreshes = AtomicInteger()
 
     /** Loads the stored history. Safe to call more than once; later calls do nothing. */
     fun initialize(context: Context) {
-        if (!loaded.compareAndSet(false, true)) return
+        if (!started.compareAndSet(false, true)) return
         val app = context.applicationContext ?: context
         val target = File(app.filesDir, FILE_NAME)
-        file = target
-        runCatching { load(target) }.onFailure { Log.w(TAG, "listening history not loaded: ${it.message}") }
-        refreshSnapshot(System.currentTimeMillis())
+        // The file is named and read under the I/O lock, so a write cannot start in between.
+        synchronized(ioLock) {
+            file = target
+            readStored(target)
+        }
     }
+
+    /**
+     * A count that changes each time the history is cleared. Work that was scheduled before a
+     * clear compares it to tell whether its events still belong to the current history.
+     */
+    fun historyEpoch(): Long = epoch.get()
+
+    /**
+     * Reads the stored history into memory while it is still pending (see [loadPending]).
+     * Returns true when nothing was pending, or the file was read, was absent or was damaged (a
+     * damaged file is set aside as `.corrupt` and the history starts empty), and false after a
+     * read or access error, in which case [loadPending] stays set. A [clear] while the file is
+     * read wins: the read entries are not added (see [load]).
+     */
+    private fun readStored(target: File): Boolean = synchronized(ioLock) { readStoredLocked(target) }
+
+    /** The part of [readStored] that runs under [ioLock]. */
+    private fun readStoredLocked(target: File): Boolean {
+        val startEpoch: Long
+        synchronized(lock) {
+            if (!loadPending) return true
+            startEpoch = epoch.get()
+        }
+        return try {
+            load(target, startEpoch)
+            loadPending = false
+            refreshSnapshot(System.currentTimeMillis())
+            true
+        } catch (damaged: DamagedHistory) {
+            Log.w(TAG, "listening history damaged, set aside: ${damaged.message}")
+            setAside(target)
+            loadPending = false
+            true
+        } catch (error: IOException) {
+            Log.w(TAG, "listening history not read: ${error.message}")
+            false
+        } catch (denied: SecurityException) {
+            Log.w(TAG, "listening history not readable: ${denied.message}")
+            false
+        }
+    }
+
+    private fun setAside(target: File) {
+        val aside = File(target.parentFile, "$FILE_NAME.corrupt")
+        runCatching {
+            java.nio.file.Files.move(
+                target.toPath(),
+                aside.toPath(),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+            )
+        }.onFailure { Log.w(TAG, "damaged listening history not moved: ${it.message}") }
+    }
+
+    /** A history file whose content cannot be parsed. */
+    private class DamagedHistory(message: String?, cause: Throwable?) : Exception(message, cause)
 
     // ------------------------------------------------------------------------------------
     // Events
@@ -138,19 +231,50 @@ object ListeningSignals {
     /** Remembers the metadata of [songs] that have a Spotify track id. */
     fun remember(songs: List<SongsModel>) {
         if (songs.isEmpty()) return
-        var changed = false
+        var changed: Boolean
         synchronized(lock) {
-            for (song in songs) {
-                val id = song.spotifyTrackId.takeIf { it.length == 22 } ?: continue
-                val track = tracks.getOrPut(id) { Track() }
-                val known = track.song
-                if (known == null || known.title != song.title || known.url != song.url || (known.durationMs <= 0 && song.durationMs > 0)) {
-                    track.song = song.copy(addedAt = null)
-                    changed = true
-                }
-            }
+            changed = rememberLocked(songs)
+            if (changed) trimTracksIfNeededLocked(System.currentTimeMillis())
         }
         if (changed) markDirty()
+    }
+
+    /** Stores the metadata of [songs] without trimming; returns true when anything changed. */
+    private fun rememberLocked(songs: List<SongsModel>): Boolean {
+        var changed = false
+        for (song in songs) {
+            val id = song.spotifyTrackId.takeIf { it.length == 22 } ?: continue
+            val track = tracks.getOrPut(id) { Track() }
+            val known = track.song
+            if (known == null || known.title != song.title || known.url != song.url || (known.durationMs <= 0 && song.durationMs > 0)) {
+                track.song = if (song.addedAt == null) song else song.copy(addedAt = null)
+                changed = true
+            }
+        }
+        return changed
+    }
+
+    /**
+     * Remembers the metadata of [songs] and records that [contextId] was opened showing them,
+     * as one change. The history is trimmed only after the visit has been recorded, so songs
+     * that the visit makes relevant keep their metadata. Returns the context's visit score
+     * from before this visit (see [contextVisits]).
+     */
+    fun rememberContextOpened(contextId: String, songs: List<SongsModel>, nowMs: Long = System.currentTimeMillis()): Double {
+        val ids = songs.mapNotNull { it.spotifyTrackId.takeIf { id -> id.length == 22 } }
+        val before: Double
+        var changed: Boolean
+        synchronized(lock) {
+            before = contexts[contextId]?.let { Decay.at(it.visitScore, it.visitAt, nowMs, CONTEXT_HALF_LIFE) } ?: 0.0
+            changed = rememberLocked(songs)
+            if (contextId.isNotBlank()) {
+                noteContextLocked(contextId, ids, nowMs)
+                changed = true
+            }
+            if (changed) trimLocked(nowMs)
+        }
+        if (changed) markDirty()
+        return before
     }
 
     /** The remembered metadata of the song with Spotify id [trackId], or null. */
@@ -162,35 +286,41 @@ object ListeningSignals {
      */
     fun noteContextOpened(contextId: String, trackIds: List<String>, nowMs: Long = System.currentTimeMillis()) {
         if (contextId.isBlank()) return
-        val ids = trackIds.filter { it.isNotBlank() }.distinct().take(MAX_CONTEXT_TRACKS)
         synchronized(lock) {
-            val ctx = contexts.getOrPut(contextId) { Ctx() }
-            // Re-opening within ten minutes is the same visit (for example returning from Now Playing).
-            if (nowMs - ctx.lastVisit > 10 * 60_000L) {
-                ctx.visitScore = Decay.at(ctx.visitScore, ctx.visitAt, nowMs, CONTEXT_HALF_LIFE) + 1.0
-                ctx.visitAt = nowMs
-            }
-            ctx.lastVisit = nowMs
-            if (ids.isNotEmpty()) ctx.tracks = ids
-            lastContextOpened.remove(contextId)
-            lastContextOpened.addFirst(contextId)
-            while (lastContextOpened.size > 8) lastContextOpened.removeLast()
-            for (id in ids) {
-                val track = tracks.getOrPut(id) { Track() }
-                if (track.contexts.firstOrNull() != contextId) {
-                    track.contexts.remove(contextId)
-                    track.contexts.add(0, contextId)
-                    while (track.contexts.size > MAX_TRACK_CONTEXTS) track.contexts.removeAt(track.contexts.size - 1)
-                }
-            }
+            noteContextLocked(contextId, trackIds, nowMs)
             trimLocked(nowMs)
         }
         markDirty()
     }
 
+    /** Records a visit of [contextId] showing [trackIds], without trimming. */
+    private fun noteContextLocked(contextId: String, trackIds: List<String>, nowMs: Long) {
+        val ids = trackIds.filter { it.isNotBlank() }.distinct().take(MAX_CONTEXT_TRACKS)
+        val ctx = contexts.getOrPut(contextId) { Ctx() }
+        // Re-opening within ten minutes is the same visit (for example returning from Now Playing).
+        if (nowMs - ctx.lastVisit > 10 * 60_000L) {
+            ctx.visitScore = Decay.at(ctx.visitScore, ctx.visitAt, nowMs, CONTEXT_HALF_LIFE) + 1.0
+            ctx.visitAt = nowMs
+        }
+        ctx.lastVisit = nowMs
+        if (ids.isNotEmpty()) ctx.tracks = ids
+        lastContextOpened.remove(contextId)
+        lastContextOpened.addFirst(contextId)
+        while (lastContextOpened.size > 8) lastContextOpened.removeLast()
+        for (id in ids) {
+            val track = tracks.getOrPut(id) { Track() }
+            if (track.contexts.firstOrNull() != contextId) {
+                track.contexts.remove(contextId)
+                track.contexts.add(0, contextId)
+                while (track.contexts.size > MAX_TRACK_CONTEXTS) track.contexts.removeAt(track.contexts.size - 1)
+            }
+        }
+    }
+
     /** Records that [trackIds] were on screen. Repeated sightings within 10 minutes count once. */
     fun noteSeen(trackIds: List<String>, nowMs: Long = System.currentTimeMillis()) {
         if (trackIds.isEmpty()) return
+        var changed = false
         synchronized(lock) {
             for (id in trackIds) {
                 if (id.isBlank()) continue
@@ -199,9 +329,12 @@ object ListeningSignals {
                 track.seenScore = Decay.at(track.seenScore, track.seenAt, nowMs, SEEN_HALF_LIFE) + 1.0
                 track.seenAt = nowMs
                 track.lastSeen = nowMs
+                changed = true
             }
+            if (changed) trimTracksIfNeededLocked(nowMs)
         }
-        markDirty()
+        // Sightings within the last ten minutes change nothing and need no save.
+        if (changed) markDirty()
     }
 
     /** Records that [trackId] started playing, attributed to the most recent context holding it. */
@@ -224,6 +357,7 @@ object ListeningSignals {
             }
             lastPlayContext = ctxId
             lastPlayTrack = trackId
+            trimTracksIfNeededLocked(nowMs)
         }
         markDirty()
     }
@@ -278,24 +412,90 @@ object ListeningSignals {
     /** [affinity] from a snapshot at most a minute old, without locking. For the cache evictor. */
     fun affinityFast(trackId: String): Double {
         val now = System.currentTimeMillis()
-        if (now - snapshotAt > 60_000L) saver.execute { refreshSnapshot(System.currentTimeMillis()) }
+        // The evictor reads every cached song in one pass; a stale snapshot queues one refresh,
+        // not one per song.
+        if (now - snapshotAt > 60_000L && refreshQueued.compareAndSet(false, true)) {
+            runCatching {
+                saver.execute {
+                    refreshQueued.set(false)
+                    if (System.currentTimeMillis() - snapshotAt > 60_000L) refreshSnapshot(System.currentTimeMillis())
+                }
+            }.onFailure { refreshQueued.set(false) }
+        }
         return affinitySnapshot[trackId] ?: 0.0
     }
 
     private fun affinityLocked(trackId: String, nowMs: Long): Double {
         val track = tracks[trackId] ?: return 0.0
-        return AffinityModel.score(
-            playScore = Decay.at(track.playScore, track.playAt, nowMs, PLAY_HALF_LIFE),
-            seenScore = Decay.at(track.seenScore, track.seenAt, nowMs, SEEN_HALF_LIFE),
-            sinceLastPlayMs = if (track.lastPlayed > 0L) nowMs - track.lastPlayed else -1L,
-            plays = track.plays,
-            skips = track.skips,
-            contextWeight = track.contexts.maxOfOrNull { ctxId ->
+        return scoreLocked(
+            track,
+            nowMs,
+            track.contexts.maxOfOrNull { ctxId ->
                 val ctx = contexts[ctxId] ?: return@maxOfOrNull 0.0
                 val index = ctx.tracks.indexOf(trackId)
                 contextWeightLocked(ctx, nowMs) * AffinityModel.positionFactor(index)
             } ?: 0.0,
         )
+    }
+
+    private fun scoreLocked(track: Track, nowMs: Long, contextWeight: Double): Double = AffinityModel.score(
+        playScore = Decay.at(track.playScore, track.playAt, nowMs, PLAY_HALF_LIFE),
+        seenScore = Decay.at(track.seenScore, track.seenAt, nowMs, SEEN_HALF_LIFE),
+        sinceLastPlayMs = if (track.lastPlayed > 0L) nowMs - track.lastPlayed else -1L,
+        plays = track.plays,
+        skips = track.skips,
+        contextWeight = contextWeight,
+    )
+
+    /** Where a song was found in the contexts it lists, while [scoresLocked] runs. */
+    private class Placement {
+        var best = 0.0
+        var mask = 0
+    }
+
+    /**
+     * The affinity of every known song at [nowMs], equal to [affinityLocked] for each song, with
+     * songs scoring zero left out. It walks each context's song list once instead of searching
+     * every list a song belongs to for every song.
+     */
+    internal fun scoresLocked(nowMs: Long): HashMap<String, Double> {
+        val weights = HashMap<String, Double>(contexts.size * 2 + 16)
+        for ((id, ctx) in contexts) weights[id] = contextWeightLocked(ctx, nowMs)
+        val placements = HashMap<String, Placement>(tracks.size + tracks.size / 3 + 16)
+        for ((ctxId, ctx) in contexts) {
+            val weight = weights.getValue(ctxId)
+            var index = 0
+            for (trackId in ctx.tracks) {
+                val position = index++
+                val track = tracks[trackId] ?: continue
+                val slot = track.contexts.indexOf(ctxId)
+                if (slot < 0 || slot >= 31) continue
+                val placement = placements.getOrPut(trackId) { Placement() }
+                val bit = 1 shl slot
+                // Only the first occurrence counts, as with indexOf.
+                if (placement.mask and bit != 0) continue
+                placement.mask = placement.mask or bit
+                placement.best = maxOf(placement.best, weight * AffinityModel.positionFactor(position))
+            }
+        }
+        val out = HashMap<String, Double>(tracks.size + tracks.size / 3 + 16)
+        for ((id, track) in tracks) {
+            val value = if (track.contexts.size >= 31) {
+                affinityLocked(id, nowMs)
+            } else {
+                val placement = placements[id]
+                var contextWeight = placement?.best ?: 0.0
+                for (ctxId in track.contexts) {
+                    val weight = weights[ctxId] ?: continue
+                    val first = track.contexts.indexOf(ctxId)
+                    val listed = placement != null && placement.mask and (1 shl first) != 0
+                    if (!listed) contextWeight = maxOf(contextWeight, weight * AffinityModel.positionFactor(-1))
+                }
+                scoreLocked(track, nowMs, contextWeight)
+            }
+            if (value > 0.0) out[id] = value
+        }
+        return out
     }
 
     private fun contextWeightLocked(ctx: Ctx, nowMs: Long): Double =
@@ -332,6 +532,8 @@ object ListeningSignals {
      */
     fun predictions(limit: Int, nowMs: Long = System.currentTimeMillis()): List<Prediction> = synchronized(lock) {
         val out = LinkedHashMap<String, Prediction>()
+        val scores = scoresLocked(nowMs)
+        fun affinityOf(id: String): Double = scores[id] ?: 0.0
         fun offer(id: String, score: Double, reason: String) {
             if (score <= 0.0) return
             val existing = out[id]
@@ -344,7 +546,7 @@ object ListeningSignals {
             val index = lastCtx.tracks.indexOf(lastTrack)
             if (index >= 0) {
                 lastCtx.tracks.drop(index + 1).take(8).forEachIndexed { offset, id ->
-                    offer(id, 6.0 / (1 + offset) + affinityLocked(id, nowMs), "continue")
+                    offer(id, 6.0 / (1 + offset) + affinityOf(id), "continue")
                 }
             }
         }
@@ -356,12 +558,12 @@ object ListeningSignals {
             .take(6)
             .forEach { (entry, weight) ->
                 entry.value.tracks.take(12).forEachIndexed { index, id ->
-                    offer(id, weight * AffinityModel.positionFactor(index) + affinityLocked(id, nowMs) * 0.5, "context")
+                    offer(id, weight * AffinityModel.positionFactor(index) + affinityOf(id) * 0.5, "context")
                 }
             }
         // Songs with the highest play scores.
-        tracks.entries
-            .map { it.key to affinityLocked(it.key, nowMs) }
+        scores.entries
+            .map { it.key to it.value }
             .filter { it.second > 0.5 }
             .sortedByDescending { it.second }
             .take(limit)
@@ -372,13 +574,20 @@ object ListeningSignals {
     /** Clears the whole history. Used by "Clear playback cache" with the history option. */
     fun clear() {
         synchronized(lock) {
+            // The stored history is meant to go, so an unread file no longer needs to be kept,
+            // and a read in progress does not add its entries (see [readStored]).
+            loadPending = false
+            epoch.incrementAndGet()
             tracks.clear()
             contexts.clear()
             lastContextOpened.clear()
             lastPlayContext = null
             lastPlayTrack = null
+            // Inside the lock, so a refresh that computed scores before the clear cannot
+            // publish them afterwards (see [refreshSnapshot]).
+            affinitySnapshot = emptyMap()
+            snapshotAt = 0L
         }
-        affinitySnapshot = emptyMap()
         markDirty()
     }
 
@@ -390,16 +599,13 @@ object ListeningSignals {
     // ------------------------------------------------------------------------------------
 
     private fun refreshSnapshot(nowMs: Long) {
-        val snapshot = synchronized(lock) {
-            val map = HashMap<String, Double>(tracks.size + (tracks.size / 3) + 16)
-            for (id in tracks.keys) {
-                val value = affinityLocked(id, nowMs)
-                if (value > 0.0) map[id] = value
-            }
-            map
+        // The scores and the time they were computed for are published under the same lock as
+        // the calculation, so a [clear] in between cannot be undone by older scores.
+        synchronized(lock) {
+            affinitySnapshot = scoresLocked(nowMs)
+            snapshotAt = nowMs
         }
-        affinitySnapshot = snapshot
-        snapshotAt = nowMs
+        snapshotRefreshes.incrementAndGet()
     }
 
     /** Removes the least relevant songs and contexts once the history grows past its limits. */
@@ -409,10 +615,19 @@ object ListeningSignals {
                 .take(contexts.size - MAX_CONTEXTS).map { it.key }
             drop.forEach { contexts.remove(it) }
         }
-        if (tracks.size > MAX_TRACKS) {
-            val drop = tracks.keys.sortedBy { affinityLocked(it, nowMs) }.take(tracks.size - MAX_TRACKS)
-            drop.forEach { tracks.remove(it) }
-        }
+        trimTracksIfNeededLocked(nowMs)
+    }
+
+    /**
+     * Once more than [TRIM_TRACKS_AT] songs are known, removes the lowest-affinity songs until
+     * [MAX_TRACKS] remain. Every event that can add a song calls this, so the history stays
+     * bounded however it grows; the margin keeps the sort from running on every new song.
+     */
+    private fun trimTracksIfNeededLocked(nowMs: Long) {
+        if (tracks.size <= TRIM_TRACKS_AT) return
+        val scores = scoresLocked(nowMs)
+        val drop = tracks.keys.sortedBy { scores[it] ?: 0.0 }.take(tracks.size - MAX_TRACKS)
+        drop.forEach { tracks.remove(it) }
     }
 
     /**
@@ -421,19 +636,43 @@ object ListeningSignals {
      */
     private const val SAVE_DELAY_SECONDS = 20L
 
+    /** Writes that fail are tried again this many times in total, with a growing delay. */
+    private const val SAVE_ATTEMPTS = 3
+
     private fun markDirty() {
         if (!dirty.compareAndSet(false, true)) return
+        scheduleSave(SAVE_DELAY_SECONDS, attempt = 0)
+    }
+
+    private fun scheduleSave(delaySeconds: Long, attempt: Int) {
         runCatching {
             saver.schedule({
                 dirty.set(false)
                 refreshSnapshot(System.currentTimeMillis())
-                runCatching { save() }.onFailure { Log.w(TAG, "listening history not saved: ${it.message}") }
-            }, SAVE_DELAY_SECONDS, TimeUnit.SECONDS)
+                runCatching { save() }.onFailure {
+                    Log.w(TAG, "listening history not saved (attempt ${attempt + 1} of $SAVE_ATTEMPTS): ${it.message}")
+                    // The history stays in memory; it is written again later, unless a newer
+                    // change has already scheduled a write.
+                    if (attempt + 1 < SAVE_ATTEMPTS && dirty.compareAndSet(false, true)) {
+                        scheduleSave(SAVE_DELAY_SECONDS shl (attempt + 1), attempt + 1)
+                    }
+                }
+            }, delaySeconds, TimeUnit.SECONDS)
         }.onFailure { dirty.set(false) }
     }
 
-    private fun save() {
-        val target = file ?: return
+    private fun save(target: File? = file) {
+        if (target == null) return
+        synchronized(ioLock) { saveLocked(target) }
+    }
+
+    /** The part of [save] that runs under [ioLock]. */
+    private fun saveLocked(target: File) {
+        // A history that was not read yet, or could not be read, is read first and merged, so
+        // this write does not replace it with only the songs recorded since start-up.
+        if (!readStored(target)) {
+            throw IOException("stored listening history could not be read; it is kept as it is")
+        }
         val tmp = File(target.parentFile, "$FILE_NAME.tmp")
         val savedTracks: Map<String, Track>
         val savedContexts: Map<String, Ctx>
@@ -447,7 +686,33 @@ object ListeningSignals {
             savedLastContext = lastPlayContext
             savedLastTrack = lastPlayTrack
         }
-        JsonWriter(BufferedWriter(OutputStreamWriter(FileOutputStream(tmp), Charsets.UTF_8), 16 * 1024)).use { writer ->
+        // Any failure before the new file is in place removes the temporary copy, so a failed
+        // write leaves neither a partly written history nor a stray temporary file.
+        try {
+            writeHistory(tmp, savedTracks, savedContexts, recentContexts, savedLastContext, savedLastTrack)
+            // The previous file is replaced in one step; when that fails, it is kept as it was.
+            java.nio.file.Files.move(
+                tmp.toPath(),
+                target.toPath(),
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+            )
+        } catch (error: Throwable) {
+            tmp.delete()
+            throw error
+        }
+    }
+
+    private fun writeHistory(
+        tmp: File,
+        savedTracks: Map<String, Track>,
+        savedContexts: Map<String, Ctx>,
+        recentContexts: List<String>,
+        savedLastContext: String?,
+        savedLastTrack: String?,
+    ) {
+        val out = FileOutputStream(tmp)
+        JsonWriter(BufferedWriter(OutputStreamWriter(out, Charsets.UTF_8), 16 * 1024)).use { writer ->
             writer.beginObject()
             writer.name("v").value(1)
             writer.name("tracks").beginArray()
@@ -473,6 +738,7 @@ object ListeningSignals {
                 writer.endObject()
             }
             writer.endArray()
+            afterTracksWritten?.invoke()
             writer.name("contexts").beginArray()
             for ((id, c) in savedContexts) {
                 writer.beginObject()
@@ -495,10 +761,9 @@ object ListeningSignals {
             savedLastContext?.let { writer.name("lastCtx").value(it) }
             savedLastTrack?.let { writer.name("lastTrack").value(it) }
             writer.endObject()
-        }
-        if (!tmp.renameTo(target)) {
-            tmp.copyTo(target, overwrite = true)
-            tmp.delete()
+            // The new file is on the storage before it replaces the previous one.
+            writer.flush()
+            out.fd.sync()
         }
     }
 
@@ -517,62 +782,272 @@ object ListeningSignals {
         writer.endObject()
     }
 
-    private fun songFromJson(spotifyId: String, o: JSONObject): SongsModel? {
-        val url = o.optString("u").takeIf { it.isNotBlank() } ?: return null
-        return SongsModel(
-            id = o.optInt("id", -1),
-            title = o.optString("t"),
-            album = o.optString("al"),
-            singer = o.optString("a"),
-            coverUri = o.optString("c"),
+    /**
+     * Reads the history file with a streaming reader, so loading does not build a JSON tree of
+     * every remembered song. The file is read completely before any state changes. A file that
+     * cannot be parsed raises [DamagedHistory]; a read or access error raises [IOException] or
+     * [SecurityException]; only a file that is confirmed absent counts as an empty history.
+     * Values recorded in memory before the file was read are kept over the stored ones. The
+     * entries are added only while the history was not cleared since [startEpoch] was read, and
+     * the history is then trimmed to its limits as after any other change.
+     */
+    private fun load(target: File, startEpoch: Long) {
+        val loadedTracks = HashMap<String, Track>()
+        val loadedContexts = HashMap<String, Ctx>()
+        val recent = ArrayList<String>()
+        var lastCtx = ""
+        var lastTrack = ""
+        val stream = try {
+            openForRead(target)
+        } catch (absent: java.nio.file.NoSuchFileException) {
+            return
+        }
+        try {
+            JsonReader(BufferedReader(InputStreamReader(stream, Charsets.UTF_8), 16 * 1024)).use { reader ->
+                reader.beginObject()
+                while (reader.hasNext()) {
+                    when (reader.nextName()) {
+                        "tracks" -> reader.array { readTrack(reader)?.let { (id, track) -> loadedTracks[id] = track } }
+                        "contexts" -> reader.array { readContext(reader)?.let { (id, ctx) -> loadedContexts[id] = ctx } }
+                        "recent" -> reader.array { reader.text().takeIf { it.isNotBlank() }?.let(recent::add) }
+                        "lastCtx" -> lastCtx = reader.text()
+                        "lastTrack" -> lastTrack = reader.text()
+                        else -> reader.skipValue()
+                    }
+                }
+                reader.endObject()
+            }
+        } catch (malformed: android.util.MalformedJsonException) {
+            throw DamagedHistory(malformed.message, malformed)
+        } catch (truncated: EOFException) {
+            throw DamagedHistory(truncated.message, truncated)
+        } catch (structure: IllegalStateException) {
+            throw DamagedHistory(structure.message, structure)
+        } catch (number: NumberFormatException) {
+            throw DamagedHistory(number.message, number)
+        }
+        synchronized(lock) {
+            if (epoch.get() != startEpoch) {
+                Log.i(TAG, "listening history was cleared while it was read; the read entries are dropped")
+                return
+            }
+            loadedTracks.forEach { (id, track) -> tracks.putIfAbsent(id, track) }
+            loadedContexts.forEach { (id, ctx) -> contexts.putIfAbsent(id, ctx) }
+            if (lastContextOpened.isEmpty()) recent.forEach(lastContextOpened::addLast)
+            if (lastPlayContext == null) lastPlayContext = lastCtx.takeIf { it.isNotBlank() }
+            if (lastPlayTrack == null) lastPlayTrack = lastTrack.takeIf { it.isNotBlank() }
+            trimLocked(System.currentTimeMillis())
+        }
+        Log.i(TAG, "listening history loaded: ${loadedTracks.size} songs, ${loadedContexts.size} contexts")
+    }
+
+    private fun readTrack(reader: JsonReader): Pair<String, Track>? {
+        if (reader.peek() != JsonToken.BEGIN_OBJECT) {
+            reader.skipValue()
+            return null
+        }
+        var id = ""
+        val track = Track()
+        var song: JsonSong? = null
+        reader.beginObject()
+        while (reader.hasNext()) {
+            when (reader.nextName()) {
+                "i" -> id = reader.text()
+                "ps" -> track.playScore = reader.double(0.0)
+                "pa" -> track.playAt = reader.long(0L)
+                "ss" -> track.seenScore = reader.double(0.0)
+                "sa" -> track.seenAt = reader.long(0L)
+                "n" -> track.plays = reader.long(0L).toInt()
+                "c" -> track.completes = reader.long(0L).toInt()
+                "k" -> track.skips = reader.long(0L).toInt()
+                "lp" -> track.lastPlayed = reader.long(0L)
+                "ls" -> track.lastSeen = reader.long(0L)
+                "x" -> reader.array { reader.text().takeIf { it.isNotBlank() }?.let(track.contexts::add) }
+                "m" -> song = readSong(reader)
+                else -> reader.skipValue()
+            }
+        }
+        reader.endObject()
+        if (id.isBlank()) return null
+        track.song = song?.toSong(id)
+        return id to track
+    }
+
+    private fun readContext(reader: JsonReader): Pair<String, Ctx>? {
+        if (reader.peek() != JsonToken.BEGIN_OBJECT) {
+            reader.skipValue()
+            return null
+        }
+        var id = ""
+        val ctx = Ctx()
+        val ids = ArrayList<String>()
+        reader.beginObject()
+        while (reader.hasNext()) {
+            when (reader.nextName()) {
+                "i" -> id = reader.text()
+                "vs" -> ctx.visitScore = reader.double(0.0)
+                "va" -> ctx.visitAt = reader.long(0L)
+                "ps" -> ctx.playScore = reader.double(0.0)
+                "pa" -> ctx.playAt = reader.long(0L)
+                "lv" -> ctx.lastVisit = reader.long(0L)
+                "lp" -> ctx.lastPlay = reader.long(0L)
+                "t" -> reader.array { reader.text().takeIf { it.isNotBlank() }?.let(ids::add) }
+                else -> reader.skipValue()
+            }
+        }
+        reader.endObject()
+        if (id.isBlank()) return null
+        ctx.tracks = ids
+        return id to ctx
+    }
+
+    /** Song metadata as stored under "m"; a song without a url is not restored. */
+    private class JsonSong(
+        val id: Int,
+        val title: String,
+        val album: String,
+        val singer: String,
+        val cover: String,
+        val url: String,
+        val explicit: Boolean,
+        val durationMs: Int,
+    ) {
+        fun toSong(spotifyId: String): SongsModel? = if (url.isBlank()) null else SongsModel(
+            id = id,
+            title = title,
+            album = album,
+            singer = singer,
+            coverUri = cover,
             url = url,
             spotifyTrackId = spotifyId,
-            explicit = o.optBoolean("e", false),
-            durationMs = o.optInt("d", 0),
+            explicit = explicit,
+            durationMs = durationMs,
         )
     }
 
-    private fun load(target: File) {
-        if (!target.isFile) return
-        val root = JSONObject(target.readText())
-        synchronized(lock) {
-            root.optJSONArray("tracks")?.let { arr ->
-                for (i in 0 until arr.length()) {
-                    val o = arr.optJSONObject(i) ?: continue
-                    val id = o.optString("i").takeIf { it.isNotBlank() } ?: continue
-                    val ctxs = ArrayList<String>()
-                    o.optJSONArray("x")?.let { x -> for (j in 0 until x.length()) x.optString(j).takeIf { it.isNotBlank() }?.let(ctxs::add) }
-                    tracks[id] = Track(
-                        playScore = o.optDouble("ps", 0.0), playAt = o.optLong("pa"),
-                        seenScore = o.optDouble("ss", 0.0), seenAt = o.optLong("sa"),
-                        plays = o.optInt("n"), completes = o.optInt("c"), skips = o.optInt("k"),
-                        lastPlayed = o.optLong("lp"), lastSeen = o.optLong("ls"),
-                        contexts = ctxs,
-                        song = o.optJSONObject("m")?.let { songFromJson(id, it) },
-                    )
-                }
-            }
-            root.optJSONArray("contexts")?.let { arr ->
-                for (i in 0 until arr.length()) {
-                    val o = arr.optJSONObject(i) ?: continue
-                    val id = o.optString("i").takeIf { it.isNotBlank() } ?: continue
-                    val ids = ArrayList<String>()
-                    o.optJSONArray("t")?.let { t -> for (j in 0 until t.length()) t.optString(j).takeIf { it.isNotBlank() }?.let(ids::add) }
-                    contexts[id] = Ctx(
-                        visitScore = o.optDouble("vs", 0.0), visitAt = o.optLong("va"),
-                        playScore = o.optDouble("ps", 0.0), playAt = o.optLong("pa"),
-                        lastVisit = o.optLong("lv"), lastPlay = o.optLong("lp"),
-                        tracks = ids,
-                    )
-                }
-            }
-            root.optJSONArray("recent")?.let { arr ->
-                for (i in 0 until arr.length()) arr.optString(i).takeIf { it.isNotBlank() }?.let(lastContextOpened::addLast)
-            }
-            lastPlayContext = root.optString("lastCtx").takeIf { it.isNotBlank() }
-            lastPlayTrack = root.optString("lastTrack").takeIf { it.isNotBlank() }
+    private fun readSong(reader: JsonReader): JsonSong? {
+        if (reader.peek() != JsonToken.BEGIN_OBJECT) {
+            reader.skipValue()
+            return null
         }
-        Log.i(TAG, "listening history loaded: ${tracks.size} songs, ${contexts.size} contexts")
+        var id = -1
+        var title = ""
+        var album = ""
+        var singer = ""
+        var cover = ""
+        var url = ""
+        var explicit = false
+        var duration = 0
+        reader.beginObject()
+        while (reader.hasNext()) {
+            when (reader.nextName()) {
+                "id" -> id = reader.long(-1L).toInt()
+                "t" -> title = reader.text()
+                "al" -> album = reader.text()
+                "a" -> singer = reader.text()
+                "c" -> cover = reader.text()
+                "u" -> url = reader.text()
+                "e" -> explicit = reader.flag()
+                "d" -> duration = reader.long(0L).toInt()
+                else -> reader.skipValue()
+            }
+        }
+        reader.endObject()
+        return JsonSong(id, title, album, singer, cover, url, explicit, duration)
+    }
+
+    private inline fun JsonReader.array(item: () -> Unit) {
+        if (peek() != JsonToken.BEGIN_ARRAY) {
+            skipValue()
+            return
+        }
+        beginArray()
+        while (hasNext()) item()
+        endArray()
+    }
+
+    /** A string value; numbers and booleans as text, anything else as an empty string. */
+    private fun JsonReader.text(): String = when (peek()) {
+        JsonToken.STRING, JsonToken.NUMBER -> nextString()
+        JsonToken.BOOLEAN -> nextBoolean().toString()
+        else -> {
+            skipValue()
+            ""
+        }
+    }
+
+    private fun JsonReader.long(default: Long): Long = when (peek()) {
+        JsonToken.NUMBER, JsonToken.STRING -> nextString().let { it.toLongOrNull() ?: it.toDoubleOrNull()?.toLong() ?: default }
+        else -> {
+            skipValue()
+            default
+        }
+    }
+
+    private fun JsonReader.double(default: Double): Double = when (peek()) {
+        JsonToken.NUMBER, JsonToken.STRING -> nextString().toDoubleOrNull() ?: default
+        else -> {
+            skipValue()
+            default
+        }
+    }
+
+    private fun JsonReader.flag(): Boolean = when (peek()) {
+        JsonToken.BOOLEAN -> nextBoolean()
+        JsonToken.STRING -> nextString().equals("true", ignoreCase = true)
+        else -> {
+            skipValue()
+            false
+        }
+    }
+
+    /** Writes the history to [target]; for tests. */
+    internal fun writeForTest(target: File) = save(target)
+
+    /** Reads [target] as start-up does (see [readStored]), with the stored history pending; for tests. */
+    internal fun readStoredForTest(target: File): Boolean {
+        loadPending = true
+        return readStored(target)
+    }
+
+    /** True while the stored history waits to be read again; for tests. */
+    internal fun loadPendingForTest(): Boolean = loadPending
+
+    /** Replaces the history in memory with the contents of [target]; for tests. */
+    internal fun readForTest(target: File) {
+        synchronized(lock) {
+            tracks.clear()
+            contexts.clear()
+            lastContextOpened.clear()
+            lastPlayContext = null
+            lastPlayTrack = null
+        }
+        load(target, epoch.get())
+    }
+
+    /** Adds raw records for tests that need a large history without going through events. */
+    internal fun putForTest(trackRecords: Map<String, Track>, contextRecords: Map<String, Ctx>) {
+        synchronized(lock) {
+            tracks.putAll(trackRecords)
+            contexts.putAll(contextRecords)
+        }
+    }
+
+    /** [affinityLocked] for every song, the computation [scoresLocked] replaces; for tests. */
+    internal fun slowScoresForTest(nowMs: Long): Map<String, Double> = synchronized(lock) {
+        val map = HashMap<String, Double>()
+        for (id in tracks.keys) {
+            val value = affinityLocked(id, nowMs)
+            if (value > 0.0) map[id] = value
+        }
+        map
+    }
+
+    internal fun scoresForTest(nowMs: Long): Map<String, Double> = synchronized(lock) { scoresLocked(nowMs) }
+
+    /** Marks the snapshot stale; for tests. */
+    internal fun expireSnapshotForTest() {
+        snapshotAt = 0L
     }
 }
 

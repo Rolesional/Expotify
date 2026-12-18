@@ -28,12 +28,75 @@ object ProviderDefaults {
     /** Package identifier of the Monochrome plugin. */
     const val MONOCHROME_ID: String = "com.music.spotui.plugin.monochrome"
 
-    /** Package identifier blocked for previously installed copies. */
-    const val RETIRED_OCTAVE_ID: String = "com.music.spotui.plugin.octave"
-
     /** Package identifier of the YouTube plugin. */
     const val YOUTUBE_ID: String = "com.music.spotui.plugin.youtube"
     const val NOTEBURNER_ID: String = "com.music.spotui.plugin.noteburner"
+
+    /** Package identifier of the JioSaavn plugin, placed after Direct and before YouTube. */
+    const val JIOSAAVN_ID: String = "com.music.spotui.plugin.jiosaavn"
+
+    /** Package identifier of the SpotiFLAC plugin, which saves lossless FLAC downloads. */
+    const val SPOTIFLAC_ID: String = "com.music.spotui.plugin.spotiflac"
+
+    /** Package identifiers of the Qobuz, Tidal and Sidify plugins. */
+    const val QOBUZ_ID: String = "com.music.spotui.plugin.qobuz"
+    const val TIDAL_ID: String = "com.music.spotui.plugin.tidal"
+    const val SIDIFY_ID: String = "com.music.spotui.plugin.sidify"
+
+    /** Package identifier of the ARCOD plugin, which plays FLAC from ARCOD Player with the listener's account. */
+    const val ARCOD_ID: String = "com.music.spotui.plugin.arcod"
+
+    /** Package identifier of the Cyan plugin, which plays and saves lossless FLAC from Amazon Music. */
+    const val CYAN_ID: String = "com.music.spotui.plugin.cyan"
+
+    /** Package identifier of the Ak1ra plugin, which plays and saves lossless ALAC. */
+    const val AK1RA_ID: String = "com.music.spotui.plugin.ak1ra"
+
+    /** Provider identifier of the Lossless FLAC Orpheon package from the extension catalog. */
+    const val LOSSLESS_FLAC_ID: String = "orpheon.audio.lossless.flac"
+
+    /**
+     * The lossless sources first-start setup installs, in the order they lead the lossless tiers
+     * for playback and downloads. Ak1ra is first, then Cyan, Lossless FLAC, ARCOD, Monochrome and
+     * SpotiFLAC. Sources that are not installed are skipped.
+     */
+    val LOSSLESS_SEED: List<String> = listOf(
+        AK1RA_ID,
+        CYAN_ID,
+        LOSSLESS_FLAC_ID,
+        ARCOD_ID,
+        MONOCHROME_ID,
+        SPOTIFLAC_ID,
+    )
+
+    /**
+     * Sources known to return lossless audio, used for extensions whose manifest does not declare
+     * `lossless`. Orpheon packages are registered under `orpheon.<package id>`.
+     */
+    val KNOWN_LOSSLESS: Set<String> = setOf(
+        SPOTIFLAC_ID,
+        MONOCHROME_ID,
+        QOBUZ_ID,
+        TIDAL_ID,
+        ARCOD_ID,
+        CYAN_ID,
+        AK1RA_ID,
+        LOSSLESS_FLAC_ID,
+        "orpheon.community.spotiflacbridge",
+        // Qobuz (Orpheon) answers with FLAC files only.
+        "orpheon.io.github.you.qobuz",
+    )
+
+    /**
+     * Whether [providerId] returns lossless audio. A manifest declaration ([declared]) wins; without
+     * one the known list decides, so a source that only lists `lossless` among its supported
+     * qualities is not taken for a lossless source.
+     */
+    fun returnsLossless(providerId: String, declared: Boolean? = null): Boolean =
+        declared ?: (providerId in KNOWN_LOSSLESS)
+
+    /** True for the tiers that ask for lossless audio. */
+    fun isLosslessTier(qualityTier: String?): Boolean = tierClass(qualityTier) == TierClass.LOSSLESS
 
     /** Rejects standard playback tiers that Monochrome advertises for downloads only. */
     fun supportsPlaybackTier(providerId: String, qualityTier: String?): Boolean =
@@ -51,13 +114,13 @@ object ProviderDefaults {
     }
 
     private fun streamSeed(qualityTier: String?): List<String> = when (tierClass(qualityTier)) {
-        TierClass.LOSSLESS -> listOf(MONOCHROME_ID, NOTEBURNER_ID, DIRECT_ID, YOUTUBE_ID)
-        TierClass.STANDARD -> listOf(DIRECT_ID, NOTEBURNER_ID, YOUTUBE_ID)
+        TierClass.LOSSLESS -> LOSSLESS_SEED + listOf(NOTEBURNER_ID, DIRECT_ID, JIOSAAVN_ID, YOUTUBE_ID)
+        TierClass.STANDARD -> listOf(DIRECT_ID, NOTEBURNER_ID, JIOSAAVN_ID, YOUTUBE_ID)
     }
 
     private fun downloadSeed(qualityTier: String?): List<String> = when (tierClass(qualityTier)) {
-        TierClass.LOSSLESS -> listOf(MONOCHROME_ID, DIRECT_ID, NOTEBURNER_ID, YOUTUBE_ID)
-        TierClass.STANDARD -> listOf(DIRECT_ID, NOTEBURNER_ID, MONOCHROME_ID, YOUTUBE_ID)
+        TierClass.LOSSLESS -> LOSSLESS_SEED + listOf(DIRECT_ID, NOTEBURNER_ID, JIOSAAVN_ID, YOUTUBE_ID)
+        TierClass.STANDARD -> listOf(DIRECT_ID, NOTEBURNER_ID, MONOCHROME_ID, JIOSAAVN_ID, YOUTUBE_ID)
     }
 
     private enum class TierClass { STANDARD, LOSSLESS }

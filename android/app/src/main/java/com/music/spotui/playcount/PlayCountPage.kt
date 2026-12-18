@@ -14,12 +14,16 @@ package com.music.spotui.playcount
 import android.annotation.SuppressLint
 import android.content.Context
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.view.View
 import android.webkit.CookieManager
 import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -28,11 +32,16 @@ import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
 
 /**
  * A hidden WebView that holds the Spotify Web Player for [PlayCountMirror]. It is signed in with
  * the account's stored `sp_dc` cookie, never shown, and kept at an inaudible volume by the page
  * script in `assets/playcount/page.js`. All calls are made on the main thread.
+ *
+ * While "Leave out advertisements" is on ([leaveOutAds]), the page declines requests to the
+ * tracker and advertising hosts that [PageAdFilter] names, and the page script ends an
+ * advertisement item that is scheduled anyway quickly, muted, so the page reaches the real track.
  */
 class PlayCountPage(
     private val context: Context,
@@ -67,6 +76,19 @@ class PlayCountPage(
     }
 
     private var view: WebView? = null
+    private val main = Handler(Looper.getMainLooper())
+    private val filter = PageAdFilter(rules(context))
+    private val declinedHosts = HashSet<String>()
+
+    /** Whether the page declines advertising and tracker requests. Set by [setLeaveOutAds]. */
+    @Volatile
+    var leaveOutAds: Boolean = true
+        private set
+
+    /** How many requests the page declined since it loaded. */
+    @Volatile
+    var declined: Int = 0
+        private set
 
     /** The page script answered "ready": its player can take commands. */
     var ready: Boolean = false
@@ -76,9 +98,11 @@ class PlayCountPage(
 
     /** Loads the Web Player with [spDc] (and [spKey]) as the account's session. */
     @SuppressLint("SetJavaScriptEnabled")
-    fun load(spDc: String, spKey: String) {
+    fun load(spDc: String, spKey: String, leaveOutAds: Boolean) {
         if (view != null) return
         ready = false
+        this.leaveOutAds = leaveOutAds
+        declined = 0
         val cookies = CookieManager.getInstance()
         cookies.setAcceptCookie(true)
         cookies.setCookie(ORIGIN, "sp_dc=$spDc; Domain=.spotify.com; Path=/; Secure; HttpOnly; SameSite=Lax")
@@ -125,7 +149,9 @@ class PlayCountPage(
         }
         val script = runCatching {
             context.assets.open(SCRIPT_ASSET).bufferedReader().use { it.readText() }
-        }.getOrDefault("").replace("__DEVICE_NAME__", deviceName.replace("\\", "").replace("\"", ""))
+        }.getOrDefault("")
+            .replace("__DEVICE_NAME__", deviceName.replace("\\", "").replace("\"", ""))
+            .replace("__SHORT_ADS__", if (leaveOutAds) "1" else "0")
         WebViewCompat.addWebMessageListener(web, BRIDGE_NAME, setOf(ORIGIN)) { _, message, origin, isMainFrame, _ ->
             if (isMainFrame && origin.toString() == ORIGIN) message.data?.let(::onMessage)
         }
@@ -138,6 +164,19 @@ class PlayCountPage(
             }
         }
         web.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
+                if (!this@PlayCountPage.leaveOutAds) return null
+                val url = request.url?.toString() ?: return null
+                if (!filter.declines(url, SystemClock.elapsedRealtime())) return null
+                declined++
+                val host = request.url.host.orEmpty()
+                main.post {
+                    if (declinedHosts.add(host)) listener.onPageLog("declined requests to $host")
+                }
+                // Answered like a request the network refused, with an empty body.
+                return WebResourceResponse("text/plain", "utf-8", 403, "Declined", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+            }
+
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val url = request.url
                 if (signInPage(url)) {
@@ -173,6 +212,12 @@ class PlayCountPage(
         web.evaluateJavascript("window.__spPlayCount && window.__spPlayCount.run($json)", null)
     }
 
+    /** Turns "Leave out advertisements" on or off for the loaded page. */
+    fun setLeaveOutAds(on: Boolean) {
+        leaveOutAds = on
+        run("adMode", mapOf("on" to on))
+    }
+
     /** Closes the page and frees its memory. Its device leaves Spotify Connect with it. */
     fun destroy() {
         val web = view ?: return
@@ -199,18 +244,24 @@ class PlayCountPage(
                 listener.onPageReady()
             }
             "device" -> message.optString("id").takeIf { it.isNotBlank() }?.let(listener::onPageDevice)
-            "state" -> listener.onPageState(
-                PageState(
-                    uri = message.optString("uri").takeIf { it.isNotBlank() && it != "null" },
-                    ad = message.optBoolean("ad"),
-                    paused = message.optBoolean("paused", true),
-                    buffering = message.optBoolean("buffering"),
-                    positionMs = message.optLong("positionMs"),
-                    timestampMs = message.optLong("timestamp", System.currentTimeMillis()),
-                    durationMs = message.optLong("durationMs"),
-                    active = if (message.isNull("active") || !message.has("active")) null else message.optBoolean("active"),
-                ),
-            )
+            "queue" -> filter.noteQueue(message.optBoolean("ad"), SystemClock.elapsedRealtime())
+            "state" -> {
+                if (filter.noteItem(message.optBoolean("ad"), SystemClock.elapsedRealtime())) {
+                    listener.onPageLog("an advertisement item held the page; advertising hosts are no longer declined on this page")
+                }
+                listener.onPageState(
+                    PageState(
+                        uri = message.optString("uri").takeIf { it.isNotBlank() && it != "null" },
+                        ad = message.optBoolean("ad"),
+                        paused = message.optBoolean("paused", true),
+                        buffering = message.optBoolean("buffering"),
+                        positionMs = message.optLong("positionMs"),
+                        timestampMs = message.optLong("timestamp", System.currentTimeMillis()),
+                        durationMs = message.optLong("durationMs"),
+                        active = if (message.isNull("active") || !message.has("active")) null else message.optBoolean("active"),
+                    ),
+                )
+            }
             "command" -> message.optString("text").takeIf { it.isNotBlank() }?.let(listener::onPageCommand)
             "log" -> listener.onPageLog(message.optString("m"))
             "error" -> listener.onPageLog("page error: " + message.optString("m"))
@@ -246,6 +297,15 @@ class PlayCountPage(
         private const val START_URL = "https://open.spotify.com/preferences"
         private const val BRIDGE_NAME = "SpotishitPlayCount"
         private const val SCRIPT_ASSET = "playcount/page.js"
+        private const val FILTER_ASSET = "playcount/page-filter.txt"
+
+        @Volatile
+        private var cachedRules: PageAdFilter.Rules? = null
+
+        /** The rule list of [PageAdFilter], read once from the app's assets. */
+        private fun rules(context: Context): PageAdFilter.Rules = cachedRules ?: runCatching {
+            context.assets.open(FILTER_ASSET).bufferedReader().use { PageAdFilter.parse(it.readText()) }
+        }.getOrElse { PageAdFilter.Rules(emptyList(), emptyList()) }.also { cachedRules = it }
 
         /** Whether this WebView offers what the page needs (document-start scripts and messages). */
         @JvmStatic

@@ -265,6 +265,41 @@ public final class DownloadRecognition {
         return findMatchWithIsrc(context, song, null, true) != null;
     }
 
+    /**
+     * Drops files that were just removed from the lookup index at once, so screens that check
+     * which songs are saved stop counting them before the next folder scan finishes. Paths whose
+     * file still exists are kept.
+     */
+    public static void forgetFiles(Context context, java.util.Collection<String> paths) {
+        if (context == null || paths == null || paths.isEmpty()) return;
+        Set<String> gone = new HashSet<>();
+        for (String path : paths) {
+            if (path == null || path.isEmpty()) continue;
+            File file = new File(path);
+            if (file.exists()) continue;
+            String canonical = safeCanonicalPath(file);
+            gone.add(canonical);
+            gone.add(file.getAbsolutePath());
+            TAG_CACHE.remove(canonical);
+        }
+        if (gone.isEmpty()) return;
+        SharedPreferences.Editor editor = context.getApplicationContext()
+                .getSharedPreferences(MUSIC_PREFS, Context.MODE_PRIVATE).edit();
+        for (String path : gone) editor.remove("public:" + path);
+        editor.apply();
+        synchronized (SCAN_LOCK) {
+            List<DownloadRecognitionRules.AudioCandidate> kept = new ArrayList<>();
+            for (DownloadRecognitionRules.AudioCandidate candidate : cachedIndex.candidates) {
+                if (candidate.path != null && gone.contains(candidate.path)) continue;
+                if (candidate.path != null && gone.contains(safeCanonicalPath(new File(candidate.path)))) continue;
+                kept.add(candidate);
+            }
+            if (kept.size() != cachedIndex.candidates.size()) {
+                cachedIndex = new DownloadRecognitionRules.CandidateIndex(kept);
+            }
+        }
+    }
+
     /** Removes a previously saved duplicate file after verifying its higher-quality replacement. */
     public static void deleteReplacedFile(Context context, File previous) {
         if (context == null || previous == null) return;

@@ -45,4 +45,13 @@ internal object WidgetLinks {
 
     /** Opens an artist page. */
     const val KIND_ARTIST = "artist"
+
+    /** A single song. Song suggestions are played, not opened. */
+    const val KIND_TRACK = "track"
+
+    /** Opens Search. */
+    const val KIND_SEARCH = "search"
+
+    /** Opens Settings > Appearance > Widgets. */
+    const val KIND_WIDGET_SETTINGS = "widget_settings"
 }

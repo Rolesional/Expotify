@@ -18,7 +18,6 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.view.KeyEvent
-import android.view.MotionEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
@@ -33,7 +32,7 @@ import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
 import com.music.spotui.data.api.SpotifySession
-import com.music.spotui.desk.Desk
+import com.music.spotui.ui.AppWindow
 import com.music.spotui.di.SpotifyWebPlayer
 import com.music.spotui.local.LocalLibraryStore
 import com.music.spotui.stream.DownloadRecognition
@@ -60,7 +59,7 @@ import dagger.hilt.android.AndroidEntryPoint
  *
  * It prepares language, sound, theme and look before the window is created,
  * gates the splash screen on the startup content cache, connects the media
- * session and attaches the optional Spotify web player and desktop surfaces.
+ * session and attaches the optional Spotify web player.
  */
 @AndroidEntryPoint
 
@@ -110,11 +109,14 @@ class MainActivity : ComponentActivity() {
         SoundFx.init(this)
         ThemeStore.init(this)
         LookUi.init(this)
+        com.music.spotui.vibes.Vibes.load(this)
         super.onCreate(savedInstanceState)
 
         tvModeActive = com.music.spotui.tvsync.TvMode.isTv(this)
         val welcomeDone = tvModeActive || com.music.spotui.ui.onboarding.OnboardingState.isDone(this)
         SearchBoost.warm(this)
+        // The record of covers shown before is read off the main thread before the first cover asks.
+        com.music.spotui.ui.components.ArtworkSeen.preload(this)
         val lowRamPhone = !tvModeActive && com.music.spotui.cache.BackgroundBudget.lowEndDevice(this)
         if (com.music.spotui.stream.DirectDeviceVerdict.unavailable(this)) {
             // The license service refuses this device's DRM module, so nothing is prepared.
@@ -133,14 +135,18 @@ class MainActivity : ComponentActivity() {
                 GithubNudge.launched(this, savedInstanceState)
                 Lang.welcome(this)
             }
-            Desk.orient(this)
+            AppWindow.orient(this)
         }
 
-        // On a new install the setup screen asks for notifications and saved-music access.
-        if (!tvModeActive && welcomeDone && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+        // On a new install the setup screen asks for notifications and saved-music access. Installs
+        // that never saw that screen are asked once here; a refusal on either is not asked again.
+        if (!tvModeActive && welcomeDone && savedInstanceState == null &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
-            PackageManager.PERMISSION_GRANTED
+            PackageManager.PERMISSION_GRANTED &&
+            !com.music.spotui.ui.onboarding.OnboardingState.notificationsAsked(this)
         ) {
+            com.music.spotui.ui.onboarding.OnboardingState.markNotificationsAsked(this)
             notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         } else if (!tvModeActive && welcomeDone && savedInstanceState == null) {
             requestSavedMusicAccess()
@@ -155,10 +161,13 @@ class MainActivity : ComponentActivity() {
         window.statusBarColor = android.graphics.Color.TRANSPARENT
         WindowInsetsControllerCompat(window, window.decorView).isAppearanceLightStatusBars = false
 
-        widgetIntent.value = intent?.takeIf { it.hasExtra(WidgetLinks.EXTRA_KIND) }
-        extensionsRoute.value = intent?.getStringExtra(EXTRA_EXTENSIONS_ROUTE)
-        externalExtensionIntent.value = intent?.takeIf { isExternalExtensionIntent(it) }
-        tvPairUri.value = extractTvPairUri(intent)
+        // An activity created again from saved state (after the system or HiddenUiRelease released
+        // it) keeps its navigation state; its launch intent was handled by the first instance.
+        val launchIntent = if (savedInstanceState == null) intent else null
+        widgetIntent.value = launchIntent?.takeIf { it.hasExtra(WidgetLinks.EXTRA_KIND) }
+        extensionsRoute.value = launchIntent?.getStringExtra(EXTRA_EXTENSIONS_ROUTE)
+        externalExtensionIntent.value = launchIntent?.takeIf { isExternalExtensionIntent(it) }
+        tvPairUri.value = extractTvPairUri(launchIntent)
         setContent {
             if (tvModeActive) {
                 com.music.spotui.ui.tv.TvApp()
@@ -178,7 +187,7 @@ class MainActivity : ComponentActivity() {
         }
 
         if (!tvModeActive) {
-            Desk.attach(this)
+            AppWindow.attach(this)
             UpdateNotice.attach(this)
             NetworkNotice.attach(this)
         }
@@ -214,22 +223,37 @@ class MainActivity : ComponentActivity() {
         extractTvPairUri(intent)?.let { tvPairUri.value = it }
     }
 
+    /**
+     * The activity handles size changes itself, so a foldable that opens or closes, or a window
+     * that is resized in split screen, checks again whether it may rotate freely.
+     */
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (!tvModeActive) AppWindow.orient(this)
+    }
+
     override fun onStart() {
         SpicyPerformance.foreground(true)
         super.onStart()
+        // A vibe chosen with its colours changes the colour theme, which the screens read
+        // once; the activity is recreated so every screen picks the new colours up.
+        if (com.music.spotui.vibes.Vibes.takePaletteChange()) window.decorView.post { recreate() }
         ForegroundTrim.started(this)
         SpotifyWebPlayer.onHostStarted(this)
         if (!tvModeActive) {
             com.music.spotui.cache.PredictiveCache.onForeground()
-            Desk.started(true)
+            com.music.spotui.ui.HiddenUiRelease.started(this)
             UpdateNotice.started(this)
             NetworkNotice.started(this)
         }
     }
 
     override fun onStop() {
+        // Stores where the playing or paused track is, in case the process ends while hidden.
+        com.music.spotui.di.ResumePoint.saveNow()
         if (!tvModeActive) {
-            Desk.stopped(this)
+            com.music.spotui.ui.HiddenUiRelease.stopped(this)
+            AppWindow.stopped(this)
             UpdateNotice.stopped()
             NetworkNotice.stopped()
         }
@@ -248,11 +272,6 @@ class MainActivity : ComponentActivity() {
     override fun onUserInteraction() {
         super.onUserInteraction()
         ForegroundTrim.interacted()
-    }
-
-    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-        if (!tvModeActive) Desk.pointer(ev)
-        return super.dispatchTouchEvent(ev)
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -284,7 +303,16 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
-        if (!tvModeActive && Desk.key(event)) return true
+        // While a Cast speaker is the output, the volume keys change the speaker's volume.
+        if (com.music.spotui.cast.SpeakerCast.active &&
+            (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP || event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)
+        ) {
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                com.music.spotui.cast.SpeakerCast.adjustVolume(event.keyCode == KeyEvent.KEYCODE_VOLUME_UP)
+                com.music.spotui.cast.CastVolumeNotice.show(this)
+            }
+            return true
+        }
         if (event.keyCode == KeyEvent.KEYCODE_BACK) {
             if (event.action == KeyEvent.ACTION_DOWN && SpotifyWebPlayer.browserVisible) {
                 consumedBrowserBackKey = true
@@ -302,7 +330,7 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         controllerFuture?.let { MediaController.releaseFuture(it) }
         SpotifyWebPlayer.detach(this)
-        if (!tvModeActive) Desk.destroyed(this)
+        if (!tvModeActive) AppWindow.destroyed(this)
         super.onDestroy()
     }
 

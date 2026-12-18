@@ -122,10 +122,11 @@ final class FeedSnapshotJson {
         @Override public SongsModel decode(Object value) throws JSONException {
             JSONObject item = (JSONObject) value;
             Long addedAt = item.isNull("addedAt") ? null : Long.valueOf(item.getLong("addedAt"));
+            Boolean playable = item.isNull("spotifyPlayable") ? null : Boolean.valueOf(item.getBoolean("spotifyPlayable"));
             return new SongsModel(item.getInt("id"), text(item, "title"), text(item, "album"),
                     text(item, "singer"), text(item, "coverUri"), text(item, "url"),
                     item.optString("spotifyTrackId"), item.optBoolean("explicit"), item.optInt("durationMs"),
-                    addedAt);
+                    addedAt, playable);
         }
 
         @Override public JSONObject encode(SongsModel item) throws JSONException {
@@ -143,6 +144,10 @@ final class FeedSnapshotJson {
             // keep their previous shape.
             if (item.getAddedAt() != null) {
                 json.put("addedAt", item.getAddedAt().longValue());
+            }
+            // The playability answer is kept only when the catalog stated it.
+            if (item.getSpotifyPlayable() != null) {
+                json.put("spotifyPlayable", item.getSpotifyPlayable().booleanValue());
             }
             return json;
         }

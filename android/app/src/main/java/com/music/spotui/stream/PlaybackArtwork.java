@@ -159,6 +159,19 @@ public final class PlaybackArtwork {
      * static error drawable so Compose can display an animated loading state and retry.
      */
     public static Object configureForCompose(Object builder) {
+        // Every list row builds several requests, so the common case calls the image loader
+        // directly instead of looking each method up by name.
+        if (builder instanceof com.bumptech.glide.RequestBuilder) {
+            com.bumptech.glide.RequestBuilder<?> request = ((com.bumptech.glide.RequestBuilder<?>) builder).clone()
+                    .diskCacheStrategy(com.bumptech.glide.load.engine.DiskCacheStrategy.ALL);
+            try {
+                Object input = PlaybackReflect.field(request, "model");
+                boolean networkImage = input instanceof String && remote((String) input) || input instanceof Uri && remote(input.toString());
+                return request.onlyRetrieveFromCache(networkImage && PlaybackOfflineNetwork.offline());
+            } catch (Throwable ignored) {
+                return request;
+            }
+        }
         try {
             builder = PlaybackReflect.call(builder, "clone");
             Object strategy = PlaybackReflect.field(Class.forName("com.bumptech.glide.load.engine.DiskCacheStrategy"), "ALL");

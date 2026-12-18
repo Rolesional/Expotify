@@ -33,8 +33,17 @@ public final class ThemeStore {
         "Liked heart, playing bars and alerts",
         "Hints and descriptions"
     };
+    /** Name of the black and green palette, which the Customize editor offers first. */
+    public static final String OG_SPOTIFY = "OG Spotify";
+    /** The palette a new install starts with: Midnight Iris. */
+    public static final String DEFAULT_NAME = "Midnight Iris";
+    public static final String DEFAULT_PALETTE = "10101C 191928 25253B 303048 F2EEFF B2ACCC BBA5FF 49435F F397CB C7C0DD";
+    /** The name the teal palette was saved under before it was renamed. */
+    private static final String OLD_TEAL_NAME = "Default";
     public static final int[] DEFAULT = {0xff182225,0xff202b2f,0xff2b363a,0xff344044,0xffc8ecfa,0xff829aa5,0xffbeebff,0xff405158,0xffff5364,0xffa6bcc6};
-    public static final String[] NAMES = {"Default", "Midnight Iris", "Forest Glass", "Warm Vinyl", "Pure Black", "Deep Ocean", "Rose Noir", "Neon Arcade", "Ember", "Aurora", "Graphite", "Cherry Cola", "Matcha"};
+    public static final String[] NAMES = {"Teal", "Midnight Iris", "Forest Glass", "Warm Vinyl", "Pure Black", "Deep Ocean", "Rose Noir", "Neon Arcade", "Ember", "Aurora", "Graphite", "Cherry Cola", "Matcha",
+        "Candy Cane", "Frostbite", "Synthwave", "Pumpkin Night", "Valentine", "Sakura", "Galaxy", "Lo-fi Café", "Champagne", "Sunset", "Lavender",
+        "Catppuccin", "Dracula", "Nord", OG_SPOTIFY};
     public static final String[] PALETTES = {
         "182225 202B2F 2B363A 344044 C8ECFA 829AA5 BEEBFF 405158 FF5364 A6BCC6",
         "10101C 191928 25253B 303048 F2EEFF B2ACCC BBA5FF 49435F F397CB C7C0DD",
@@ -48,8 +57,34 @@ public final class ThemeStore {
         "0B1518 112126 192F35 213C44 E3FAF6 8FBAB4 7BF1C8 2F5058 C79BFF B3D6D1",
         "161616 1F1F1F 2A2A2A 343434 EDEDED 9A9A9A D6D6D6 444444 FF6B6B BDBDBD",
         "1C0D10 2A1418 3A1D23 4A262E FFE8EC D19AA5 FF5C7A 66323D FFB547 E4B5BE",
-        "141A10 1D2618 283421 33422B EEF5E4 A9BB98 B8E07A 495C3C F2A66B C6D4B8"
+        "141A10 1D2618 283421 33422B EEF5E4 A9BB98 B8E07A 495C3C F2A66B C6D4B8",
+        // Seasonal colours.
+        "0F1A14 16241C 1F3127 283D31 F4FFF6 A7C2B0 FF5A6E 3A5444 FFD166 BCD3C3",
+        "0B1622 112033 1A2C42 233852 EAF6FF 94B4CF 9FE3FF 2C4560 C5B4FF B4CCE0",
+        "120A1F 1C1030 281744 331D57 FDF0FF B79BD6 FF4FD8 432A6B 2DE2E6 D3BFEA",
+        "140D18 1E1424 2A1C33 352441 FFF1E6 C2A8C9 FF8A1E 4A3358 9BFF5C D6C1DB",
+        "1C0D14 2A1420 381B2B 462336 FFE9F1 D59AB2 FF6B9D 5E2F45 FF3D6E E7B9CB",
+        "1A1418 261D23 33272F 40313B FFF0F5 CFAFBE FFB7D0 554350 9ED9B5 E2C6D3",
+        "07071A 0F0F28 181839 22224A EEF0FF 9DA1D6 8C7CFF 2E2E5E 5CE1FF BFC2EA",
+        "1B1714 26201C 322A25 3E352E F5EBDD B8A794 E0B58A 54483E 8FC7B5 D2C3B0",
+        "0E0D0A 191712 24211A 2F2B22 FFF8E7 C9BB97 F2C14E 4A4334 FF5D73 DED2B4",
+        "1C0F14 2A161D 3A1F28 482833 FFEDE5 D6A39A FF9A5A 603642 FF5D8F E8BFB5",
+        "15121F 1F1A2D 2A243C 352E4B F3EEFF B3A8D1 C3A6FF 4A4166 7EE0C3 D0C7E8",
+        // Palettes after popular editor colour schemes: Catppuccin Mocha, Dracula and Nord.
+        "181825 1E1E2E 313244 45475A CDD6F4 A6ADC8 CBA6F7 585B70 F38BA8 9399B2",
+        "21222C 282A36 343746 44475A F8F8F2 B6B9D3 BD93F9 4A4D63 FF79C6 8C95C2",
+        "2E3440 3B4252 434C5E 4C566A ECEFF4 C2CAD8 88C0D0 566178 BF616A 9AA5B8",
+        // Black and green, in the colours of the classic Spotify client: near-black pages, white and
+        // grey text and a green accent.
+        "121212 181818 282828 333333 FFFFFF B3B3B3 1DB954 3E3E3E 1ED760 A7A7A7"
     };
+
+    /** The palette of the preset called [name], or null when there is no such preset. */
+    public static String paletteNamed(String name) {
+        if (OLD_TEAL_NAME.equals(name)) name = NAMES[0];
+        for (int i = 0; i < NAMES.length; i++) if (NAMES[i].equals(name)) return PALETTES[i];
+        return null;
+    }
     private static int[] active = DEFAULT.clone();
     private static Integer overlayBg, overlaySurface, overlayAccent;
     public static SharedPreferences prefs(Context c) { return c.getSharedPreferences("spotishit_themes", 0); }
@@ -68,7 +103,7 @@ public final class ThemeStore {
     }
     private static boolean plain;
     public static void init(Context c) {
-        try { active = palette(prefs(c).getString("palette", PALETTES[0])); } catch (Exception e) { active=DEFAULT.clone(); }
+        try { active = palette(prefs(c).getString("palette", DEFAULT_PALETTE)); } catch (Exception e) { active=DEFAULT.clone(); }
         plain = java.util.Arrays.equals(active, DEFAULT) && overlayBg == null && overlaySurface == null && overlayAccent == null;
         if (overlayBg != null) { active[0] = overlayBg; }
         if (overlaySurface != null) {
@@ -106,8 +141,14 @@ public final class ThemeStore {
         r[0] = 0xff000000; r[1] = dim(p[1], 0.45f); r[2] = dim(p[2], 0.6f); r[3] = dim(p[3], 0.7f);
         return r;
     }
-    public static String current(Context c) { return prefs(c).getString("palette", PALETTES[0]); }
-    public static String currentName(Context c) { return prefs(c).getString("name", "Default"); }
+    /** The palette in use; Midnight Iris until the listener picks another. */
+    public static String current(Context c) { return prefs(c).getString("palette", DEFAULT_PALETTE); }
+    /** The name of the palette in use. The teal palette, once called Default, is reported as Teal. */
+    public static String currentName(Context c) {
+        SharedPreferences p = prefs(c);
+        String name = p.getString("name", p.contains("palette") ? NAMES[0] : DEFAULT_NAME);
+        return OLD_TEAL_NAME.equals(name) ? NAMES[0] : name;
+    }
     public static boolean apply(Context c, String name, String palette) {
         boolean ok = prefs(c).edit().putString("name", name).putString("palette", palette).commit(); init(c); return ok;
     }
@@ -173,6 +214,58 @@ public final class ThemeStore {
         }
         return out;
     }
+    /** Type tag written into theme files. */
+    public static final String FILE_FORMAT = "spotishit-theme";
+
+    /** A theme as a small JSON document that other Spotishit installs can open. */
+    public static String file(String name, int[] colors) {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("format", FILE_FORMAT);
+            o.put("version", 1);
+            o.put("name", name);
+            JSONObject roles = new JSONObject();
+            JSONArray list = new JSONArray();
+            for (int i = 0; i < colors.length; i++) {
+                String hex = String.format(java.util.Locale.ROOT, "#%06X", colors[i] & 0xffffff);
+                list.put(hex);
+                roles.put(ROLES[i], hex);
+            }
+            o.put("colors", list);
+            o.put("roles", roles);
+            return o.toString(2);
+        } catch (Exception e) {
+            return share(name, colors);
+        }
+    }
+
+    /**
+     * Reads a theme file or a shared theme code. Returns the name in [name][0] and the colours,
+     * or throws when the text holds no complete theme.
+     */
+    public static int[] fromFile(String text, String[] name) {
+        String trimmed = text == null ? "" : text.trim();
+        if (trimmed.startsWith("{")) {
+            try {
+                JSONObject o = new JSONObject(trimmed);
+                JSONArray list = o.optJSONArray("colors");
+                if (list != null && list.length() == DEFAULT.length) {
+                    int[] out = new int[DEFAULT.length];
+                    for (int i = 0; i < out.length; i++) out[i] = parse(list.getString(i));
+                    String n = o.optString("name", "").trim();
+                    if (name != null && name.length > 0) name[0] = n.isEmpty() ? "Imported theme" : n.length() > 40 ? n.substring(0, 40) : n;
+                    return out;
+                }
+            } catch (IllegalArgumentException e) {
+                throw e;
+            } catch (Exception ignored) { }
+            throw new IllegalArgumentException("That file isn't a Spotishit theme");
+        }
+        int[] out = shared(trimmed);
+        if (name != null && name.length > 0) name[0] = sharedName(trimmed);
+        return out;
+    }
+
     public static String share(String name, int[] colors) {
         StringBuilder b=new StringBuilder("Spotishit theme \"").append(name.replace('"','\'')).append("\"\n");
         for(int i=0;i<colors.length;i++) { if(i>0) b.append(' '); b.append(String.format(java.util.Locale.ROOT,"#%06X",colors[i]&0xffffff)); }

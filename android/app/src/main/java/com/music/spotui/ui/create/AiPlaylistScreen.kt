@@ -11,7 +11,7 @@
 
 package com.music.spotui.ui.create
 
-import android.widget.Toast
+import com.music.spotui.stream.Lang
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -257,7 +257,7 @@ fun AiPlaylistScreen(
             saving = false
             result.onSuccess { id ->
                 saved = true
-                Toast.makeText(context, "Added to Your Library", Toast.LENGTH_SHORT).show()
+                com.music.spotui.update.AppNotice.show(Lang.t("Added to Your Library"), com.music.spotui.update.AppNoticeKind.SUCCESS)
                 onSaved(id, title)
             }.onFailure {
                 error = "Couldn't save the playlist. Try again in a moment."
@@ -853,7 +853,7 @@ private fun PickRow(pick: AiPick, onPlay: () -> Unit, onRemove: () -> Unit, modi
 /** Four covers in a square, like a playlist without its own picture, or one cover when there are fewer. */
 @OptIn(ExperimentalGlideComposeApi::class)
 @Composable
-private fun Mosaic(covers: List<String>, modifier: Modifier) {
+internal fun Mosaic(covers: List<String>, modifier: Modifier) {
     Box(modifier.clip(RoundedCornerShape(6.dp)).background(ZiroSurfaceRaised)) {
         when {
             covers.size >= 4 -> Column(Modifier.fillMaxSize()) {
@@ -883,7 +883,7 @@ private fun Mosaic(covers: List<String>, modifier: Modifier) {
 // ── Controls ───────────────────────────────────────────────────────────
 
 @Composable
-private fun Chip(label: String, selected: Boolean, compact: Boolean = false, onClick: () -> Unit) {
+internal fun Chip(label: String, selected: Boolean, compact: Boolean = false, onClick: () -> Unit) {
     val shape = LookUi.round(24f)
     Text(
         label,
@@ -928,7 +928,7 @@ private fun CreateButton(enabled: Boolean, onClick: () -> Unit) {
 }
 
 @Composable
-private fun SaveButton(saving: Boolean, enabled: Boolean, onClick: () -> Unit) {
+internal fun SaveButton(saving: Boolean, enabled: Boolean, onClick: () -> Unit) {
     Row(
         Modifier
             .height(40.dp)
@@ -948,7 +948,7 @@ private fun SaveButton(saving: Boolean, enabled: Boolean, onClick: () -> Unit) {
 
 /** The page's play button: plays the draft as a preview, before it is saved. */
 @Composable
-private fun PlayCircle(enabled: Boolean, onClick: () -> Unit) {
+internal fun PlayCircle(enabled: Boolean, onClick: () -> Unit) {
     Box(
         Modifier
             .size(56.dp)
@@ -962,7 +962,7 @@ private fun PlayCircle(enabled: Boolean, onClick: () -> Unit) {
 }
 
 @Composable
-private fun IconAction(icon: ImageVector, label: String, onClick: () -> Unit) {
+internal fun IconAction(icon: ImageVector, label: String, onClick: () -> Unit) {
     Box(
         Modifier
             .size(46.dp)

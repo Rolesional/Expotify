@@ -55,6 +55,31 @@ import kotlinx.coroutines.withTimeoutOrNull
  * unavailable defaults.
  */
 object SpotishitPlugins {
+    /** Idle window for extensions that are not serving playback while the app is hidden. */
+    private const val BACKGROUND_IDLE_UNBIND_MS = 60_000L
+
+    /** How long after its last stream an extension still counts as serving playback. */
+    private const val BACKGROUND_SERVING_WINDOW_MS = 15L * 60_000L
+
+    /** Least time between two background lookups at one extension (see PluginDispatcher.backgroundSpacingMs). */
+    private const val BACKGROUND_SPACING_MS = 2_500L
+
+    /**
+     * Pause after which, while Spotishit stays hidden, the extension that served the paused song
+     * gets the background idle window as well. The song resumes from the player's buffer and the
+     * playback cache; the extension is opened again when the next song needs it.
+     */
+    const val PAUSED_IDLE_AFTER_MS = 120_000L
+
+    /**
+     * Re-applies the extension idle windows after the app was shown or hidden or the screen
+     * turned on or off. Safe to call from any thread and before the host has started.
+     */
+    @JvmStatic
+    fun visibilityChanged() {
+        runCatching { started?.bindingManager?.refreshIdleUnbind() }
+    }
+
     @Volatile
     private var started: PluginHost? = null
 
@@ -213,10 +238,13 @@ object SpotishitPlugins {
         }
         // On a weak connection (the "Shitty connection" notice) the next extension is not asked in
         // parallel: it would share the little bandwidth there is with the extension that is
-        // already working, so each one waits its turn instead.
+        // already working, so each one waits its turn instead. When only the extensions are slow
+        // (the "Slow extension" notice) the connection has room, and asking the next one early is
+        // what makes the start faster, so the normal hedge stays on.
         created.dispatcher.hedgeDelayOverride = {
             val network = com.music.spotui.update.NetworkNoticeStore.state.value
-            if (network.offline || network.state == com.music.spotui.update.NetworkState.LIMITED) 0L else null
+            val weakConnection = network.state == com.music.spotui.update.NetworkState.LIMITED && !network.slowSourceOnly
+            if (network.offline || weakConnection) 0L else null
         }
         // Spotify can refuse a licence on one account and grant it on another, so a tap that one
         // account refused is asked again on the listener's other accounts before the next source.
@@ -229,7 +257,27 @@ object SpotishitPlugins {
         SpotifyAccountPool.onSuggestMoreAccounts = { name, waitMs ->
             ExtensionEvents.emit(ExtensionEvent.MoreAccountsSuggested(name, (waitMs / 1000L).toInt()))
         }
-        created.bundleRepository.uninstall(ProviderDefaults.RETIRED_OCTAVE_ID)
+        // While Spotishit is hidden or the screen is off, an extension that has not supplied a
+        // stream in the last 15 minutes is closed after 60 s without calls instead of 5 minutes,
+        // which ends its process sooner. The extension that serves the playing and the next
+        // song keeps the full window, so its stream and the next skip are unaffected, until
+        // playback has stayed paused for PAUSED_IDLE_AFTER_MS. An extension that still produces a
+        // stream holds a lease and is not closed by any window.
+        created.bindingManager.idleUnbindPolicy = { pluginId ->
+            val servedAt = created.dispatcher.lastPlaybackServedAtMs(pluginId)
+            val recentlyServed = servedAt != null &&
+                System.nanoTime() / 1_000_000L - servedAt < BACKGROUND_SERVING_WINDOW_MS
+            val longPause = com.music.spotui.lyrics.BackgroundMemory.hiddenPauseMs() >= PAUSED_IDLE_AFTER_MS
+            if (com.music.spotui.lyrics.SpicyPerformance.analyze() || (recentlyServed && !longPause)) null
+            else BACKGROUND_IDLE_UNBIND_MS
+        }
+        // "Wait for slow extensions" (Downloads settings) gives each extension longer per download.
+        com.music.spotui.downloads.DownloadPatience.apply(application, created)
+        // Follow my order exactly and Find the best quality (Order tab of the extension store).
+        com.music.spotui.extensions.SourceRules.install(application, created.dispatcher)
+        // Background lookups reach each extension at most once every 2.5 s (every 10 s for an hour
+        // after it reported a rate limit), so preparing a screen of songs is not a burst of requests.
+        created.dispatcher.backgroundSpacingMs = BACKGROUND_SPACING_MS
         started = created
         created.start()
         // Orpheon JavaScript extensions become built-in stream and download providers before the
@@ -250,7 +298,13 @@ object SpotishitPlugins {
         }
         hostScope.launch {
             created.dispatcher.events.collect { event ->
-                if (event is DispatcherEvent.SignInNeeded) {
+                if (event is DispatcherEvent.SignInNeeded &&
+                    com.music.spotui.extensions.AutomaticChecks.applies(runCatching { created.catalog.findById(event.pluginId) }.getOrNull())
+                ) {
+                    // A browser check needs no account: run it out of sight instead of asking the
+                    // listener to sign in.
+                    com.music.spotui.extensions.AutomaticChecks.runQuietly(application, event.pluginId)
+                } else if (event is DispatcherEvent.SignInNeeded) {
                     ExtensionEvents.emit(
                         ExtensionEvent.SignInNeeded(
                             extensionId = event.pluginId,

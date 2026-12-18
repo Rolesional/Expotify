@@ -122,11 +122,6 @@ class ConfirmedLikeRulesTest {
     }
 
     @Test
-    fun expiryWindowIsFiveMinutes() {
-        assertEquals(5L * 60L * 1000L, ConfirmedLikeRules.EXPIRY_MS)
-    }
-
-    @Test
     fun encodeAndDecodeRoundTrip() {
         val entries = confirmed(removal("b", at = 42L), addition("n", at = 7L))
         val decoded = ConfirmedLikeRules.decode(ConfirmedLikeRules.encode(entries))

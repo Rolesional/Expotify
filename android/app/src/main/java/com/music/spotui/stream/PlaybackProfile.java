@@ -50,8 +50,13 @@ public final class PlaybackProfile {
         if (!secondaryProcess()) { return; }
         owners++; MAIN.removeCallbacks(EXIT);
     }
+    /**
+     * Ends the process a short time after its last owner released it. The authentication process
+     * waits 2 s: its WebView holds about 90 MB, and a preparation that starts after the process
+     * has ended only pays a new process start and WebView load.
+     */
     public static void release() {
         if (!secondaryProcess() || owners == 0) { return; }
-        if (--owners == 0) { MAIN.postDelayed(EXIT, lyricsProcess() ? 3000L : 8000L); }
+        if (--owners == 0) { MAIN.postDelayed(EXIT, lyricsProcess() ? 3000L : 2000L); }
     }
 }

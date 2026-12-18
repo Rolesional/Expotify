@@ -43,7 +43,6 @@ import androidx.navigation.NavController
 import com.music.spotui.browser.ManagedTabPurpose
 import com.music.spotui.browser.SpotUiFeature
 import com.music.spotui.browser.SpotUiSurfaceCoordinator
-import com.music.spotui.data.api.Api
 import com.music.spotui.data.api.SpotifySession
 import com.music.spotui.data.preferences.StreamQuality
 import com.music.spotui.ui.navigation.Routes
@@ -78,102 +77,21 @@ private fun SectionTitle(text: String) {
     )
 }
 
-@Composable
-private fun SettingsSwitchRow(
-    title: String,
-    subtitle: String,
-    checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Column(Modifier.weight(1f)) {
-            Text(title, color = ZiroTextPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-            Text(subtitle, color = ZiroTextSecondary, fontSize = 12.sp)
-        }
-        Switch(
-            checked = checked,
-            onCheckedChange = onCheckedChange,
-            colors = SwitchDefaults.colors(
-                checkedThumbColor = ZiroTextPrimary,
-                checkedTrackColor = AppPalette,
-                uncheckedThumbColor = ZiroTextSecondary,
-                uncheckedTrackColor = ZiroSurfaceRaised,
-            ),
-        )
-    }
-}
-
-@Composable
-private fun QualityPicker(
-    title: String,
-    selected: StreamQuality,
-    onSelect: (StreamQuality) -> Unit,
-) {
-    Column(modifier = Modifier.padding(vertical = 8.dp)) {
-        Text(title, color = ZiroTextPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
-        Spacer(Modifier.height(8.dp))
-        StreamQuality.entries.forEach { q ->
-            val isSelected = q == selected
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(LookUi.round(10f))
-                    .clickable { onSelect(q) }
-                    .then(
-                        LookUi.bgd(
-                            Modifier,
-                            (if (isSelected) ZiroSurfaceRaised else Color.Transparent).value.toLong(),
-                            null,
-                            2,
-                            null,
-                        ),
-                    )
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text(q.label, color = ZiroTextPrimary, fontSize = 15.sp)
-                    Text(q.detail, color = ZiroTextSecondary, fontSize = 12.sp)
-                }
-                if (isSelected) {
-                    Icon(
-                        imageVector = Icons.Filled.Check,
-                        contentDescription = "Selected",
-                        tint = AppPalette,
-                        modifier = Modifier.size(20.dp),
-                    )
-                }
-            }
-            Spacer(Modifier.height(2.dp))
-        }
-    }
-}
-
-/**
- * Control-panel settings host. Available for future navigation; currently
- * nothing routes to it.
- */
-@Composable
-private fun SpotuiControlPanelSettings(navController: NavController, onDismiss: () -> Unit) {
-    AndroidView(
-        factory = SettingsHook(SettingsHook.MODE_CREATE, navController, onDismiss, null) as (Context) -> View,
-        modifier = Modifier.fillMaxSize(),
-        update = SettingsHook(SettingsHook.MODE_UPDATE, navController, onDismiss, null) as (View) -> Unit,
-    )
-}
-
 /**
  * Log-out action used by the settings host.
  *
- * Clears the saved session cookie and the cached feeds, runs [callback], then
- * navigates to the login route, popping back to it inclusively.
+ * Logs the account out ([SpotifySession.logOut]): the signed-out login's queued like
+ * changes are removed, the saved session cookie is cleared, which also retires the
+ * account data held in memory, and the login's offline catalog is removed. Then it runs
+ * [callback] and navigates to the login route, popping back to it inclusively. When the
+ * Log out could not be made (the queued changes could not be removed), a notice says so
+ * and nothing else happens.
  */
 internal fun logout(context: Context, callback: () -> Unit, nav: NavController) {
-    SpotifySession.setSpDc(context, "")
-    Api.HomeCache.clear()
+    if (SpotifySession.logOut(context) == null) {
+        com.music.spotui.update.AppNotice.warning(com.music.spotui.stream.Lang.t("Couldn't log out. Try again."))
+        return
+    }
     callback()
     nav.navigate(Routes.Login.route) {
         popUpTo(Routes.Login.route) { inclusive = true }

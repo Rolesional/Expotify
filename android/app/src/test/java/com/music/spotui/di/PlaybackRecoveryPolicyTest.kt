@@ -153,6 +153,30 @@ class PlaybackRecoveryPolicyTest {
     }
 
     @Test
+    fun aSourceThatReceivesTooManyRequestsDoesNotMoveTheQueueOn() {
+        val busy = PluginHostError.PluginReported("p", PluginError(PluginContract.ErrorCode.ERROR_RATE_LIMITED, "HTTP 429"))
+        val missing = PluginHostError.PluginReported("q", PluginError(PluginContract.ErrorCode.ERROR_NOT_FOUND, "Not found"))
+        assertTrue(PlaybackRecoveryPolicy.isRateLimitPluginError(busy))
+        assertTrue(
+            PlaybackRecoveryPolicy.isRateLimitPluginError(
+                PluginHostError.PinnedUnavailable("p", "ARCOD", "ARCOD is receiving too many requests right now", causeError = busy),
+            ),
+        )
+        assertTrue(
+            PlaybackRecoveryPolicy.isRateLimitPluginError(
+                PluginHostError.AllProvidersFailed("stream", listOf(ProviderAttemptError("p", busy))),
+            ),
+        )
+        assertFalse(
+            "a source that lacks the song still lets the queue move on",
+            PlaybackRecoveryPolicy.isRateLimitPluginError(
+                PluginHostError.AllProvidersFailed("stream", listOf(ProviderAttemptError("p", busy), ProviderAttemptError("q", missing))),
+            ),
+        )
+        assertFalse(PlaybackRecoveryPolicy.isRateLimitPluginError(PluginHostError.AllProvidersFailed("stream", emptyList())))
+    }
+
+    @Test
     fun optionalProviderSignInAndMissingRecordingDoNotHoldPlaybackForNetworkRecovery() {
         val error = PluginHostError.AllProvidersFailed(
             "stream",

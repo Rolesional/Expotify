@@ -37,9 +37,9 @@ import org.json.JSONObject;
 /** Framework component for backup. */
 public final class Backup extends Activity {
     static final String CODE = "SPOTISHIT1:";
-    static final String[] FILES = {"spotishit_sound", "spotishit_tune", "spotishit_controls", "spotishit_now", "spotishit_home_layout", "spotishit_themes", "spotishit_looks", "spotishit_seek_style", "spotishit_home_glow"};
-    static final String[] FILE_NAMES = {"Sound, equalizer and effects", "Skip rules and song settings", "Gestures, buttons and navigation", "Now Playing layout", "Home layout", "Themes", "Looks", "Seek bar", "Home glow"};
-    static final String[] SHARED = {"spicy_lyrics_", "crossfade_duration_ms", "preload_enabled"};
+    static final String[] FILES = {"spotishit_sound", "spotishit_tune", "spotishit_controls", "spotishit_now", "spotishit_home_layout", "spotishit_themes", "spotishit_looks", "spotishit_seek_style", "spotishit_home_glow", "spotishit_vibes", "spotishit_podcasts", "spotishit_podcast_progress"};
+    static final String[] FILE_NAMES = {"Sound, equalizer and effects", "Skip rules and song settings", "Gestures, buttons and navigation", "Now Playing layout", "Home layout", "Themes", "Looks", "Seek bar", "Home glow", "Vibes", "Followed podcasts", "Podcast progress"};
+    static final String[] SHARED = {"spicy_lyrics_", "crossfade_duration_ms", "preload_enabled", "play_alongside_other_audio"};
 
     static boolean shared(String key) { for (String s : SHARED) if (key.startsWith(s)) return true; return false; }
 
@@ -150,9 +150,24 @@ public final class Backup extends Activity {
         c.startActivity(intent);
     }
 
+    /** Opens the system file picker to choose the file that {@link AutoBackup} keeps up to date. */
+    static void chooseAuto(Context c) {
+        Intent intent = new Intent(c, Backup.class).putExtra("auto", true);
+        if (!(c instanceof Activity)) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        c.startActivity(intent);
+    }
+
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         if (state != null) return;
+        if (getIntent().getBooleanExtra("auto", false)) {
+            Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("application/json");
+            intent.putExtra(Intent.EXTRA_TITLE, AutoBackup.FILE_NAME);
+            try { startActivityForResult(intent, 3); } catch (Throwable error) { Lang.toast(this, "No file picker is available on this phone", Toast.LENGTH_LONG).show(); finish(); }
+            return;
+        }
         boolean save = getIntent().getBooleanExtra("save", true);
         Intent intent = new Intent(save ? Intent.ACTION_CREATE_DOCUMENT : Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
@@ -164,6 +179,11 @@ public final class Backup extends Activity {
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
         Uri uri = data == null ? null : data.getData();
+        if (request == 3) {
+            if (result == RESULT_OK && uri != null) AutoBackup.chosen(this, uri, data.getFlags());
+            finish();
+            return;
+        }
         if (result == RESULT_OK && uri != null) {
             try {
                 if (request == 1) {

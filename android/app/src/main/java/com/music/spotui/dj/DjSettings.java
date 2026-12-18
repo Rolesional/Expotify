@@ -88,6 +88,10 @@ final class DjSettings {
         return Math.max(0, Math.min(DjOfflineVoice.NAMES.length - 1, prefs.getInt("localVoice", 0)));
     }
 
+    String phoneVoice() {
+        return prefs.getString("phoneVoice", "");
+    }
+
     float speechRate() {
         return prefs.getFloat("rate", 1.05f);
     }

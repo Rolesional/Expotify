@@ -631,7 +631,7 @@ object SpotifyAccountPool {
             Log.i(TAG, "$extensionName was rate limited on one account for ${wait / 1000} s; moved to another account")
             return SWITCH_COOLDOWN_MS
         }
-        maybeSuggest(context, extensionName, wait)
+        maybeSuggest(context, pluginId, extensionName, wait)
         return null
     }
 
@@ -658,7 +658,9 @@ object SpotifyAccountPool {
         return true
     }
 
-    private fun maybeSuggest(context: Context, extensionName: String, waitMs: Long) {
+    private fun maybeSuggest(context: Context, pluginId: String, extensionName: String, waitMs: Long) {
+        // A limit reached by background work is not worth a notice; only an extension in use suggests it.
+        if (!com.music.spotui.extensions.ExtensionAttention.allowsWarning(pluginId)) return
         val saved = prefs(context)
         val now = System.currentTimeMillis()
         if (now - saved.getLong(KEY_LAST_SUGGESTION, 0L) < SUGGESTION_INTERVAL_MS) return

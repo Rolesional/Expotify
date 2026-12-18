@@ -13,22 +13,14 @@ package com.music.spotui.stream
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
-import android.content.res.ColorStateList
 import android.graphics.Bitmap
-import android.graphics.drawable.ColorDrawable
-import android.graphics.drawable.RippleDrawable
 import android.os.SystemClock
-import android.view.Gravity
-import android.view.View
-import android.widget.ImageView
 import android.util.Log
-import android.widget.LinearLayout
 import android.widget.Toast
 import com.music.spotui.data.entity.SongsModel
 import com.music.spotui.data.preferences.commitDownload
 import com.music.spotui.data.preferences.downloadedPathForQuery
 import com.music.spotui.data.preferences.findSpotifyCachedPath
-import com.music.spotui.desk.DeskIcons
 import com.music.spotui.di.SongPlayer
 import com.music.spotui.di.SpotifyWebPlayer
 import com.music.spotui.plugin.api.PluginContract
@@ -37,16 +29,14 @@ import com.music.spotui.plugin.api.v1.PlaybackSnapshot
 import com.music.spotui.plugin.host.PluginHost
 import com.music.spotui.plugin.host.PluginHostError
 import com.music.spotui.plugin.host.PluginHostResult
-import com.music.spotui.plugin.host.discovery.DiscoveredPlugin
 import com.music.spotui.plugin.host.dispatch.DownloadOutcome
 import com.music.spotui.plugin.host.registry.ProviderDefaults
-import com.music.spotui.plugin.host.trust.PluginApprovalState
-import com.music.spotui.ui.plugins.PluginsActivity
 import com.music.spotui.update.NetworkNotice
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -71,6 +61,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 class PluginProviderBridge(private val host: PluginHost) : ProviderBridge {
 
     private val jobs = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    /** The plugin download and lossless copy requests in progress, by song address. */
+    private val running = java.util.concurrent.ConcurrentHashMap<String, Job>()
 
     /** Track URIs already offered from Search results, cleared when it grows past the limit. */
     private val offeredSearchTracks = HashSet<String>()
@@ -135,95 +128,21 @@ class PluginProviderBridge(private val host: PluginHost) : ProviderBridge {
         )
     }
 
-    override fun appendSettings(section: String, context: Context, column: LinearLayout) {
-        for (plugin in pluginsFor(section)) {
-            column.addView(
-                pluginRow(context, plugin, section),
-                LinearLayout.LayoutParams(-1, -2),
-            )
-        }
-    }
-
     /**
      * Returns `true` when an enabled plugin with stream capability and approval for that
-     * capability declares [tier]. A plugin that declares no tiers accepts every tier.
+     * capability declares [tier]. A plugin that declares no tiers accepts every tier. For the
+     * lossless tiers the source must also return lossless audio ([LosslessSources]): several
+     * sources accept the Lossless setting but return compressed audio, and counting them made the
+     * setting look available when it changed nothing.
      */
     override fun available(provider: String, context: Context): Boolean =
-        host.catalog.plugins.value.any { plugin ->
+        if (provider == "lossless" || provider == "hires" || provider == "atmos") {
+            com.music.spotui.extensions.LosslessSources.anyActive()
+        } else host.catalog.plugins.value.any { plugin ->
             host.trustStore.isPluginEnabled(plugin) &&
                 host.trustStore.approvedCapabilitiesFor(plugin) and
                 PluginContract.Capability.CAP_MEDIA_STREAM != 0 &&
                 (plugin.supportedQualities.isEmpty() || provider in plugin.supportedQualities)
-        }
-
-    private fun pluginsFor(section: String): List<DiscoveredPlugin> {
-        val valid = host.catalog.plugins.value.filter { it.isValid }
-        return when (section) {
-            "accounts" -> valid.filter {
-                it.hasCapability(PluginContract.Capability.CAP_AUTH_ACTIVITY)
-            }
-            "audio" -> valid.filter {
-                it.hasCapability(PluginContract.Capability.CAP_MEDIA_MATCH) ||
-                    it.hasCapability(PluginContract.Capability.CAP_MEDIA_STREAM)
-            }
-            "data" -> valid.filter { it.hasCapability(PluginContract.Capability.CAP_DOWNLOAD) }
-            else -> emptyList()
-        }
-    }
-
-    private fun pluginRow(context: Context, plugin: DiscoveredPlugin, section: String): View {
-        val row = LinearLayout(context).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(context, 20), dp(context, 13), dp(context, 16), dp(context, 13))
-            minimumHeight = dp(context, 66)
-            background = RippleDrawable(ColorStateList.valueOf(0x16ffffff), null, ColorDrawable(-1))
-            isFocusable = true
-        }
-        val labels = PlaybackSetupUi.column(context, 0)
-        labels.addView(
-            PlaybackSettingsUi.text(
-                context,
-                plugin.displayName,
-                16,
-                0,
-                ThemeStore.map(PlaybackSetupUi.TEXT),
-            ),
-        )
-        val detail = PlaybackSettingsUi.text(
-            context,
-            sectionHint(section) + " · " + statusLabel(plugin),
-            12,
-            0,
-            ThemeStore.map(PlaybackSetupUi.MUTED),
-        )
-        labels.addView(
-            detail,
-            LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(context, 4) },
-        )
-        row.addView(labels, LinearLayout.LayoutParams(0, -2, 1f))
-        row.addView(
-            ImageView(context).apply {
-                setImageDrawable(DeskIcons(4, ThemeStore.map(PlaybackSetupUi.TEXT), dp(context, 18)))
-                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-            },
-            LinearLayout.LayoutParams(dp(context, 24), dp(context, 24)),
-        )
-        row.setOnClickListener { PluginsActivity.openPlugin(context, plugin.pluginId) }
-        return row
-    }
-
-    private fun sectionHint(section: String): String = when (section) {
-        "accounts" -> Lang.t("Account")
-        "audio" -> Lang.t("Playback provider")
-        else -> Lang.t("Downloads and cache")
-    }
-
-    private fun statusLabel(plugin: DiscoveredPlugin): String =
-        when (host.trustStore.approvalStateFor(plugin)) {
-            PluginApprovalState.PENDING_APPROVAL -> Lang.t("Approval required")
-            PluginApprovalState.REVOKED_CERT_CHANGED -> Lang.t("Signature changed, approval required")
-            PluginApprovalState.APPROVED_DISABLED -> Lang.t("Disabled")
-            PluginApprovalState.APPROVED_ENABLED -> Lang.t("Enabled")
         }
 
     /**
@@ -245,36 +164,151 @@ class PluginProviderBridge(private val host: PluginHost) : ProviderBridge {
         val track = PluginRoutes.descriptor(model, tier, pinned = false)
         sweepStaleStaging(appContext)
         PluginRoutes.beginDownload(PluginRoutes.DownloadJob(appContext, model, callback))
-        jobs.launch {
-            val outcome = try {
-                runDownload(appContext, model, host, track, tier)
+        val reported = AtomicBoolean(false)
+        val job = jobs.launch(start = CoroutineStart.LAZY) {
+            try {
+                val outcome = try {
+                    runDownload(appContext, model, host, track, tier, losslessOnly = false)
+                } catch (error: kotlinx.coroutines.CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    Log.w(TAG, "Plugin download ended before completion", error)
+                    DownloadResult.Failed(DownloadRules.message(DownloadRules.Failure.OTHER))
+                } finally {
+                    PluginRoutes.endDownload(track.spotishitTrackId)
+                }
+                withContext(Dispatchers.Main) {
+                    if (!reported.compareAndSet(false, true)) return@withContext
+                    val saved = outcome is DownloadResult.Saved
+                    if (outcome is DownloadResult.Failed) SongPlayer.lastDownloadError = outcome.message
+                    DownloadReuse.complete(callback, saved)
+                    if (saved) SongPlayer.onDownloadsChanged?.invoke()
+                }
             } catch (error: kotlinx.coroutines.CancellationException) {
+                // The listener stopped the download: the request ends as not saved, once.
+                Log.i(TAG, "download of '${model.title}' stopped by the listener")
+                withContext(kotlinx.coroutines.NonCancellable + Dispatchers.Main) {
+                    if (reported.compareAndSet(false, true)) {
+                        SongPlayer.lastDownloadError = STOPPED_MESSAGE
+                        runCatching { DownloadReuse.complete(callback, false) }
+                    }
+                }
                 throw error
-            } catch (error: Exception) {
-                Log.w(TAG, "Plugin download ended before completion", error)
-                DownloadResult.Failed(DownloadRules.message(DownloadRules.Failure.OTHER))
             } finally {
-                PluginRoutes.endDownload(track.spotishitTrackId)
-            }
-            withContext(Dispatchers.Main) {
-                val saved = outcome is DownloadResult.Saved
-                if (outcome is DownloadResult.Failed) SongPlayer.lastDownloadError = outcome.message
-                DownloadReuse.complete(callback, saved)
-                if (saved) SongPlayer.onDownloadsChanged?.invoke()
+                running.remove(model.url, coroutineContext[Job])
             }
         }
+        running[model.url] = job
+        job.start()
         return true
     }
+
+    /**
+     * Stops the plugin downloads of the songs with addresses [urls] that are in progress. Each
+     * stopped request ends as not saved, and a partly transferred file is not kept. Returns the
+     * number of requests stopped.
+     */
+    fun cancelDownloads(urls: Collection<String>): Int {
+        var stopped = 0
+        for (url in urls) {
+            val job = running.remove(url) ?: continue
+            job.cancel()
+            stopped++
+        }
+        if (stopped > 0) Log.i(TAG, "stopped $stopped download(s) in progress")
+        return stopped
+    }
+
+    /**
+     * Asks the sources in the Downloads order that can deliver lossless audio for a lossless copy
+     * of [song], which is saved in a lossy format. The lossless file replaces the saved one (the
+     * music folder keeps the better copy and removes the other). When no such source has the song,
+     * the saved file stays as it is. Returns false when no request was started, for example because
+     * the download quality is not lossless. Otherwise [done] is called once on the main thread,
+     * with true when the song now has a lossless file, and otherwise with a short note when a
+     * source that can deliver lossless audio needs its sign-in renewed.
+     */
+    fun upgrade(context: Context, song: SongsModel, done: (Boolean, String?) -> Unit): Boolean {
+        if (!PluginRoutes.downloadRouted()) return false
+        val host = PluginRoutes.host() ?: return false
+        val appContext = context.applicationContext
+        val tier = PluginRoutes.downloadTier(appContext)
+        if (!PluginRoutes.isLosslessTier(tier)) return false
+        val track = PluginRoutes.descriptor(song, tier, pinned = false)
+        sweepStaleStaging(appContext)
+        PluginRoutes.beginDownload(PluginRoutes.DownloadJob(appContext, song, null))
+        val reported = AtomicBoolean(false)
+        val job = jobs.launch(start = CoroutineStart.LAZY) {
+            try {
+                val before = withContext(Dispatchers.IO) { savedPath(appContext, song) }
+                val outcome = try {
+                    runDownload(appContext, song, host, track, tier, losslessOnly = true)
+                } catch (error: kotlinx.coroutines.CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    Log.w(TAG, "Lossless copy request ended before completion", error)
+                    DownloadResult.Failed(DownloadRules.message(DownloadRules.Failure.OTHER))
+                } finally {
+                    PluginRoutes.endDownload(track.spotishitTrackId)
+                }
+                val upgraded = withContext(Dispatchers.IO) {
+                    if (outcome !is DownloadResult.Saved) return@withContext false
+                    val after = savedPath(appContext, song)
+                    // The lookup index drops the replaced file at once, so the song is not counted twice.
+                    if (before != null && before != after) DownloadRecognition.forgetFiles(appContext, listOf(before))
+                    com.music.spotui.downloads.DownloadSources.formatOfFile(after)?.second == true
+                }
+                val signIn = (outcome as? DownloadResult.Failed)?.signInNeeded?.takeIf { !upgraded }
+                Log.i(
+                    TAG,
+                    "lossless copy of '${song.title}': " + when {
+                        upgraded -> "saved"
+                        signIn != null -> "$signIn needs its sign-in renewed, saved file kept"
+                        else -> "none found, saved file kept"
+                    },
+                )
+                withContext(Dispatchers.Main) {
+                    if (!reported.compareAndSet(false, true)) return@withContext
+                    if (outcome is DownloadResult.Failed) SongPlayer.lastDownloadError = outcome.message
+                    done(upgraded, signIn?.let { "$it needs you to sign in again · kept the saved file" })
+                    if (upgraded) SongPlayer.onDownloadsChanged?.invoke()
+                }
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                // Stopped by the listener: the song keeps its saved file.
+                withContext(kotlinx.coroutines.NonCancellable + Dispatchers.Main) {
+                    if (reported.compareAndSet(false, true)) done(false, null)
+                }
+                throw error
+            } finally {
+                running.remove(song.url, coroutineContext[Job])
+            }
+        }
+        running[song.url] = job
+        job.start()
+        return true
+    }
+
+    /** The saved file of [song] from the download index, else from the music folder scan. */
+    private fun savedPath(context: Context, song: SongsModel): String? =
+        downloadedPathForQuery(context, song.url)?.takeIf { it.isNotBlank() && File(it).isFile }
+            ?: DownloadRecognition.recognizedPath(context, song, null, false)?.takeIf { it.isNotBlank() }
 
     /** How a plugin download request ended. */
     private sealed class DownloadResult {
         object Saved : DownloadResult()
-        class Failed(val message: String) : DownloadResult()
+        /** [signInNeeded] names a source that refused because its sign-in has to be renewed. */
+        class Failed(val message: String, val signInNeeded: String? = null) : DownloadResult()
     }
 
     /**
      * Runs the dispatch and the save for one request. A stalled transfer is dispatched again up to
      * [DownloadRules.MAX_ATTEMPTS] times; any other failure ends the request at once.
+     *
+     * The request follows the identity rules of playback: for a track the catalog reports as not
+     * playable the catalog sources are left out ([PluginRoutes.unplayableExclusions]), and each
+     * finished file is checked by [checkDownloadedFile] before it is saved. With [losslessOnly]
+     * (a lossless copy of a saved song) the sources that cannot deliver lossless audio are left out
+     * too, and a song that is already saved is not treated as done.
      */
     private suspend fun runDownload(
         appContext: Context,
@@ -282,25 +316,57 @@ class PluginProviderBridge(private val host: PluginHost) : ProviderBridge {
         host: PluginHost,
         track: TrackDescriptor,
         tier: String,
+        losslessOnly: Boolean,
     ): DownloadResult {
-        val resolvedIsrc = runCatching { PluginRoutes.resolveIdentity(track) }.getOrNull()?.isrc
-        val bestIsrc = resolvedIsrc?.takeIf { it.isNotBlank() } ?: track.isrc
-        if (DownloadRecognition.findMatchWithIsrc(appContext, model, bestIsrc, true) != null) {
+        val identity = runCatching { PluginRoutes.resolveIdentity(track) }.getOrNull()
+        val bestIsrc = identity?.isrc?.takeIf { it.isNotBlank() } ?: track.isrc
+        if (!losslessOnly && DownloadRecognition.findMatchWithIsrc(appContext, model, bestIsrc, true) != null) {
             Log.i(TAG, "skipping plugin download for '${model.title}'; already recognized locally")
             return DownloadResult.Saved
         }
+        val expectedMs = track.durationMs.takeIf { it > 0L } ?: identity?.durationMs ?: 0L
+        val excluded = PluginRoutes.unplayableExclusions(model) +
+            if (losslessOnly) PluginRoutes.lossySourceIds() else emptySet()
+        if (PluginRoutes.unplayableExclusions(model).isNotEmpty()) {
+            Log.i(TAG, "'${model.title}' is not playable in the catalog; its download leaves out the catalog sources")
+        }
         val staging = File(appContext.cacheDir, "plugin-downloads").apply { mkdirs() }
+        // Find the best quality (Lossless downloads): every lossless source is asked and the best
+        // file is kept, unless the first one is already the highest quality.
+        val bestSearch = PluginRoutes.isLosslessTier(tier) &&
+            com.music.spotui.extensions.SourceRules.bestQuality(appContext)
+        if (bestSearch) Log.i(TAG, "download of '${model.title}' searches every lossless source for the best file")
+        // Without the best-quality search, a Lossless download takes the first lossless file. A
+        // lossless source that sends a compressed file is kept as a fallback while the other
+        // lossless sources are asked; the sources without lossless audio follow only when none of
+        // them has a lossless file (the dispatcher asks lossless sources first at this tier).
+        val rank: (suspend (DownloadOutcome) -> com.music.spotui.plugin.host.dispatch.DownloadRank?)? = when {
+            bestSearch -> { outcome -> DownloadQualityRank.read(appContext, outcome) }
+            PluginRoutes.isLosslessTier(tier) && !losslessOnly -> { outcome -> DownloadQualityRank.firstLossless(outcome) }
+            else -> null
+        }
         var attempt = 0
         while (true) {
             attempt++
             when (val result = host.dispatcher.startDownload(
                 track, staging, preferredQuality = tier,
                 onProgress = { SongPlayer.updateDownloadProgress(model.url, it.bytesWritten, it.totalBytes) },
+                excludedProviderIds = excluded,
+                verify = { outcome -> checkDownloadedFile(model, host, track, expectedMs, outcome, losslessOnly) },
+                rank = rank,
             )) {
                 is PluginHostResult.Success -> {
                     Log.i(TAG, "plugin download for '${model.title}' tier=$tier served by ${result.value.providerId}")
                     return when (saveBounded(appContext, model, result.value)) {
-                        true -> DownloadResult.Saved
+                        true -> {
+                            // A built-in provider that saved the file itself records its own source.
+                            if (!result.value.committed) {
+                                com.music.spotui.downloads.DownloadSources.record(
+                                    appContext, model.url, result.value.providerId, result.value.metadata,
+                                )
+                            }
+                            DownloadResult.Saved
+                        }
                         false -> DownloadResult.Failed(DownloadRules.message(DownloadRules.Failure.SAVE_FAILED))
                         null -> DownloadResult.Failed(DownloadRules.message(DownloadRules.Failure.SAVE_TIMED_OUT))
                     }
@@ -315,10 +381,21 @@ class PluginProviderBridge(private val host: PluginHost) : ProviderBridge {
                         Log.i(TAG, "plugin download for '${model.title}' is retried once after a stall")
                         continue
                     }
-                    return DownloadResult.Failed(DownloadRules.message(failure))
+                    return DownloadResult.Failed(DownloadRules.message(failure), signInNeededBy(result.error))
                 }
             }
         }
+    }
+
+    /** The name of the first source in [error] that refused because it needs its sign-in renewed. */
+    private fun signInNeededBy(error: PluginHostError): String? {
+        val reported = when (error) {
+            is PluginHostError.AllProvidersFailed -> error.attempts.map { it.error }
+            else -> listOf(error)
+        }.filterIsInstance<PluginHostError.PluginReported>()
+        val refusal = reported.firstOrNull { it.pluginError.code == PluginContract.ErrorCode.ERROR_AUTH_REQUIRED }
+            ?: return null
+        return com.music.spotui.downloads.DownloadSources.nameOf(refusal.pluginId)
     }
 
     /** Maps a host error to the failure kind that decides retry and the message. */
@@ -335,6 +412,47 @@ class PluginProviderBridge(private val host: PluginHost) : ProviderBridge {
 
     private fun isStall(error: PluginHostError): Boolean =
         error is PluginHostError.Timeout && error.operation == DOWNLOAD_WATCHDOG
+
+    /**
+     * Checks a finished transfer before it is saved, with the rule playback applies to a prepared
+     * stream: the length of its audio must match the catalog length of the track (see
+     * [TrackIdentityCheck]). A provider whose file does not match served another recording; it is
+     * recorded as such, so playback and later downloads skip it for this track, and the next
+     * provider is asked. With [losslessOnly] the file must also hold lossless audio. Returns the
+     * reason the file is not saved, or null when it is.
+     */
+    private fun checkDownloadedFile(
+        model: SongsModel,
+        host: PluginHost,
+        track: TrackDescriptor,
+        expectedMs: Long,
+        outcome: DownloadOutcome,
+        losslessOnly: Boolean,
+    ): PluginHostError? {
+        val file = outcome.stagingFile ?: return null
+        val providerId = outcome.providerId
+        val name = com.music.spotui.downloads.DownloadSources.nameOf(providerId)
+        if (losslessOnly && !DownloadFileCheck.lossless(file, outcome.metadata)) {
+            Log.i(TAG, "download of '${model.title}' from $providerId is not lossless; asking the next source")
+            return notSaved(providerId, "$name sent a compressed file, not a lossless one")
+        }
+        val actualMs = DownloadFileCheck.lengthMs(file)
+        val catalogSource = PluginRoutes.isCatalogSource(providerId)
+        if (!TrackIdentityCheck.lengthMismatch(expectedMs, actualMs, catalogSource)) return null
+        Log.w(
+            TAG,
+            "download of '${model.title}' from $providerId lasts ${actualMs / 1000} s but the track lasts " +
+                "${expectedMs / 1000} s (catalogSource=$catalogSource); asking the next source",
+        )
+        host.dispatcher.reportWrongTrack(providerId, track)
+        return notSaved(providerId, "$name sent a different recording (${actualMs / 1000} s, the song is ${expectedMs / 1000} s)")
+    }
+
+    private fun notSaved(providerId: String, message: String): PluginHostError =
+        PluginHostError.PluginReported(
+            providerId,
+            com.music.spotui.plugin.api.v1.PluginError(code = PluginContract.ErrorCode.ERROR_NOT_FOUND, message = message),
+        )
 
     /**
      * Commits a finished transfer on its own thread and waits at most [DownloadRules.SAVE_LIMIT_MS].
@@ -576,10 +694,11 @@ class PluginProviderBridge(private val host: PluginHost) : ProviderBridge {
         return commitDownload(appContext, song, staged, File(folder, "${song.id}.$extension")) != null
     }
 
-    private fun dp(context: Context, value: Int): Int = PlaybackSetupUi.dp(context, value)
-
     private companion object {
         const val TAG: String = "SpotishitPlugins"
+
+        /** The reason shown for a download the listener stopped. */
+        const val STOPPED_MESSAGE: String = "Stopped"
 
         /** Operation name the host uses for the download watchdog timeout. */
         const val DOWNLOAD_WATCHDOG: String = "downloadWatchdog"

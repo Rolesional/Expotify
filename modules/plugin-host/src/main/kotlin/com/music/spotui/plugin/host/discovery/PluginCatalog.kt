@@ -30,7 +30,6 @@ class PluginCatalog(
     /** Re-queries [discoverySource] and publishes the updated plugin snapshot. */
     fun refresh(): List<DiscoveredPlugin> {
         val discovered = discoverySource.discoverInstalled()
-            .filterNot { it.pluginId == ProviderDefaults.RETIRED_OCTAVE_ID || it.packageName == ProviderDefaults.RETIRED_OCTAVE_ID }
             .sortedWith(
                 compareBy(
                     { it.pluginId },

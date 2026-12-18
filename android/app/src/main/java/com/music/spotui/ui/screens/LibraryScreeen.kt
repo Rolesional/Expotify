@@ -28,6 +28,7 @@ import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
@@ -61,6 +62,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -86,9 +88,6 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -152,7 +151,6 @@ import com.music.spotui.data.preferences.setLibraryGridView
 import com.music.spotui.data.preferences.setLibraryCustomOrder
 import com.music.spotui.data.preferences.setLibraryPlaylistFilterActive
 import com.music.spotui.data.preferences.setLibrarySortOrder
-import com.music.spotui.desk.Desk
 import com.music.spotui.dj.DjUi
 import com.music.spotui.local.LocalGroupRow
 import com.music.spotui.local.LocalGroupRowDivider
@@ -189,7 +187,7 @@ import kotlin.math.sin
 
 private val LibraryCrimson = Color(0xFF20262B)
 private val LibraryDeepCrimson = Color(0xFF111618)
-private val LibraryListArtworkSize = 56.dp
+internal val LibraryListArtworkSize = 56.dp
 
 /**
  * The "Your Library" screen: header, filter chips, sort bar and the saved
@@ -216,7 +214,6 @@ fun LibraryScreen(
     val entriesResponse by viewModel.entries.collectAsState()
     val accountResponse by viewModel.account.collectAsState()
     val artists by viewModel.followedArtists.collectAsState()
-    val snackbarHostState = remember { SnackbarHostState() }
     LaunchedEffect(viewModel) { viewModel.refreshIfStale() }
     RefreshCatalogOnConnectionChange(viewModel::refresh)
 
@@ -225,6 +222,8 @@ fun LibraryScreen(
     var initialOrder by remember { mutableStateOf<List<String>>(emptyList()) }
     var draftOrder by remember { mutableStateOf<List<String>?>(null) }
     val editing = draftOrder != null
+    // An unsaved order exists only in this composition.
+    com.music.spotui.ui.HiddenUiRelease.KeepWhile(editing, "library order")
     BackHandler(enabled = editing) { draftOrder = null }
     var searchActive by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
@@ -237,6 +236,9 @@ fun LibraryScreen(
     var feedback by remember { mutableStateOf<String?>(null) }
 
     val filter = LibraryFilter.valueOf(filterName)
+    // Followed podcast shows for the Podcasts filter, read from the account at most every few minutes.
+    val followedShows by com.music.spotui.podcast.Podcasts.followed.collectAsState()
+    LaunchedEffect(Unit) { com.music.spotui.podcast.Podcasts.refreshFollowed(context) }
     val owner = PlaylistOwnerFilter.valueOf(ownerName)
     val sortOrder = LibrarySortOrder.entries.firstOrNull { it.name == sortName } ?: LibrarySortOrder.RECENTS
     val entries = (entriesResponse as? Response.Success<List<LibraryEntry>>)?.data.orEmpty()
@@ -294,9 +296,17 @@ fun LibraryScreen(
         )
     }
 
+    // Short confirmations from the row menu and the refresh button use the shared notice pill.
     LaunchedEffect(feedback) {
         feedback?.let {
-            snackbarHostState.showSnackbar(it)
+            val lower = it.lowercase()
+            val kind = when {
+                lower.startsWith("couldn't") -> com.music.spotui.update.AppNoticeKind.ERROR
+                lower.startsWith("removed") || lower.startsWith("unfollowed") -> com.music.spotui.update.AppNoticeKind.DELETED
+                lower.startsWith("saved") -> com.music.spotui.update.AppNoticeKind.SUCCESS
+                else -> com.music.spotui.update.AppNoticeKind.INFO
+            }
+            com.music.spotui.update.AppNotice.show(Lang.t(it), kind)
             feedback = null
         }
     }
@@ -335,7 +345,7 @@ fun LibraryScreen(
         ),
     ) {
         LibraryAmbientBackdrop()
-        Column(Desk.noStatusBarsPadding(Modifier.fillMaxSize()) as Modifier) {
+        Column(Modifier.fillMaxSize().statusBarsPadding()) {
             LibraryHeader(
                 account = account,
                 searchActive = searchActive,
@@ -367,6 +377,7 @@ fun LibraryScreen(
                     filter = filter,
                     ownerFilter = owner,
                     showLocalChip = modes.local,
+                    showPodcastChip = !followedShows.isNullOrEmpty() || filter == LibraryFilter.PODCASTS,
                     onFilterSelected = {
                         filterName = if (it == filter) "ALL" else it.name
                         setLibraryPlaylistFilterActive(context, filterName == "PLAYLISTS")
@@ -380,6 +391,7 @@ fun LibraryScreen(
                         setLibraryPlaylistFilterActive(context, false)
                         ownerName = "ALL"
                     },
+                    onServers = { navController.navigate(com.music.spotui.ui.navigation.Routes.Servers.route) },
                 )
             }
             if (editing) {
@@ -400,7 +412,7 @@ fun LibraryScreen(
                         draftOrder = null
                     },
                 )
-            } else if (filter != LibraryFilter.ON_THIS_PHONE) {
+            } else if (filter != LibraryFilter.ON_THIS_PHONE && filter != LibraryFilter.PODCASTS) {
                 LibrarySortBar(
                     sortOrder = sortOrder,
                     count = items.size,
@@ -414,7 +426,11 @@ fun LibraryScreen(
                 )
             }
             Box(Modifier.weight(1f), contentAlignment = Alignment.TopStart) {
-                if (filter == LibraryFilter.ON_THIS_PHONE && modes.local) {
+                if (filter == LibraryFilter.PODCASTS) {
+                    LibraryPodcastSection(followedShows, query, grid) { show ->
+                        navController.navigate(com.music.spotui.ui.navigation.showRoute(show.id, show.name))
+                    }
+                } else if (filter == LibraryFilter.ON_THIS_PHONE && modes.local) {
                     LocalLibrarySection(query = query, showSubChips = true)
                 } else when (entriesResponse) {
                     is Response.Loading<*> -> LibrarySkeleton(grid)
@@ -451,23 +467,6 @@ fun LibraryScreen(
 
                     else -> LibraryErrorState { viewModel.refresh() }
                 }
-            }
-        }
-        SnackbarHost(
-            hostState = snackbarHostState,
-            modifier = Modifier.align(Alignment.BottomCenter).padding(horizontal = 18.dp, vertical = 136.dp),
-        ) { data ->
-            Surface(
-                shape = LookUi.round(16f),
-                color = ZiroSurfaceSoft,
-            ) {
-                Text(
-                    data.visuals.message,
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 15.dp),
-                    color = ZiroTextPrimary,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
             }
         }
     }
@@ -573,7 +572,7 @@ private fun LibraryHeader(
                     onClick = onOpenAccount,
                     label = "Open account menu",
                     shape = CircleShape,
-                    modifier = Desk.hideModifier(Modifier.size(48.dp)) as Modifier,
+                    modifier = Modifier.size(48.dp),
                 ) {
                     Box(
                         LookUi.bgd(
@@ -606,7 +605,7 @@ private fun LibraryHeader(
                     "Your Library",
                     Modifier.weight(1f).padding(start = 8.dp, end = 6.dp),
                     ZiroTextPrimary.value.toLong(),
-                    Desk.libraryTitle(25.sp.packedValue),
+                    25.sp.packedValue,
                     null,
                     FontWeight.Black,
                     null,
@@ -668,7 +667,7 @@ private fun LibraryIconButton(
         onClick = onClick,
         label = label,
         shape = CircleShape,
-        modifier = Modifier.size(Desk.compact(48f).dp),
+        modifier = Modifier.size(48.dp),
     ) {
         Box(
             LookUi.bg(
@@ -693,19 +692,18 @@ private fun LibraryFilterRow(
     filter: LibraryFilter,
     ownerFilter: PlaylistOwnerFilter,
     showLocalChip: Boolean,
+    showPodcastChip: Boolean,
     onFilterSelected: (LibraryFilter) -> Unit,
     onOwnerSelected: (PlaylistOwnerFilter) -> Unit,
     onClearFilter: () -> Unit,
+    onServers: () -> Unit,
 ) {
     val scrollState = rememberScrollState()
     Row(
-        modifier = Desk.filterRowModifier(
-            Modifier
-                .fillMaxWidth()
-                .horizontalScroll(scrollState)
-                .padding(horizontal = 14.dp, vertical = 4.dp),
-            scrollState,
-        ) as Modifier,
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(scrollState)
+            .padding(horizontal = 14.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -739,7 +737,11 @@ private fun LibraryFilterRow(
             }
         }
         LibraryFilter.entries
-            .filter { it != LibraryFilter.ALL && (showLocalChip || it != LibraryFilter.ON_THIS_PHONE) }
+            .filter {
+                it != LibraryFilter.ALL &&
+                    (showLocalChip || it != LibraryFilter.ON_THIS_PHONE) &&
+                    (showPodcastChip || it != LibraryFilter.PODCASTS)
+            }
             .forEach { entry ->
             LibraryFilterChip(
                 filter = entry,
@@ -755,6 +757,40 @@ private fun LibraryFilterRow(
                     )
                 }
             }
+        }
+        if (filter == LibraryFilter.ALL) ServersChip(onServers)
+    }
+}
+
+/** Opens Your servers, the music on the listener's own servers. It is a link, not a filter. */
+@Composable
+private fun ServersChip(onClick: () -> Unit) {
+    AnimatedPressable(
+        onClick = onClick,
+        label = "Open your servers",
+        shape = LookUi.round(24f),
+    ) {
+        Row(
+            Modifier
+                .heightIn(min = 38.dp)
+                .let { LookUi.bg(it, ZiroSurfaceRaised.copy(alpha = 0.94f).value.toLong(), LookUi.round(24f)) }
+                .border(1.dp, ZiroOutline.copy(alpha = 0.62f), LookUi.round(24f))
+                .padding(start = 11.dp, end = 14.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                androidx.compose.ui.res.painterResource(com.music.spotui.R.drawable.ic_server),
+                contentDescription = null,
+                tint = ZiroTextPrimary,
+                modifier = Modifier.size(17.dp),
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                Lang.t("Servers"),
+                color = ZiroTextPrimary,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
         }
     }
 }
@@ -1090,6 +1126,23 @@ fun LibraryGridCard(
     }
 }
 
+/**
+ * Address of the cover image that [LibraryArtwork] shows for this item, or null when it draws a
+ * built-in picture instead (Liked Songs, Downloads) or the item has no cover.
+ */
+internal fun LibraryUiItem.libraryCover(): String? {
+    if (this is LibraryUiItem.Entry &&
+        (value.spotifyId == Api.HomeCache.LIKED_SONGS_ID || value.spotifyId == Api.HomeCache.DOWNLOADS_ID)
+    ) {
+        return null
+    }
+    val cover = when (this) {
+        is LibraryUiItem.Entry -> value.coverUri
+        is LibraryUiItem.Artist -> value.coverUri
+    }
+    return cover.takeIf { it.isNotBlank() }
+}
+
 @Composable
 internal fun LibraryArtwork(
     item: LibraryUiItem,
@@ -1132,13 +1185,13 @@ internal fun LibraryArtwork(
             }
 
             coverUri.isNotBlank() -> {
-                GlideImage(
-                    model = coverUri,
-                    contentDescription = "${item.title} artwork",
+                // The shared cover image draws no loading picture for a cover shown before, so
+                // covers read back from disk while the list scrolls do not flash a placeholder.
+                com.music.spotui.ui.components.ResilientArtworkImage(
+                    url = coverUri,
                     modifier = Modifier.fillMaxSize(),
-                    contentScale = ContentScale.Crop,
-                    loading = placeholder(R.drawable.placeholder),
-                    failure = placeholder(R.drawable.placeholder),
+                    compact = true,
+                    contentDescription = "${item.title} artwork",
                 )
                 Box(
                     Modifier.fillMaxSize().background(
@@ -1278,16 +1331,12 @@ private fun LibraryEmptyState(
     onRefresh: () -> Unit,
 ) {
     val transition = rememberInfiniteTransition(label = "empty-pulse")
-    val scaleState = Desk.ambientFloat(
-        transition,
+    val scaleState = transition.animateFloat(
         0.94f,
         1.06f,
         infiniteRepeatable(tween<Float>(1500, easing = FastOutSlowInEasing), RepeatMode.Reverse),
         "empty-scale",
-        currentComposer,
-        0,
-        0,
-    ) as State<Float>
+    )
     Column(
         Modifier.fillMaxSize().padding(horizontal = 32.dp, vertical = 28.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -1392,16 +1441,12 @@ private fun LibraryErrorState(onRetry: () -> Unit) {
 @Composable
 private fun LibrarySkeleton(grid: Boolean) {
     val transition = rememberInfiniteTransition(label = "library-shimmer")
-    val shimmerState = Desk.ambientFloat(
-        transition,
+    val shimmerState = transition.animateFloat(
         0.28f,
         0.72f,
         infiniteRepeatable(tween<Float>(920, easing = FastOutSlowInEasing), RepeatMode.Reverse),
         "shimmer-alpha",
-        currentComposer,
-        0,
-        0,
-    ) as State<Float>
+    )
     val shimmer = shimmerState.value
     val bar = ZiroSurfaceRaised.copy(alpha = shimmer)
 
@@ -1496,6 +1541,7 @@ private fun LibrarySkeleton(grid: Boolean) {
 @Composable
 private fun AccountAvatar(url: String, size: Dp) {
     GlideImage(
+        requestBuilderTransform = com.music.spotui.ui.components.LeanArtwork.transform,
         model = url,
         contentDescription = "Account profile picture",
         modifier = Modifier.size(size).clip(CircleShape),
@@ -1525,7 +1571,7 @@ private fun LibrarySortSheet(
     onGridChange: (Boolean) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    ModalBottomSheet(
+    com.music.spotui.ui.components.AppModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = ZiroSurface,
@@ -1701,13 +1747,10 @@ private fun LocalFilterRow(
 ) {
     val scrollState = rememberScrollState()
     Row(
-        modifier = Desk.filterRowModifier(
-            Modifier
-                .fillMaxWidth()
-                .horizontalScroll(scrollState)
-                .padding(horizontal = 16.dp, vertical = 7.dp),
-            scrollState,
-        ) as Modifier,
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(scrollState)
+            .padding(horizontal = 16.dp, vertical = 7.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -1812,7 +1855,7 @@ private fun LocalLibraryScreen(navController: NavController) {
         ),
     ) {
         LibraryAmbientBackdrop()
-        Column(Desk.noStatusBarsPadding(Modifier.fillMaxSize()) as Modifier) {
+        Column(Modifier.fillMaxSize().statusBarsPadding()) {
             AnimatedContent(
                 targetState = searchActive,
                 modifier = Modifier
@@ -1897,7 +1940,7 @@ private fun LocalLibraryScreen(navController: NavController) {
                             Lang.t("Your Library"),
                             Modifier.weight(1f).padding(end = 8.dp),
                             ZiroTextPrimary.value.toLong(),
-                            Desk.libraryTitle(30.sp.packedValue),
+                            30.sp.packedValue,
                             null,
                             FontWeight.Black,
                             null,

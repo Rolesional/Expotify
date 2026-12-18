@@ -115,7 +115,7 @@ final class SpicyLyricsSettingsDialog extends Dialog {
         // Spicy Lyrics database section.
         LinearLayout catalogSection = sectionBox(context);
         catalogSection.addView(sectionTitle("Spicy Lyrics database"));
-        catalogStatus = noteLabel("The shared native connection fetches the best available sync. A personal key is optional.");
+        catalogStatus = noteLabel("Spicy Lyrics catalog access is unconfigured.");
         LinearLayout.LayoutParams csp = new LinearLayout.LayoutParams(-1, -2);
         csp.topMargin = dp(8);
         csp.bottomMargin = dp(10);
@@ -143,16 +143,16 @@ final class SpicyLyricsSettingsDialog extends Dialog {
             String value = catalogInput.getText() == null ? "" : catalogInput.getText().toString();
             host.onSaveCatalogKey(value);
         }), actionButtonParams());
-        catalogActions.addView(pillButton("Use shared", 12f, false, v -> {
+        catalogActions.addView(pillButton("Reset key", 12f, false, v -> {
             host.onSaveCatalogKey("");
         }), actionButtonParams());
-        catalogActions.addView(pillButton("Get my key", 12f, false, v -> {
+        catalogActions.addView(pillButton("Dashboard", 12f, false, v -> {
             host.onOpenCatalogDashboard();
         }), actionButtonParams());
         catalogSection.addView(catalogActions);
 
         TextView catalogNote = noteLabel(
-                "The shared public connection can reach its rate limit. Add Spicy Player from its app catalog to get a personal native key with a separate quota.");
+                "Public sources provide lyrics while the Spicy Lyrics catalog is unavailable.");
         LinearLayout.LayoutParams cnp = new LinearLayout.LayoutParams(-1, -2);
         cnp.topMargin = dp(10);
         catalogSection.addView(catalogNote, cnp);
@@ -244,6 +244,13 @@ final class SpicyLyricsSettingsDialog extends Dialog {
         }));
         card.addView(noteWithBottom("Start 300 ms before a tapped lyric line.", 14));
 
+        // The renderer is chosen when lyrics open; this was in Settings > Lyrics before that page
+        // moved into the lyrics screen.
+        card.addView(toggleRow(context, "Studio lyrics", false, checked -> context
+                .getSharedPreferences("settings_prefs", Context.MODE_PRIVATE).edit()
+                .putString("spicy_lyrics_style", checked ? "studio" : "classic").apply()));
+        card.addView(noteWithBottom("Shows the next time lyrics open.", 14));
+
         TextView done = pillButton("Done", 14f, true, v -> dismiss());
         LinearLayout.LayoutParams dpDone = new LinearLayout.LayoutParams(-2, -2);
         dpDone.gravity = Gravity.END;
@@ -268,9 +275,9 @@ final class SpicyLyricsSettingsDialog extends Dialog {
         updateCatalogState(
                 cfg.catalogConfigured
                         ? (cfg.catalogShared
-                                ? "Shared native connection active. A personal key is optional."
+                                ? "Using the Spotishit build’s client key."
                                 : "Own client key configured. New tracks check the live Spicy database.")
-                        : "The shared native connection fetches the best available sync. A personal key is optional.");
+                        : "Spicy Lyrics catalog access is unconfigured.");
         setOnDismissListener(d -> {
             polling = false;
             main.removeCallbacks(pollTtml);

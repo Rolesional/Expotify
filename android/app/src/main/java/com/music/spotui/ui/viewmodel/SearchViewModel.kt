@@ -26,6 +26,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
 /**
@@ -64,7 +65,7 @@ class SearchViewModel @Inject constructor(
         _songs.value = Response.Success(emptyList())
     }
 
-    fun updateQueue(songs: List<SongsModel>) = currentSongState.updateQueue(songs)
+    fun updateQueue(songs: List<SongsModel>) = currentSongState.replaceQueueByUser(songs)
 
     /**
      * Start playback of a single search result as a *radio*, the way Spotify does:
@@ -74,16 +75,23 @@ class SearchViewModel @Inject constructor(
      * if the user has since started something else.
      */
     fun startRadioFromSong(song: SongsModel) {
-        currentSongState.updateQueue(listOf(song))
+        currentSongState.replaceQueueByUser(listOf(song))
+        // The recommendations extend this radio only while the listener has made no other choice,
+        // even one that holds the same single song (a one-song playlist).
+        val choice = currentSongState.latestUserChoice()
         val seed = song.spotifyTrackId
         if (seed.isBlank()) return
         viewModelScope.launch(Dispatchers.IO) {
             val recs = repository.provideRecommendations(listOf(seed))
-            val current = currentSongState.queue.value
-            // Only extend if this radio is still the active queue (user didn't tap away).
-            if (current.size == 1 && current.first().id == song.id) {
-                val fresh = recs.filter { it.id != song.id }
-                if (fresh.isNotEmpty()) currentSongState.updateQueue(current + fresh)
+            // The queue is checked and changed on the main thread, so a result that arrives after
+            // the listener started something else is dropped.
+            withContext(Dispatchers.Main) {
+                val current = currentSongState.queue.value
+                // Only extend if this radio is still the active queue (user didn't tap away).
+                if (currentSongState.isLatestUserChoice(choice) && current.size == 1 && current.first().id == song.id) {
+                    val fresh = recs.filter { it.id != song.id }
+                    if (fresh.isNotEmpty()) currentSongState.updateQueue(current + fresh)
+                }
             }
         }
     }

@@ -23,6 +23,8 @@ import com.music.spotui.plugin.api.v1.PlaybackSnapshot
 import com.music.spotui.plugin.api.v1.PluginError
 import com.music.spotui.plugin.api.v1.PluginStatus
 import com.music.spotui.plugin.api.v1.PrefetchHint
+import com.music.spotui.plugin.api.v1.RadioSection
+import com.music.spotui.plugin.api.v1.RadioStation
 import com.music.spotui.plugin.api.v1.SettingItem
 import com.music.spotui.plugin.api.v1.StreamResult
 import com.music.spotui.plugin.api.v1.TrackDescriptor
@@ -32,6 +34,7 @@ import com.music.spotui.plugin.host.debug.ExtensionDebug
 import com.music.spotui.plugin.host.PluginHostResult
 import com.music.spotui.plugin.host.ProviderAttemptError
 import com.music.spotui.plugin.host.binding.PluginBindingManager
+import com.music.spotui.plugin.host.binding.SESSION_NOT_RUNNING
 import com.music.spotui.plugin.host.bundle.SitePolicy
 import com.music.spotui.plugin.host.conditions.DeviceConditionsProvider
 import com.music.spotui.plugin.host.discovery.DiscoveredPlugin
@@ -48,10 +51,12 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -96,8 +101,49 @@ class PluginDispatcher(
      */
     private val unavailableFile: File? = missCacheFile?.let { File(it.parentFile, "plugin-track-unavailable.txt") },
     private val clockMs: () -> Long = { System.currentTimeMillis() },
+    /** API 1.6: hosts the listener added for an extension, see [com.music.spotui.plugin.host.bundle.ListenerSites]. */
+    private val listenerSites: (String) -> List<String> = { emptyList() },
+    /** Records how long each source takes to answer a playback lookup; null records nothing. */
+    val sourceTimings: SourceTimings? = null,
 ) {
     private val prefetchEpoch = AtomicLong(0L)
+
+    /**
+     * When true, a download gives each extension more time: [PATIENT_DOWNLOAD_HANDSHAKE_MS] to
+     * accept the request and [PATIENT_DOWNLOAD_WATCHDOG_MS] without progress before the next
+     * source is asked. Set from the listener's "Wait for slow extensions" download setting.
+     * Playback is not affected.
+     */
+    @Volatile
+    var patientDownloads: Boolean = false
+
+    private val downloadHandshakeMs: Long
+        get() = if (patientDownloads) {
+            maxOf(timeoutConfig.downloadHandshakeTimeoutMs, PATIENT_DOWNLOAD_HANDSHAKE_MS)
+        } else {
+            timeoutConfig.downloadHandshakeTimeoutMs
+        }
+
+    private val downloadWatchdogMs: Long
+        get() = if (patientDownloads) {
+            maxOf(timeoutConfig.downloadWatchdogTimeoutMs, PATIENT_DOWNLOAD_WATCHDOG_MS)
+        } else {
+            timeoutConfig.downloadWatchdogTimeoutMs
+        }
+
+    /**
+     * Prefetch hints already delivered, keyed by the hint's source context and [trackMissKey]. An
+     * extension keeps what it prepared, or its answer that it does not carry the track, so the
+     * same track in the same context at the same or a later batch position is not delivered again
+     * within [PREFETCH_HINT_REPEAT_MS]. Without this, a song on track repeat sent the same
+     * next-row hint at every loop and started the extension's process each time. A track that
+     * moves forward in its batch (the queue advanced) or appears in another context is delivered,
+     * because extensions read only some contexts and only the first tracks of a batch.
+     */
+    private val deliveredHints = java.util.concurrent.ConcurrentHashMap<String, DeliveredHint>()
+
+    /** When a hint track was delivered, whether that hint was urgent, and its batch position. */
+    private class DeliveredHint(val atMs: Long, val urgent: Boolean, val position: Int)
     private val extensionDeathUntilMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
     private val trackMissUntilMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
@@ -119,6 +165,26 @@ class PluginDispatcher(
 
     /** Last time each provider served any track, used to tell a track refusal from a session problem. */
     private val lastSuccessMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    /**
+     * Time of the last network failure of each provider for each track, keyed like
+     * [trackMissKey]. A provider that keeps reporting a network failure for one track while it
+     * serves other tracks is skipped for that track for a while (see [isRepeatedNetworkFailure]).
+     */
+    private val networkFailureAtMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    /**
+     * Network failures each provider reported in a row, for any track, since its last served
+     * track. [SERVER_FAILURE_STREAK] of them hold its background requests back; see
+     * [backgroundHoldRemainingMs].
+     */
+    private val serverFailureStreaks = java.util.concurrent.ConcurrentHashMap<String, Int>()
+
+    /** End of each provider's background hold, in [monotonicMs] time. */
+    private val backgroundHoldUntilMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    /** Background holds started for each provider since its last served track. */
+    private val backgroundHolds = java.util.concurrent.ConcurrentHashMap<String, Int>()
     private val unavailablePersistDirty = java.util.concurrent.atomic.AtomicBoolean(false)
     private val missPersistDirty = java.util.concurrent.atomic.AtomicBoolean(false)
     private val missPersistExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
@@ -157,6 +223,29 @@ class PluginDispatcher(
     var accountRefusalRedirect: ((providerId: String, tried: MutableSet<String>) -> Boolean)? = null
 
     /**
+     * When it returns true, a tap asks the sources strictly one after another in the configured
+     * order: no later source is asked in parallel after the hedge delay, and a copy that a later
+     * source already holds on the device does not start ahead of an earlier source. Background
+     * work (prefetch, the next song) asks one source at a time either way.
+     */
+    @Volatile
+    var strictOrder: () -> Boolean = { false }
+
+    /**
+     * Least time between two background requests (prefetch, the predictive cache, standby) to the
+     * same extension, in milliseconds; 0, the default, leaves them unpaced. While the extension has
+     * reported a rate limit within the last hour the spacing is four times as long. Songs prepared
+     * in the background for a whole screen otherwise reach a source as a burst, and a source that
+     * answers a burst with a rate limit then also refuses the listener's next tap. Taps are never
+     * delayed; each tap holds the next background request to that extension back by one spacing.
+     */
+    @Volatile
+    var backgroundSpacingMs: Long = 0L
+
+    /** When each extension may next be asked by background work, on [monotonicMs]. */
+    private val backgroundTurns = HashMap<String, Long>()
+
+    /**
      * Optional host-installed predicate queried before sending `CAP_PREFETCH` hints to an
      * external plugin. Return false to suppress prefetch for a provider (for instance when a
      * Spotify-backed plugin should yield while Direct is playing or rate-limited).
@@ -188,6 +277,9 @@ class PluginDispatcher(
      * disabled: any failure returns [PluginHostError.PinnedUnavailable].
      * Interactive standard-quality playback gives extensions ahead of Direct a shared lookup
      * budget. If Direct declines, the pending extension lookup resumes in the original order.
+     *
+     * A background request with [upNext] prepares the song that plays next; it is not held back by
+     * the spacing of background requests ([backgroundSpacingMs]), like a tap.
      */
     @OptIn(ExperimentalCoroutinesApi::class)
     suspend fun resolvePlayback(
@@ -199,17 +291,26 @@ class PluginDispatcher(
         isCurrent: () -> Boolean = { true },
         cachedStream: (String, TrackDescriptor) -> StreamResult? = { _, _ -> null },
         allowColdExternalStart: Boolean = true,
+        upNext: Boolean = false,
         claimBuiltIn: suspend (BuiltInProvider, TrackDescriptor) -> PluginHostResult<PlaybackClaim>? =
             { provider, request -> provider.claimPlayback(request) },
     ): PluginHostResult<ResolvedPlayback> {
         val started = System.currentTimeMillis()
         val result = resolvePlaybackInner(
             track, interactiveTap, pinnedProviderId, excludedProviderIds, enrichIdentity, isCurrent,
-            cachedStream, allowColdExternalStart, claimBuiltIn,
+            cachedStream, allowColdExternalStart, upNext, claimBuiltIn,
         )
         recordPlaybackDecision(track, interactiveTap, pinnedProviderId, result, System.currentTimeMillis() - started)
         return result
     }
+
+    private val playbackServedAtMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    /**
+     * Monotonic time in milliseconds (`System.nanoTime` based) at which [providerId] last
+     * supplied a stream for playback or for the playback cache, or null if it has not.
+     */
+    fun lastPlaybackServedAtMs(providerId: String): Long? = playbackServedAtMs[providerId]
 
     /**
      * Writes one playback event per source involved in a playback decision to the extension
@@ -223,6 +324,9 @@ class PluginDispatcher(
         result: PluginHostResult<ResolvedPlayback>,
         elapsedMs: Long,
     ) {
+        if (result is PluginHostResult.Success && !result.value.claimed && !result.value.fromPlaybackCache) {
+            playbackServedAtMs[result.value.providerId] = System.nanoTime() / 1_000_000L
+        }
         runCatching {
             val label = buildString {
                 append('"').append(track.title.ifBlank { track.spotishitTrackId }).append('"')
@@ -289,6 +393,7 @@ class PluginDispatcher(
         isCurrent: () -> Boolean,
         cachedStream: (String, TrackDescriptor) -> StreamResult?,
         allowColdExternalStart: Boolean,
+        upNext: Boolean,
         claimBuiltIn: suspend (BuiltInProvider, TrackDescriptor) -> PluginHostResult<PlaybackClaim>?,
     ): PluginHostResult<ResolvedPlayback> {
         val conditions = deviceConditionsProvider.current()
@@ -308,18 +413,34 @@ class PluginDispatcher(
             else -> timeoutConfig.matchBackgroundTimeoutMs
         }
 
+        // A tap that follows the order exactly also asks sources that wait out a rate limit, in
+        // their place: the wait may have been started by background work, and a source that is
+        // still refusing answers at once, so the next one is asked right after.
+        val strictTap = interactiveTap && pinnedProviderId == null && runCatching { strictOrder() }.getOrDefault(false)
+        // Background work (prefetch, cache warming) at a lossless tier is shared among the lossless
+        // sources instead of always going to the first one; see [spreadAcrossLosslessSources]. The
+        // standby for the next song and the listener's exact order keep the order as it is.
+        val spreadBackground = !interactiveTap && !upNext && !isPinned && backgroundSpacingMs > 0L &&
+            !runCatching { strictOrder() }.getOrDefault(false)
+
         val attempts = mutableListOf<ProviderAttemptError>()
         val attempted = mutableSetOf<Pair<String, String>>()
         val failedClaimBuiltIns = mutableSetOf<String>()
         for (tier in passTiers) {
             val passTrack = if (tier == requestedTier) enrichedTrack else enrichedTrack.copy(preferredQuality = tier)
-            val candidates = registry.getOrderedProviders(
+            val ordered = registry.getOrderedProviders(
                 capability = ProviderCapability.STREAM,
                 qualityTier = tier,
                 networkType = conditions.networkType,
                 pinnedProviderId = pinnedProviderId,
                 excludedProviderIds = excludedProviderIds,
+                includeCoolingDown = strictTap,
             )
+            val candidates = if (spreadBackground && ProviderDefaults.isLosslessTier(tier)) {
+                spreadAcrossLosslessSources(ordered)
+            } else {
+                ordered
+            }
             val pass = PlaybackPass(
                 passTrack = passTrack,
                 tier = tier,
@@ -330,6 +451,7 @@ class PluginDispatcher(
                 isPinned = isPinned,
                 pinnedProviderId = pinnedProviderId,
                 allowColdExternalStart = allowColdExternalStart,
+                upNext = upNext,
                 attempts = attempts,
                 attempted = attempted,
                 failedClaimBuiltIns = failedClaimBuiltIns,
@@ -345,12 +467,21 @@ class PluginDispatcher(
         }
 
         if (pinnedProviderId != null && attempts.isEmpty()) {
-            val displayName = catalog.findById(pinnedProviderId)?.displayName ?: pinnedProviderId
+            val displayName = catalog.findById(pinnedProviderId)?.displayName
+                ?: registry.listBuiltInProviders().firstOrNull { it.providerId == pinnedProviderId }?.displayName
+                ?: pinnedProviderId
+            // The caller rules the pinned source out after its stream failed during playback (for
+            // example a server error); that is not an answer about whether it has the track.
+            val message = if (pinnedProviderId in excludedProviderIds) {
+                "$displayName could not play this track"
+            } else {
+                "$displayName doesn't have this track"
+            }
             return PluginHostResult.Failure(
                 PluginHostError.PinnedUnavailable(
                     pluginId = pinnedProviderId,
                     pluginDisplayName = displayName,
-                    userMessage = "$displayName doesn't have this track",
+                    userMessage = message,
                 ),
             )
         }
@@ -397,6 +528,7 @@ class PluginDispatcher(
         private val isPinned: Boolean,
         private val pinnedProviderId: String?,
         private val allowColdExternalStart: Boolean,
+        private val upNext: Boolean,
         private val attempts: MutableList<ProviderAttemptError>,
         private val attempted: MutableSet<Pair<String, String>>,
         private val failedClaimBuiltIns: MutableSet<String>,
@@ -405,9 +537,23 @@ class PluginDispatcher(
         private val claimBuiltIn: suspend (BuiltInProvider, TrackDescriptor) -> PluginHostResult<PlaybackClaim>?,
     ) {
         private var sharedExtensionBudgetStartMs = -1L
-        private val budgetMs = timeoutConfig.extensionLookupBudgetMs
-        private val hedgeMs = runCatching { hedgeDelayOverride?.invoke() }.getOrNull()
-            ?: timeoutConfig.extensionHedgeDelayMs
+
+        /** True when this tap follows the order exactly (see [strictOrder]). */
+        private val strict = interactiveTap && runCatching { strictOrder() }.getOrDefault(false)
+        private val budgetMs = if (strict) 0L else timeoutConfig.extensionLookupBudgetMs
+        private val hedgeMs = if (strict) {
+            0L
+        } else {
+            runCatching { hedgeDelayOverride?.invoke() }.getOrNull() ?: timeoutConfig.extensionHedgeDelayMs
+        }
+
+        /**
+         * True when this tap asks the lossless sources of a lossless tier together ([losslessRun]):
+         * an unpinned tap that does not follow the order exactly, on a connection that allows
+         * parallel requests ([hedgeMs] above zero).
+         */
+        private val spreadsLossless = interactiveTap && !isPinned && !strict && hedgeMs > 0L &&
+            ProviderDefaults.isLosslessTier(tier)
 
         private fun done(value: ResolvedPlayback): PassStep =
             PassStep.Done(PluginHostResult.Success(value.copy(attempts = attempts.toList())))
@@ -421,6 +567,20 @@ class PluginDispatcher(
             if (candidate is ProviderCandidate.BuiltIn && candidate.id in failedClaimBuiltIns) return PassStep.Next
             if (candidate.id to tier in attempted) return PassStep.Next
             skipBeforeLookup(candidate)?.let { return it }
+            // Background requests to one extension are spaced out (see [backgroundSpacingMs]); a
+            // tap, or the song that plays next, is asked at once and moves the next background
+            // request back. A refusal reported while a background request waited applies to it.
+            if (isExtensionCandidate(candidate) && cachedStream(candidate.id, passTrack) == null) {
+                if (interactiveTap || upNext) {
+                    noteForegroundRequest(candidate.id)
+                } else {
+                    heldBack(candidate)?.let { return it }
+                    awaitBackgroundTurn(candidate.id)
+                    // A hold or rate limit may have started while this request waited its turn.
+                    heldBack(candidate)?.let { return it }
+                    skipBeforeLookup(candidate)?.let { return it }
+                }
+            }
             val candidateIsExtension = isExtensionCandidate(candidate)
             val candidateHasInstantCache = candidateIsExtension && (
                 cachedStream(candidate.id, passTrack) != null ||
@@ -460,7 +620,13 @@ class PluginDispatcher(
                 )
                 return PassStep.Next
             }
-            if (interactiveTap && !isPinned && candidateIsExtension && !candidateHasInstantCache) {
+            if (spreadsLossless && candidateIsExtension && registry.returnsLossless(candidate)) {
+                val run = losslessRun(index)
+                if (run.size >= 2 && run.first().id == candidate.id) {
+                    return hedgedRun(run, emptyList(), staggerMs = minOf(hedgeMs, LOSSLESS_STAGGER_MS))
+                }
+            }
+            if (interactiveTap && !isPinned && !strict && candidateIsExtension && !candidateHasInstantCache) {
                 instantStart(index, candidate)?.let { return it }
             }
             val externalRun = if (candidate is ProviderCandidate.External && interactiveTap && !isPinned && hedgeMs > 0L) {
@@ -480,6 +646,48 @@ class PluginDispatcher(
             if (externalRun.size >= 2) return hedgedRun(externalRun, waitingBuiltIns)
             return resolveInOrder(candidate, waitingBuiltIns)
         }
+
+        /**
+         * Ends the background request for [candidate] while its server is held back after
+         * repeated failures ([backgroundHoldRemainingMs]), or returns null when it may be asked.
+         */
+        private fun heldBack(candidate: ProviderCandidate): PassStep? {
+            val heldMs = backgroundHoldRemainingMs(candidate.id)
+            if (heldMs <= 0L) return null
+            attempted.add(candidate.id to tier)
+            attempts += ProviderAttemptError(
+                candidate.id,
+                PluginHostError.PluginReported(
+                    candidate.id,
+                    PluginError(
+                        code = PluginContract.ErrorCode.ERROR_NETWORK,
+                        message = "${candidate.displayName} failed several requests in a row; " +
+                            "background requests wait ${(heldMs + 999L) / 1000L} s",
+                        retryable = true,
+                    ),
+                ),
+            )
+            return PassStep.Next
+        }
+
+        /**
+         * The sources a tap at a lossless tier asks together, starting at [index]: every extension
+         * in the order that returns lossless audio and may be asked for this song now, whether it
+         * runs as a separate process or inside the app. [hedgedRun] starts them one after another
+         * a short time apart, at once when one fails, and plays the first answer.
+         */
+        private fun losslessRun(index: Int): List<ProviderCandidate> =
+            candidates.drop(index).filter { c ->
+                isExtensionCandidate(c) && registry.returnsLossless(c) &&
+                    (c.id to tier) !in attempted && c.id !in failedClaimBuiltIns &&
+                    (c !is ProviderCandidate.External || (
+                        deathCooldownRemainingMs(c.id) <= 0L &&
+                            unavailableRemainingMs(c.id, passTrack, tier) <= 0L &&
+                            !isWrongTrack(c.id, passTrack) &&
+                            (trackMissCooldownRemainingMs(c.id, passTrack, tier) <= 0L ||
+                                cachedStream(c.id, passTrack) != null)
+                        ))
+            }
 
         /** Skips that apply before any lookup starts, or null when [candidate] is asked. */
         private fun skipBeforeLookup(candidate: ProviderCandidate): PassStep? {
@@ -561,17 +769,51 @@ class PluginDispatcher(
             return null
         }
 
-        private suspend fun resolveOnce(target: ProviderCandidate): PluginHostResult<ResolvedPlayback> =
-            resolveWithCandidate(
-                target, passTrack, matchTimeoutMs, tier == requestedTier,
-                if (tier in STANDARD_TIERS) null else attempted, isCurrent, cachedStream, claimBuiltIn,
-            )
+        private suspend fun resolveOnce(target: ProviderCandidate): PluginHostResult<ResolvedPlayback> {
+            var cacheHit = false
+            val startedNs = System.nanoTime()
+            val result = try {
+                resolveWithCandidate(
+                    target, passTrack, matchTimeoutMs, tier == requestedTier,
+                    if (tier in STANDARD_TIERS) null else attempted, isCurrent,
+                    { id, request -> cachedStream(id, request)?.also { cacheHit = true } },
+                    claimBuiltIn,
+                    foreground = interactiveTap,
+                )
+            } catch (cancelled: CancellationException) {
+                // A lookup stopped because another source answered first still shows how long
+                // this one had taken; one stopped because the listener chose another song does not.
+                if (isCurrent()) noteTiming(target, SourceTimings.Outcome.OVERTAKEN, startedNs)
+                throw cancelled
+            }
+            when (result) {
+                is PluginHostResult.Success -> {
+                    val value = result.value
+                    if (!cacheHit && !value.claimed && !value.fromPlaybackCache) {
+                        noteTiming(target, SourceTimings.Outcome.SERVED, startedNs)
+                    }
+                }
+                is PluginHostResult.Failure -> {
+                    val reported = result.error as? PluginHostError.PluginReported
+                    val missing = reported?.pluginError?.code == PluginContract.ErrorCode.ERROR_NOT_FOUND
+                    noteTiming(target, if (missing) SourceTimings.Outcome.MISSING else SourceTimings.Outcome.FAILED, startedNs)
+                }
+            }
+            return result
+        }
+
+        private fun noteTiming(target: ProviderCandidate, outcome: SourceTimings.Outcome, startedNs: Long) {
+            val timings = sourceTimings ?: return
+            val ms = (System.nanoTime() - startedNs) / 1_000_000L
+            runCatching { timings.record(target.id, ProviderDefaults.isLosslessTier(tier), outcome, ms) }
+        }
 
         private suspend fun resolveWithRetry(target: ProviderCandidate): PluginHostResult<ResolvedPlayback> {
             var result = resolveOnce(target)
             if (target is ProviderCandidate.External &&
                 (result as? PluginHostResult.Failure)?.error is PluginHostError.RemoteDead && isCurrent()
             ) result = resolveOnce(target)
+            if (isPinned && interactiveTap) result = retryWhileBusy(target, result)
             if (target !is ProviderCandidate.External || !interactiveTap) return result
             // A provider that works through one of several accounts can be refused for one account
             // and served for another. On a tap, the application may move it to an account that has
@@ -592,6 +834,38 @@ class PluginDispatcher(
                 result = resolveOnce(target)
             }
             return result
+        }
+
+        /**
+         * On a tap of a song pinned to [target], waits and asks again while the source answers
+         * that it receives too many requests, for up to [PINNED_BUSY_WAIT_MS] in all. The listener
+         * chose this source for the song, so a short wait that ends in playback serves them better
+         * than a failure. The source's own wait is used when it names one that fits in the time
+         * left; otherwise the waits of [PINNED_BUSY_STEPS_MS] are used in turn.
+         */
+        private suspend fun retryWhileBusy(
+            target: ProviderCandidate,
+            first: PluginHostResult<ResolvedPlayback>,
+        ): PluginHostResult<ResolvedPlayback> {
+            var result = first
+            val startedMs = monotonicMs()
+            var attempt = 0
+            while (true) {
+                val reported = ((result as? PluginHostResult.Failure)?.error as? PluginHostError.PluginReported)
+                    ?.pluginError ?: return result
+                if (reported.code != PluginContract.ErrorCode.ERROR_RATE_LIMITED || !isCurrent()) return result
+                val leftMs = PINNED_BUSY_WAIT_MS - (monotonicMs() - startedMs)
+                val waitMs = reported.retryAfterMs.takeIf { it > 0L }
+                    ?: PINNED_BUSY_STEPS_MS[attempt.coerceAtMost(PINNED_BUSY_STEPS_MS.size - 1)]
+                if (waitMs > leftMs) return result
+                runCatching {
+                    android.util.Log.i(TAG, "${target.id} is receiving too many requests; asking again in ${waitMs}ms")
+                }
+                delay(waitMs)
+                if (!isCurrent()) return result
+                attempt++
+                result = resolveOnce(target)
+            }
         }
 
         /**
@@ -704,28 +978,34 @@ class PluginDispatcher(
         }
 
         /**
-         * Runs two or more consecutive external extensions. A cached one is served first;
-         * otherwise the highest-priority extension starts first so fast primary providers win in
-         * strict order, and later extensions join after the hedge delay. The first playable result
-         * is used and slower responses are discarded cleanly.
+         * Runs two or more extensions: consecutive external extensions, or the lossless sources of
+         * a lossless tier ([losslessRun]). A cached one is served first; otherwise the
+         * highest-priority extension starts first so fast primary providers win in order, and
+         * later extensions join [staggerMs] apart, or at once when every running one has failed.
+         * The first playable result is used and slower responses are discarded cleanly.
          */
         private suspend fun hedgedRun(
-            externalRun: List<ProviderCandidate.External>,
+            externalRun: List<ProviderCandidate>,
             waitingBuiltIns: List<ProviderCandidate.BuiltIn>,
+            staggerMs: Long = hedgeMs,
         ): PassStep {
             // Instant cache fast-path: if any extension in this run already has a verified
             // stream cached (either in the host media cache or in the provider's own
             // prefetched cache), serve the highest-priority cached one immediately rather
             // than stalling behind an uncached earlier extension.
             val cachedFirst = externalRun.firstOrNull { ext ->
-                cachedStream(ext.id, passTrack) != null
+                cachedStream(ext.id, passTrack) != null ||
+                    (ext is ProviderCandidate.BuiltIn && ext.provider.hasCachedStream(passTrack))
             }
             if (cachedFirst != null) {
                 val fastRes = resolveWithRetry(cachedFirst)
                 attempted.add(cachedFirst.id to tier)
-                noteExtensionOutcome(cachedFirst.id, passTrack, tier, fastRes, interactiveTap)
+                if (cachedFirst is ProviderCandidate.External) {
+                    noteExtensionOutcome(cachedFirst.id, passTrack, tier, fastRes, interactiveTap)
+                }
                 if (fastRes is PluginHostResult.Success) return done(fastRes.value)
                 if (fastRes is PluginHostResult.Failure) {
+                    if (cachedFirst is ProviderCandidate.BuiltIn) failedClaimBuiltIns += cachedFirst.id
                     recordFailure(cachedFirst, fastRes.error)
                     handleProviderFailureSideEffects(cachedFirst, fastRes.error, passTrack.spotishitTrackId)
                 }
@@ -742,6 +1022,7 @@ class PluginDispatcher(
             fun launchNextExternal(): Boolean {
                 if (nextExternalIdx >= remainingRun.size) return false
                 val ext = remainingRun[nextExternalIdx++]
+                noteForegroundRequest(ext.id)
                 inFlight[ext] = hedgeScope.async { resolveWithRetry(ext) }
                 return true
             }
@@ -772,7 +1053,7 @@ class PluginDispatcher(
                     }
                     val elapsed = monotonicMs() - runStartMs
                     val waitForNextHedgeMs = if (nextExternalIdx < remainingRun.size) {
-                        (nextExternalIdx * hedgeMs - elapsed).coerceAtLeast(0L)
+                        (nextExternalIdx * staggerMs - elapsed).coerceAtLeast(0L)
                     } else {
                         Long.MAX_VALUE
                     }
@@ -806,6 +1087,7 @@ class PluginDispatcher(
                                 return done(res.value)
                             }
                             is PluginHostResult.Failure -> {
+                                if (ext is ProviderCandidate.BuiltIn) failedClaimBuiltIns += ext.id
                                 recordFailure(ext, res.error)
                                 handleProviderFailureSideEffects(ext, res.error, passTrack.spotishitTrackId)
                                 // If nothing else is running yet, start the next extension immediately.
@@ -816,7 +1098,7 @@ class PluginDispatcher(
                         }
                     } else {
                         val afterElapsed = monotonicMs() - runStartMs
-                        if (nextExternalIdx < remainingRun.size && afterElapsed >= nextExternalIdx * hedgeMs) {
+                        if (nextExternalIdx < remainingRun.size && afterElapsed >= nextExternalIdx * staggerMs) {
                             launchNextExternal()
                         }
                         if (!builtInsTried && waitingBuiltIns.isNotEmpty() && budgetMs > 0L && afterElapsed >= budgetMs) {
@@ -874,8 +1156,7 @@ class PluginDispatcher(
                     recordFailure(candidate, outcome.error)
                     handleProviderFailureSideEffects(candidate, outcome.error, passTrack.spotishitTrackId)
                     if (isPinned && pinnedProviderId != null) {
-                        val userMsg = outcome.error.userMessage?.takeIf { it.isNotBlank() }
-                            ?: "${candidate.displayName} doesn't have this track"
+                        val userMsg = pinnedFailureMessage(candidate.displayName, outcome.error)
                         return PassStep.Done(
                             PluginHostResult.Failure(
                                 PluginHostError.PinnedUnavailable(
@@ -958,6 +1239,7 @@ class PluginDispatcher(
             tracks = tracks,
             orderedCandidates = candidates,
             urgent = urgent,
+            unmetered = conditions.isConnected && !conditions.isMetered,
         )
         if (plan == null && builtInPrefetchTargets.isEmpty()) return null
 
@@ -992,8 +1274,10 @@ class PluginDispatcher(
 
         coroutineScope {
             for (builtIn in builtInPrefetchTargets) {
+                val builtInTracks = builtInEnrichedTracks.filterNot { isKnownUnavailable(builtIn.id, it) }
+                if (builtInTracks.isEmpty()) continue
                 launch {
-                    runCatching { builtIn.provider.prefetchHints(builtInEnrichedTracks, urgent) }
+                    runCatching { builtIn.provider.prefetchHints(builtInTracks, urgent) }
                 }
             }
             if (plan != null) {
@@ -1004,9 +1288,10 @@ class PluginDispatcher(
                     if (!prefetchAllowedForPlugin(external.plugin, sourceContext)) {
                         continue
                     }
+                    val providerHint = hintFor(external.id, hint) ?: continue
                     launch {
                         if (!urgent && !prefetchScheduler.isCurrent(plan)) return@launch
-                        bindingManager.execute(
+                        val delivered = bindingManager.execute(
                             plugin = external.plugin,
                             operationName = "prefetchHints",
                             timeoutMs = timeoutConfig.settingsOperationTimeoutMs,
@@ -1014,19 +1299,60 @@ class PluginDispatcher(
                             val media = session.mediaSource
                             if (media != null) {
                                 if (session.discovered.apiVersion >= 2 && session.pluginInfo.apiVersion >= 2) {
-                                    media.prefetchWithConditions(hint, hint.extras)
+                                    media.prefetchWithConditions(providerHint, providerHint.extras)
                                 } else {
-                                    media.prefetchHints(hint)
+                                    media.prefetchHints(providerHint)
                                 }
                             }
                             PluginHostResult.Success(Unit)
                         }
+                        if (delivered is PluginHostResult.Success) noteHintDelivered(external.id, hint, providerHint)
                     }
                 }
             }
         }
         return epoch
     }
+
+    /**
+     * Narrows [hint] to the tracks worth sending to [pluginId], or returns null when none remain.
+     * A track is left out when the provider has refused it ([isKnownUnavailable]), or when the
+     * same track was already delivered to the provider within [PREFETCH_HINT_REPEAT_MS] in the
+     * same source context, at the same or an earlier batch position and with at least the same
+     * urgency. A hint that fails to reach the extension is not recorded, so it is offered again.
+     */
+    private fun hintFor(pluginId: String, hint: PrefetchHint): PrefetchHint? {
+        val now = clockMs()
+        val kept = hint.tracks.filterIndexed { position, track ->
+            if (isKnownUnavailable(pluginId, track)) return@filterIndexed false
+            val earlier = deliveredHints[deliveredKey(pluginId, hint, track)]
+            val repeated = earlier != null &&
+                now - earlier.atMs in 0 until PREFETCH_HINT_REPEAT_MS &&
+                position >= earlier.position &&
+                (earlier.urgent || !hint.urgent)
+            !repeated
+        }
+        if (kept.isEmpty()) return null
+        return if (kept.size == hint.tracks.size) hint else hint.copy(tracks = kept)
+    }
+
+    /**
+     * Records that [delivered], the part of [hint] that [hintFor] kept, reached [pluginId]. Each
+     * track is recorded with its position in [hint].
+     */
+    private fun noteHintDelivered(pluginId: String, hint: PrefetchHint, delivered: PrefetchHint) {
+        val now = clockMs()
+        if (deliveredHints.size > MAX_DELIVERED_HINTS) {
+            deliveredHints.entries.removeIf { now - it.value.atMs >= PREFETCH_HINT_REPEAT_MS }
+        }
+        for (track in delivered.tracks) {
+            val position = hint.tracks.indexOfFirst { it === track }.takeIf { it >= 0 } ?: continue
+            deliveredHints[deliveredKey(pluginId, hint, track)] = DeliveredHint(now, hint.urgent, position)
+        }
+    }
+
+    private fun deliveredKey(pluginId: String, hint: PrefetchHint, track: TrackDescriptor): String =
+        hint.sourceContext + "|" + trackMissKey(pluginId, track, track.preferredQuality)
 
     /**
      * Pre-binds up to [maxProviders] enabled external stream extensions for [qualityTier] so the
@@ -1054,7 +1380,9 @@ class PluginDispatcher(
         coroutineScope {
             for (candidate in candidates) {
                 launch {
-                    runCatching { bindingManager.acquireSession(candidate.plugin) }
+                    // A warm-up is not a call a listener waits for; a tap that joins its bind
+                    // raises the bind to foreground.
+                    runCatching { bindingManager.acquireSession(candidate.plugin, foreground = false) }
                 }
             }
         }
@@ -1081,6 +1409,19 @@ class PluginDispatcher(
      * Downloads [track] into a temporary file inside [stagingDir] using ordered `DOWNLOAD`
      * providers (or [preferredProviderId] if specified), enforcing the 5 s IPC handshake and
      * resetting the download watchdog (60 s by default) on every `onProgress` callback.
+     *
+     * Downloads follow the same identity rules as playback. Providers in [excludedProviderIds] are
+     * not asked (the caller leaves out, for example, catalog sources for a track the catalog cannot
+     * play), and an external provider that served different audio for the track ([isWrongTrack])
+     * is skipped unless it is [preferredProviderId]. When [verify] is given, it checks each
+     * finished transfer before it is returned; a non-null error discards the file and the next
+     * provider is asked. Committed downloads (saved by a built-in provider itself) are not checked.
+     *
+     * With [rank] the request is a best-quality search: every accepted file is judged by [rank]
+     * and the providers after it are asked too, keeping the best file and deleting the others,
+     * until a file is the best any source can deliver ([DownloadRank.best]) or the providers that
+     * return lossless audio have all been asked. Providers that do not return lossless audio are
+     * asked only while no file has been accepted.
      */
     suspend fun startDownload(
         track: TrackDescriptor,
@@ -1088,6 +1429,9 @@ class PluginDispatcher(
         preferredQuality: String = track.preferredQuality,
         preferredProviderId: String? = null,
         onProgress: (DownloadProgress) -> Unit = {},
+        excludedProviderIds: Set<String> = emptySet(),
+        verify: (suspend (DownloadOutcome) -> PluginHostError?)? = null,
+        rank: (suspend (DownloadOutcome) -> DownloadRank?)? = null,
     ): PluginHostResult<DownloadOutcome> {
         val conditions = deviceConditionsProvider.current()
         val enrichedTrack = conditions.applyHintsTo(completeIdentity(track))
@@ -1110,7 +1454,26 @@ class PluginDispatcher(
         }
 
         val attempts = mutableListOf<ProviderAttemptError>()
+        var best: DownloadOutcome? = null
+        var bestScore = Long.MIN_VALUE
+        fun discard(outcome: DownloadOutcome?) {
+            outcome?.stagingFile?.delete()
+        }
         for (candidate in candidates) {
+            if (candidate.id in excludedProviderIds) {
+                logDownloadStep(candidate.id, enrichedTrack, "left out for this track")
+                continue
+            }
+            if (best != null && !registry.returnsLossless(candidate)) {
+                logDownloadStep(candidate.id, enrichedTrack, "not asked: a lossless source already sent a file")
+                break
+            }
+            if (candidate is ProviderCandidate.External && candidate.id != preferredProviderId &&
+                isWrongTrack(candidate.id, enrichedTrack)
+            ) {
+                logDownloadStep(candidate.id, enrichedTrack, "skipped: it served different audio for this track")
+                continue
+            }
             val requestId = UUID.randomUUID().toString()
             val stagingFile = File(stagingDir, "dl-$requestId.part")
             val result = executeDownloadWithCandidate(
@@ -1122,27 +1485,83 @@ class PluginDispatcher(
                 onProgress = onProgress,
             )
             when (result) {
-                is PluginHostResult.Success -> return result
+                is PluginHostResult.Success -> {
+                    val rejected = if (verify != null && !result.value.committed) verify(result.value) else null
+                    if (rejected == null) {
+                        if (rank == null || result.value.committed) {
+                            discard(best)
+                            return result
+                        }
+                        val judged = runCatching { rank(result.value) }.getOrNull()
+                        val score = judged?.score ?: (Long.MIN_VALUE + 1)
+                        if (best == null || score > bestScore) {
+                            discard(best)
+                            best = result.value
+                            bestScore = score
+                            logDownloadStep(candidate.id, enrichedTrack, "best file so far (score $score)")
+                            if (judged?.best == true) {
+                                logDownloadStep(candidate.id, enrichedTrack, "the highest quality; the search stops here")
+                                return result
+                            }
+                        } else {
+                            discard(result.value)
+                            stagingFile.delete()
+                            logDownloadStep(candidate.id, enrichedTrack, "kept the earlier file (score $score is not higher)")
+                        }
+                        continue
+                    }
+                    stagingFile.delete()
+                    result.value.stagingFile?.delete()
+                    attempts += ProviderAttemptError(candidate.id, rejected)
+                    logDownloadStep(candidate.id, enrichedTrack, "file rejected: $rejected")
+                }
                 is PluginHostResult.Failure -> {
                     stagingFile.delete()
                     attempts += ProviderAttemptError(candidate.id, result.error)
+                    logDownloadStep(candidate.id, enrichedTrack, "failed: ${result.error}")
                     handleProviderFailureSideEffects(candidate, result.error, enrichedTrack.spotishitTrackId)
                     if (result.error is PluginHostError.Cancelled) {
+                        discard(best)
                         return result
                     }
                 }
             }
         }
+        best?.let { return PluginHostResult.Success(it) }
         return PluginHostResult.Failure(PluginHostError.AllProvidersFailed("download", attempts))
+    }
+
+    /** Logs why a download provider did not deliver [track], so the order can be followed later. */
+    private fun logDownloadStep(providerId: String, track: TrackDescriptor, step: String) {
+        runCatching { android.util.Log.i(TAG, "download $providerId for '${track.title}': $step") }
     }
 
     /**
      * Fetches lyrics for [query] across ordered `LYRICS` providers with a 4,000 ms budget each.
      * Materializes [LyricsResult.contentFd] into UTF-8 text when inline `content` is null.
      */
-    suspend fun fetchLyrics(query: LyricsQuery): PluginHostResult<ResolvedLyrics> {
+    suspend fun fetchLyrics(query: LyricsQuery): PluginHostResult<ResolvedLyrics> =
+        fetchLyrics(query, startStopped = true, omitted = null)
+
+    /**
+     * [fetchLyrics] with a start policy. With [startStopped] false an extension is asked only while
+     * its process is already running: the running session is held for the length of the call (see
+     * [PluginBindingManager.holdLeaseIfBound]), and an extension that is not running is added to
+     * [omitted] instead of being started. Built-in providers are always asked. The track identity
+     * is completed only when a candidate is actually asked. When [usable] is given, an answer it
+     * rejects (for example content the caller cannot read) counts as not found and the next
+     * provider is asked.
+     */
+    suspend fun fetchLyrics(
+        query: LyricsQuery,
+        startStopped: Boolean,
+        omitted: MutableList<String>?,
+        usable: ((ResolvedLyrics) -> Boolean)? = null,
+    ): PluginHostResult<ResolvedLyrics> {
         val conditions = deviceConditionsProvider.current()
-        val enrichedQuery = query.copy(track = conditions.applyHintsTo(completeIdentity(query.track)))
+        var completed: LyricsQuery? = null
+        suspend fun enrichedQuery(): LyricsQuery = completed
+            ?: query.copy(track = conditions.applyHintsTo(completeIdentity(query.track))).also { completed = it }
         val candidates = registry.getOrderedProviders(
             capability = ProviderCapability.LYRICS,
             networkType = conditions.networkType,
@@ -1153,35 +1572,54 @@ class PluginDispatcher(
 
         val attempts = mutableListOf<ProviderAttemptError>()
         for (candidate in candidates) {
-            val res = when (candidate) {
-                is ProviderCandidate.BuiltIn -> candidate.provider.fetchLyrics(enrichedQuery)
-                is ProviderCandidate.External -> bindingManager.execute(
-                    plugin = candidate.plugin,
-                    operationName = "fetchLyrics",
-                    timeoutMs = timeoutConfig.fetchLyricsTimeoutMs,
-                ) { session ->
-                    val lyrics = session.lyricsProvider
-                        ?: return@execute PluginHostResult.Failure(
-                            PluginHostError.CapabilityDenied(
-                                candidate.id,
-                                PluginContract.Capability.CAP_LYRICS,
-                            ),
-                        )
-                    val response = lyrics.fetchLyrics(enrichedQuery)
-                    if (response == null) {
-                        PluginHostResult.Failure(
-                            PluginHostError.BindingFailed(candidate.id, "fetchLyrics returned null"),
-                        )
-                    } else if (!response.found) {
-                        val err = response.error ?: PluginError(
-                            code = PluginContract.ErrorCode.ERROR_NOT_FOUND,
-                            message = "Lyrics not found",
-                        )
-                        PluginHostResult.Failure(PluginHostError.PluginReported(candidate.id, err))
-                    } else {
-                        PluginHostResult.Success(response)
+            val hold = if (candidate is ProviderCandidate.External && !startStopped) {
+                bindingManager.holdLeaseIfBound(candidate.id) ?: run {
+                    omitted?.add(candidate.id)
+                    null
+                } ?: continue
+            } else {
+                null
+            }
+            val res = try {
+                val asked = enrichedQuery()
+                when (candidate) {
+                    is ProviderCandidate.BuiltIn -> candidate.provider.fetchLyrics(asked)
+                    // A held session is used as it is: if it was unbound while the track identity
+                    // was completed, the call fails instead of binding the extension again.
+                    is ProviderCandidate.External -> bindingManager.execute(
+                        plugin = candidate.plugin,
+                        operationName = "fetchLyrics",
+                        timeoutMs = timeoutConfig.fetchLyricsTimeoutMs,
+                        onlyIfBound = hold != null,
+                    ) { session ->
+                        val lyrics = session.lyricsProvider
+                            ?: return@execute PluginHostResult.Failure(
+                                PluginHostError.CapabilityDenied(
+                                    candidate.id,
+                                    PluginContract.Capability.CAP_LYRICS,
+                                ),
+                            )
+                        val response = lyrics.fetchLyrics(asked)
+                        if (response == null) {
+                            PluginHostResult.Failure(
+                                PluginHostError.BindingFailed(candidate.id, "fetchLyrics returned null"),
+                            )
+                        } else if (!response.found) {
+                            // A negative answer is turned into a failure here, so a descriptor it
+                            // carries reaches no other code and is closed now.
+                            response.contentFd?.let { runCatching { it.close() } }
+                            val err = response.error ?: PluginError(
+                                code = PluginContract.ErrorCode.ERROR_NOT_FOUND,
+                                message = "Lyrics not found",
+                            )
+                            PluginHostResult.Failure(PluginHostError.PluginReported(candidate.id, err))
+                        } else {
+                            PluginHostResult.Success(response)
+                        }
                     }
                 }
+            } finally {
+                hold?.close()
             }
 
             when (res) {
@@ -1200,16 +1638,31 @@ class PluginDispatcher(
                         )
                         continue
                     }
-                    val text = readLyricsContent(lyricsResult)
-                    return PluginHostResult.Success(
-                        ResolvedLyrics(
-                            providerId = candidate.id,
-                            result = lyricsResult,
-                            resolvedContent = text,
-                        ),
+                    val resolved = ResolvedLyrics(
+                        providerId = candidate.id,
+                        result = lyricsResult,
+                        resolvedContent = readLyricsContent(lyricsResult),
                     )
+                    if (usable != null && !usable(resolved)) {
+                        attempts += ProviderAttemptError(
+                            candidate.id,
+                            PluginHostError.PluginReported(
+                                candidate.id,
+                                PluginError(
+                                    code = PluginContract.ErrorCode.ERROR_NOT_FOUND,
+                                    message = "Lyrics could not be read",
+                                ),
+                            ),
+                        )
+                        continue
+                    }
+                    return PluginHostResult.Success(resolved)
                 }
                 is PluginHostResult.Failure -> {
+                    if (hold != null && (res.error as? PluginHostError.BindingFailed)?.message == SESSION_NOT_RUNNING) {
+                        omitted?.add(candidate.id)
+                        continue
+                    }
                     attempts += ProviderAttemptError(candidate.id, res.error)
                     handleProviderFailureSideEffects(candidate, res.error)
                 }
@@ -1305,6 +1758,122 @@ class PluginDispatcher(
                     }
                 }
             }
+        }
+    }
+
+    /**
+     * The radio start page of [pluginId] (API 1.5). [request] carries the hints in
+     * PluginContract.Radio. Needs the "radio" capability.
+     */
+    suspend fun radioHome(pluginId: String, request: Bundle): PluginHostResult<List<RadioSection>> =
+        withRadio(pluginId, "getRadioHome") { radio -> radio.getRadioHome(request).orEmpty() }
+
+    /** Stations of [pluginId] whose name matches [query], filtered by the hints in [request]. */
+    suspend fun searchRadio(pluginId: String, query: String, request: Bundle): PluginHostResult<List<RadioStation>> =
+        withRadio(pluginId, "searchStations") { radio -> radio.searchStations(query, request).orEmpty() }
+
+    /**
+     * The station [stationId] of [pluginId] with a current stream address. The address must be an
+     * HTTPS URL without user information; anything else is refused, as is an empty address.
+     */
+    suspend fun resolveRadioStation(pluginId: String, stationId: String): PluginHostResult<RadioStation> {
+        val result = withRadio(pluginId, "resolveStation") { radio -> radio.resolveStation(stationId) }
+        if (result !is PluginHostResult.Success) return result
+        val station = result.value
+            ?: return PluginHostResult.Failure(PluginHostError.InvalidStreamResult(pluginId, "no station"))
+        if (!isPlayableRadioUrl(station.streamUrl)) {
+            return PluginHostResult.Failure(PluginHostError.InvalidStreamResult(pluginId, "station address is not HTTPS"))
+        }
+        return PluginHostResult.Success(station)
+    }
+
+    private suspend fun <T> withRadio(
+        pluginId: String,
+        operation: String,
+        call: (com.music.spotui.plugin.api.v1.IRadioProvider) -> T,
+    ): PluginHostResult<T> {
+        val plugin = catalog.findById(pluginId)
+            ?: return PluginHostResult.Failure(PluginHostError.Disabled(pluginId))
+        return bindingManager.execute(
+            plugin = plugin,
+            operationName = operation,
+            timeoutMs = RADIO_TIMEOUT_MS,
+        ) { session ->
+            val radio = session.radioProvider
+                ?: return@execute PluginHostResult.Failure(
+                    PluginHostError.CapabilityDenied(pluginId, PluginContract.Capability.CAP_RADIO),
+                )
+            PluginHostResult.Success(call(radio))
+        }
+    }
+
+    /** The top level of [pluginId]'s music library (API 1.6), for example its servers or folders. */
+    suspend fun libraryRoot(pluginId: String, request: Bundle): PluginHostResult<List<com.music.spotui.plugin.api.v1.LibraryItem>> =
+        withLibrary(pluginId, "getLibraryRoot") { library -> library.getLibraryRoot(request).orEmpty() }
+
+    /** The entries inside [parentId] of [pluginId]'s music library. */
+    suspend fun libraryChildren(
+        pluginId: String,
+        parentId: String,
+        request: Bundle,
+    ): PluginHostResult<List<com.music.spotui.plugin.api.v1.LibraryItem>> =
+        withLibrary(pluginId, "listChildren") { library -> library.listChildren(parentId, request).orEmpty() }
+
+    /** Entries of [pluginId]'s music library that match [query]. */
+    suspend fun searchLibrary(
+        pluginId: String,
+        query: String,
+        request: Bundle,
+    ): PluginHostResult<List<com.music.spotui.plugin.api.v1.LibraryItem>> =
+        withLibrary(pluginId, "searchLibrary") { library -> library.searchLibrary(query, request).orEmpty() }
+
+    /**
+     * A stream for the library track [trackId] of [pluginId]. The address must be an HTTPS URL
+     * without user information whose host is one of the extension's sites or a server the
+     * listener added for it; anything else is refused.
+     */
+    suspend fun resolveLibraryTrack(pluginId: String, trackId: String, request: Bundle): PluginHostResult<StreamResult> {
+        val result = withLibrary(pluginId, "resolveLibraryTrack") { library -> library.resolveLibraryTrack(trackId, request) }
+        if (result !is PluginHostResult.Success) return result
+        val stream = result.value
+            ?: return PluginHostResult.Failure(PluginHostError.InvalidStreamResult(pluginId, "no stream"))
+        if (stream.status != PluginContract.StreamStatus.OK) {
+            return PluginHostResult.Failure(
+                PluginHostError.InvalidStreamResult(pluginId, stream.error?.message ?: "the track cannot be played"),
+            )
+        }
+        val plugin = catalog.findById(pluginId)
+        val sites = plugin?.allowedSites.orEmpty() +
+            (if (plugin?.listenerSites == true) runCatching { listenerSites(pluginId) }.getOrDefault(emptyList()) else emptyList())
+        if (SitePolicy.evaluate(stream.streamUrl, sites) !is SitePolicy.Decision.Allowed) {
+            return PluginHostResult.Failure(
+                PluginHostError.InvalidStreamResult(pluginId, "the stream address is not on an allowed HTTPS server"),
+            )
+        }
+        return PluginHostResult.Success(stream)
+    }
+
+    /** The picture [artworkId] of [pluginId]'s music library as a readable descriptor, or null. */
+    suspend fun libraryArtwork(pluginId: String, artworkId: String): PluginHostResult<ParcelFileDescriptor?> =
+        withLibrary(pluginId, "openArtwork") { library -> library.openArtwork(artworkId) }
+
+    private suspend fun <T> withLibrary(
+        pluginId: String,
+        operation: String,
+        call: (com.music.spotui.plugin.api.v1.IMusicLibraryProvider) -> T,
+    ): PluginHostResult<T> {
+        val plugin = catalog.findById(pluginId)
+            ?: return PluginHostResult.Failure(PluginHostError.Disabled(pluginId))
+        return bindingManager.execute(
+            plugin = plugin,
+            operationName = operation,
+            timeoutMs = LIBRARY_TIMEOUT_MS,
+        ) { session ->
+            val library = session.libraryProvider
+                ?: return@execute PluginHostResult.Failure(
+                    PluginHostError.CapabilityDenied(pluginId, PluginContract.Capability.CAP_LIBRARY),
+                )
+            PluginHostResult.Success(call(library))
         }
     }
 
@@ -1442,6 +2011,12 @@ class PluginDispatcher(
             runCatching { late.value.streamResult?.streamFd?.close() }
             runCatching { late.value.streamResult?.introPrefixFd?.close() }
         }
+    }
+
+    /** Closes the descriptors of an answer that is not used. */
+    private fun closeStreams(value: ResolvedPlayback) {
+        runCatching { value.streamResult?.streamFd?.close() }
+        runCatching { value.streamResult?.introPrefixFd?.close() }
     }
 
     /** Result of [raceForInstantStart]: the answer to use and, when the other side failed first, that failure. */
@@ -1775,7 +2350,11 @@ class PluginDispatcher(
         if (outcome is PluginHostResult.Success) {
             if (outcome.value.fromPlaybackCache) return
             extensionDeathUntilMs.remove(pluginId)
+            serverFailureStreaks.remove(pluginId)
+            backgroundHoldUntilMs.remove(pluginId)
+            backgroundHolds.remove(pluginId)
             clearTrackMiss(pluginId, track, tier)
+            networkFailureAtMs.remove(trackMissKey(pluginId, track, tier))
             val now = clockMs()
             val previousSuccess = lastSuccessMs.put(pluginId, now)
             val cleared = unavailableUntilMs.remove(trackMissKey(pluginId, track, tier)) != null
@@ -1803,6 +2382,27 @@ class PluginDispatcher(
             noteTrackMiss(pluginId, track, tier, DEFAULT_TRACK_MISS_COOLDOWN_MS)
             return
         }
+        if (error is PluginHostError.PluginReported && isNetworkFailure(error)) {
+            noteServerFailure(pluginId)
+            val key = trackMissKey(pluginId, track, tier)
+            val now = clockMs()
+            if (networkFailureAtMs.size >= MAX_TRACK_MISS_ENTRIES) {
+                networkFailureAtMs.entries.removeIf { now - it.value > DEFAULT_TRACK_MISS_COOLDOWN_MS }
+                if (networkFailureAtMs.size >= MAX_TRACK_MISS_ENTRIES) networkFailureAtMs.clear()
+            }
+            val previous = networkFailureAtMs.put(key, now)
+            if (isRepeatedNetworkFailure(previous, lastSuccessMs[pluginId], now)) {
+                noteTrackMiss(pluginId, track, tier, NETWORK_TRACK_MISS_COOLDOWN_MS)
+                runCatching {
+                    android.util.Log.i(
+                        TAG,
+                        "$pluginId reported a network failure for ${canonicalTrackKey(track)} again while it serves other tracks; " +
+                            "taps skip it for this track for ${NETWORK_TRACK_MISS_COOLDOWN_MS / 60_000L} min",
+                    )
+                }
+            }
+            return
+        }
         if (error !is PluginHostError.RemoteDead) return
         val cooldownMs = timeoutConfig.extensionDeathCooldownMs
         if (cooldownMs <= 0L) return
@@ -1812,6 +2412,102 @@ class PluginDispatcher(
                 TAG,
                 "Extension $pluginId ended during playback; interactive playback skips it for ${cooldownMs}ms",
             )
+        }
+    }
+
+    /**
+     * Counts a network failure that [pluginId] reported. After [SERVER_FAILURE_STREAK] in a row
+     * without a served track, its server is evidently failing, so background requests (cache
+     * warming) leave it alone for [SERVER_FAILURE_HOLD_MS], doubling with each further streak up
+     * to [MAX_SERVER_FAILURE_HOLD_MS]. Taps still ask it, and a served track ends the hold.
+     */
+    private fun noteServerFailure(pluginId: String) {
+        val streak = serverFailureStreaks.merge(pluginId, 1, Int::plus) ?: 1
+        if (streak < SERVER_FAILURE_STREAK) return
+        serverFailureStreaks.remove(pluginId)
+        val holds = backgroundHolds.merge(pluginId, 1, Int::plus) ?: 1
+        val holdMs = (SERVER_FAILURE_HOLD_MS shl (holds - 1).coerceIn(0, 8)).coerceAtMost(MAX_SERVER_FAILURE_HOLD_MS)
+        backgroundHoldUntilMs[pluginId] = monotonicMs() + holdMs
+        runCatching {
+            android.util.Log.i(
+                TAG,
+                "$pluginId reported $streak network failures in a row; background requests wait ${holdMs / 1000L} s",
+            )
+        }
+    }
+
+    /**
+     * Milliseconds left before background requests may ask [pluginId] again after its server
+     * failed several requests in a row (see [noteServerFailure]), or 0. Taps are not held back.
+     */
+    fun backgroundHoldRemainingMs(pluginId: String): Long {
+        val until = backgroundHoldUntilMs[pluginId] ?: return 0L
+        return (until - monotonicMs()).coerceAtLeast(0L)
+    }
+
+    /**
+     * Orders the lossless sources of [ordered] for one background request by how soon each may
+     * be asked again ([backgroundSpacingMs]), keeping the listener's order among sources that are
+     * equally free and leaving every other source in its place. Prefetch and cache warming then
+     * go to whichever lossless source is free, so the work is shared among them and no single
+     * source receives every request.
+     */
+    private fun spreadAcrossLosslessSources(ordered: List<ProviderCandidate>): List<ProviderCandidate> {
+        val slots = ordered.indices.filter { isExtensionCandidate(ordered[it]) && registry.returnsLossless(ordered[it]) }
+        if (slots.size < 2) return ordered
+        val now = monotonicMs()
+        val byFreeTurn = slots.map { ordered[it] }.withIndex()
+            .sortedWith(compareBy<IndexedValue<ProviderCandidate>>({ backgroundWaitMs(it.value.id, now) }, { it.index }))
+            .map { it.value }
+        val out = ordered.toMutableList()
+        slots.forEachIndexed { i, slot -> out[slot] = byFreeTurn[i] }
+        return out
+    }
+
+    /** How long background work must still wait before it may ask [providerId], at [now]. */
+    private fun backgroundWaitMs(providerId: String, now: Long): Long {
+        val turn = synchronized(backgroundTurns) { backgroundTurns[providerId] } ?: 0L
+        val hold = backgroundHoldUntilMs[providerId] ?: 0L
+        return (maxOf(turn, hold) - now).coerceAtLeast(0L)
+    }
+
+    /** The spacing of background requests to [providerId] (see [backgroundSpacingMs]). */
+    private fun backgroundSpacingFor(providerId: String): Long {
+        val spacing = backgroundSpacingMs
+        if (spacing <= 0L) return 0L
+        return if (registry.reportedRateLimitWithin(providerId, RATE_LIMITED_SPACING_WINDOW_MS)) spacing * 4 else spacing
+    }
+
+    /**
+     * Waits until background work may ask [providerId] again and takes that turn. Waiting callers
+     * reserve nothing, so a caller that is cancelled while it waits does not push the others back.
+     */
+    private suspend fun awaitBackgroundTurn(providerId: String) {
+        val spacing = backgroundSpacingFor(providerId)
+        if (spacing <= 0L) return
+        while (true) {
+            val waitMs = synchronized(backgroundTurns) {
+                val now = monotonicMs()
+                val next = backgroundTurns[providerId]
+                if (next == null || now >= next) {
+                    backgroundTurns[providerId] = now + spacing
+                    0L
+                } else {
+                    next - now
+                }
+            }
+            if (waitMs <= 0L) return
+            delay(waitMs)
+        }
+    }
+
+    /** Holds the next background request to [providerId] back by one spacing after a tap asked it. */
+    private fun noteForegroundRequest(providerId: String) {
+        val spacing = backgroundSpacingFor(providerId)
+        if (spacing <= 0L) return
+        synchronized(backgroundTurns) {
+            val after = monotonicMs() + spacing
+            backgroundTurns[providerId] = maxOf(backgroundTurns[providerId] ?: after, after)
         }
     }
 
@@ -1865,6 +2561,9 @@ class PluginDispatcher(
         cachedStream: (String, TrackDescriptor) -> StreamResult? = { _, _ -> null },
         claimBuiltIn: suspend (BuiltInProvider, TrackDescriptor) -> PluginHostResult<PlaybackClaim>? =
             { provider, request -> provider.claimPlayback(request) },
+        // A listener waits for this start (a tap or the continuation of a playing stream); its
+        // calls may use the threads that speculative calls leave free.
+        foreground: Boolean = true,
     ): PluginHostResult<ResolvedPlayback> {
         if (!isCurrent()) throw CancellationException("Playback selection changed")
         if (isExtensionCandidate(candidate)) {
@@ -1918,6 +2617,7 @@ class PluginDispatcher(
                         plugin = candidate.plugin,
                         operationName = "matchTrack",
                         timeoutMs = matchTimeoutMs,
+                        foreground = foreground,
                     ) { session ->
                         val media = session.mediaSource
                             ?: return@execute PluginHostResult.Failure(
@@ -1958,6 +2658,7 @@ class PluginDispatcher(
                 plugin = candidate.plugin,
                 operationName = "resolveStream",
                 timeoutMs = timeoutConfig.resolveStreamTimeoutMs,
+                foreground = foreground,
             ) { session ->
                 val media = session.mediaSource
                     ?: return@execute PluginHostResult.Failure(
@@ -2051,6 +2752,7 @@ class PluginDispatcher(
                         isCurrent = isCurrent,
                         cachedStream = cachedStream,
                         claimBuiltIn = claimBuiltIn,
+                        foreground = foreground,
                     )
                 } else {
                     streamRes
@@ -2092,6 +2794,15 @@ class PluginDispatcher(
             }
         }
         var hostFd: ParcelFileDescriptor? = null
+        // Set once the start request is being sent, so a failure or cancellation after that point
+        // also asks the extension to stop the job.
+        val startSent = java.util.concurrent.atomic.AtomicBoolean(false)
+        // Set when this attempt ends without the download; later callbacks are then ignored.
+        val abandoned = java.util.concurrent.atomic.AtomicBoolean(false)
+        // The extension writes the file after startDownload has returned and reports progress
+        // through callbacks, which are not calls into it. The lease keeps its session (and so the
+        // download) from being closed as idle until the download has finished, failed or stopped.
+        val downloadLease = (candidate as? ProviderCandidate.External)?.let { bindingManager.holdLease(it.id) }
         try {
             val canDl = when (candidate) {
                 is ProviderCandidate.BuiltIn -> candidate.provider.canDownload(track)
@@ -2099,7 +2810,7 @@ class PluginDispatcher(
                     val check = bindingManager.execute(
                         plugin = candidate.plugin,
                         operationName = "canDownload",
-                        timeoutMs = timeoutConfig.downloadHandshakeTimeoutMs,
+                        timeoutMs = downloadHandshakeMs,
                     ) { session ->
                         val dl = session.downloadProvider
                             ?: return@execute PluginHostResult.Failure(
@@ -2143,6 +2854,7 @@ class PluginDispatcher(
 
             val callback = object : IDownloadCallback.Stub() {
                 override fun onProgress(id: String?, bytesWritten: Long, totalBytes: Long) {
+                    if (abandoned.get()) return
                     if (id == null || id == requestId) {
                         lastActivityMs.set(System.currentTimeMillis())
                         onProgress(DownloadProgress(requestId, candidate.id, bytesWritten, totalBytes))
@@ -2150,12 +2862,14 @@ class PluginDispatcher(
                 }
 
                 override fun onCompleted(id: String?, metadata: AudioMetadata?) {
+                    if (abandoned.get()) return
                     if (id == null || id == requestId) {
                         completion.complete(PluginHostResult.Success(metadata ?: AudioMetadata()))
                     }
                 }
 
                 override fun onFailed(id: String?, error: PluginError?) {
+                    if (abandoned.get()) return
                     if (id == null || id == requestId) {
                         val err = error ?: PluginError(
                             code = PluginContract.ErrorCode.ERROR_UNKNOWN,
@@ -2176,11 +2890,14 @@ class PluginDispatcher(
             )
 
             val handshake = when (candidate) {
-                is ProviderCandidate.BuiltIn -> candidate.provider.startDownload(request, callback)
+                is ProviderCandidate.BuiltIn -> {
+                    startSent.set(true)
+                    candidate.provider.startDownload(request, callback)
+                }
                 is ProviderCandidate.External -> bindingManager.execute(
                     plugin = candidate.plugin,
                     operationName = "startDownload",
-                    timeoutMs = timeoutConfig.downloadHandshakeTimeoutMs,
+                    timeoutMs = downloadHandshakeMs,
                 ) { session ->
                     val dl = session.downloadProvider
                         ?: return@execute PluginHostResult.Failure(
@@ -2189,16 +2906,25 @@ class PluginDispatcher(
                                 PluginContract.Capability.CAP_DOWNLOAD,
                             ),
                         )
+                    startSent.set(true)
                     dl.startDownload(request, callback)
+                    // The host may have stopped waiting while the extension accepted the request;
+                    // the job is then stopped here, on the same session, after it has been
+                    // accepted, so a cancellation sent earlier by the host cannot arrive first.
+                    if (abandoned.get()) runCatching { dl.cancelDownload(requestId) }
                     PluginHostResult.Success(Unit)
                 }
             }
 
             if (handshake is PluginHostResult.Failure) {
+                // A start that was never sent needs no cancellation. One that was sent may have
+                // been accepted, so the job is asked to stop by its request id.
+                abandoned.set(true)
+                if (startSent.get()) withContext(NonCancellable) { cancelRemoteDownloadQuietly(candidate, requestId) }
                 return handshake
             }
 
-            val watchdogMs = timeoutConfig.downloadWatchdogTimeoutMs.coerceAtLeast(1L)
+            val watchdogMs = downloadWatchdogMs.coerceAtLeast(1L)
             while (!completion.isCompleted) {
                 val elapsedSinceProgress = System.currentTimeMillis() - lastActivityMs.get()
                 val remainingMs = (watchdogMs - elapsedSinceProgress).coerceAtLeast(1L)
@@ -2228,13 +2954,19 @@ class PluginDispatcher(
                 is PluginHostResult.Failure -> finalOutcome
             }
         } catch (cancel: CancellationException) {
-            cancelRemoteDownloadQuietly(candidate, requestId)
+            // The cancellation is sent outside the cancelled coroutine, which could not make the
+            // call itself.
+            abandoned.set(true)
+            if (startSent.get()) withContext(NonCancellable) { cancelRemoteDownloadQuietly(candidate, requestId) }
             throw cancel
         } finally {
+            // Callbacks that arrive after this point belong to an abandoned attempt and are ignored.
+            abandoned.set(true)
             try {
                 hostFd?.close()
             } catch (_: IOException) {
             }
+            downloadLease?.close()
         }
     }
 
@@ -2273,13 +3005,25 @@ class PluginDispatcher(
             else -> false
         }
         if (!signedOut) return null
+        // A sign-in page that only hosts a verification widget is a browser check, not an account.
+        val capture = candidate.plugin.signInCapture?.trim()
+        val browserCheck = capture.equals("turnstile", ignoreCase = true) ||
+            capture.equals("bridge", ignoreCase = true)
         return PluginHostResult.Failure(
             PluginHostError.PluginReported(
                 candidate.id,
                 PluginError(
                     code = PluginContract.ErrorCode.ERROR_AUTH_REQUIRED,
-                    message = "${candidate.displayName} requires sign-in",
-                    userMessage = "Sign in to ${candidate.displayName} to play this song",
+                    message = if (browserCheck) {
+                        "${candidate.displayName} is waiting for its browser check"
+                    } else {
+                        "${candidate.displayName} requires sign-in"
+                    },
+                    userMessage = if (browserCheck) {
+                        "${candidate.displayName} needs a quick browser check"
+                    } else {
+                        "Sign in to ${candidate.displayName} to play this song"
+                    },
                 ),
             ),
         )
@@ -2380,6 +3124,12 @@ class PluginDispatcher(
     }
 
     companion object {
+        /** Time an extension has to accept a download while [patientDownloads] is on. */
+        const val PATIENT_DOWNLOAD_HANDSHAKE_MS: Long = 30_000L
+
+        /** Time a download may go without progress while [patientDownloads] is on. */
+        const val PATIENT_DOWNLOAD_WATCHDOG_MS: Long = 180_000L
+
 
         /** Tiers that fall back to Lossless when no candidate serves them. */
         private val PREMIUM_TIERS: Set<String> = setOf(PluginContract.Quality.ATMOS, PluginContract.Quality.HIRES)
@@ -2387,10 +3137,55 @@ class PluginDispatcher(
         private const val TAG = "PluginDispatcher"
 
         private const val MAX_LYRICS_FD_BYTES: Int = 4 * 1024 * 1024
+
+        /** Budget for one radio directory call; directories answer over the network. */
+        private const val RADIO_TIMEOUT_MS: Long = 12_000L
+
+        /** Home servers can be slow to list a large folder, so library calls get 20 s. */
+        private const val LIBRARY_TIMEOUT_MS: Long = 20_000L
+
+        /** True for an HTTPS address with a host and no user information. */
+        @JvmStatic
+        fun isPlayableRadioUrl(url: String?): Boolean {
+            val value = url?.trim().orEmpty()
+            if (value.isEmpty()) return false
+            val uri = runCatching { java.net.URI(value) }.getOrNull() ?: return false
+            return uri.scheme.equals("https", ignoreCase = true) &&
+                !uri.host.isNullOrBlank() &&
+                uri.rawUserInfo == null
+        }
         private const val DEFAULT_TRACK_MISS_COOLDOWN_MS: Long = 30 * 60_000L
+
+        /** How long a delivered prefetch hint is not delivered again to the same provider. */
+        internal const val PREFETCH_HINT_REPEAT_MS: Long = 30 * 60_000L
+        private const val MAX_DELIVERED_HINTS = 512
+
+        /** How long a provider is skipped for a track after repeated network failures for it. */
+        internal const val NETWORK_TRACK_MISS_COOLDOWN_MS: Long = 15 * 60_000L
 
         /** Other accounts a tap may ask after a provider is refused on one account. */
         private const val MAX_ACCOUNT_RETRIES = 3
+
+        /** A rate limit reported within this time makes background requests four times sparser. */
+        private const val RATE_LIMITED_SPACING_WINDOW_MS = 60L * 60L * 1000L
+
+        /** Network failures in a row, without a served track, that start a background hold. */
+        internal const val SERVER_FAILURE_STREAK = 3
+
+        /** First background hold after [SERVER_FAILURE_STREAK] failures; it doubles with each further streak. */
+        internal const val SERVER_FAILURE_HOLD_MS = 30_000L
+
+        /** Longest background hold after repeated network failures. */
+        internal const val MAX_SERVER_FAILURE_HOLD_MS = 10L * 60_000L
+
+        /** Longest wait between the lossless sources a tap asks together ([losslessRun]). */
+        internal const val LOSSLESS_STAGGER_MS = 1_000L
+
+        /** Longest time a tap of a pinned song waits for a source that receives too many requests. */
+        internal const val PINNED_BUSY_WAIT_MS = 12_000L
+
+        /** Waits between the attempts of [PINNED_BUSY_WAIT_MS] when the source names none. */
+        internal val PINNED_BUSY_STEPS_MS = longArrayOf(1_500L, 2_500L, 4_000L)
         private const val MAX_TRACK_MISS_ENTRIES: Int = 512
 
         /** How long an explicit "not found" answer keeps a provider skipped for a track. */
@@ -2428,6 +3223,46 @@ class PluginDispatcher(
          * a sign-in or licence refusal, or an unclassified failure. Rate limits, network errors
          * and timeouts are excluded, because they say nothing about the track.
          */
+        /** True when [error] is a network failure that the provider reported for a lookup. */
+        internal fun isNetworkFailure(error: PluginHostError.PluginReported): Boolean {
+            val reported = error.pluginError
+            if (reported.code != PluginContract.ErrorCode.ERROR_NETWORK) return false
+            val text = listOfNotNull(reported.message, reported.userMessage).joinToString(" ").lowercase()
+            return "offline" !in text && "timed out" !in text && "timeout" !in text
+        }
+
+        /**
+         * True when a provider's network failure for a track follows an earlier network failure
+         * for the same track within [DEFAULT_TRACK_MISS_COOLDOWN_MS], while the provider served
+         * some track within [SESSION_PROOF_WINDOW_MS]. Its connection evidently works, so the
+         * repeated failure is specific to the track, and asking again on every tap only delays
+         * the sources after it.
+         */
+        internal fun isRepeatedNetworkFailure(previousFailureAtMs: Long?, lastSuccessAtMs: Long?, nowMs: Long): Boolean {
+            if (previousFailureAtMs == null || lastSuccessAtMs == null) return false
+            if (nowMs - previousFailureAtMs !in 0..DEFAULT_TRACK_MISS_COOLDOWN_MS) return false
+            return nowMs - lastSuccessAtMs in 0..SESSION_PROOF_WINDOW_MS
+        }
+
+        /**
+         * The reason shown when the source a track is pinned to could not play it: the source's
+         * own message when it gave one, otherwise a short sentence for its error code. Only a
+         * refusal says that the source does not have the track; a rate limit, a network failure
+         * or a timeout says so instead, because the source may well have the track.
+         */
+        internal fun pinnedFailureMessage(displayName: String, error: PluginHostError): String {
+            error.userMessage?.takeIf { it.isNotBlank() }?.let { return it }
+            return when ((error as? PluginHostError.PluginReported)?.pluginError?.code) {
+                PluginContract.ErrorCode.ERROR_RATE_LIMITED -> "$displayName is receiving too many requests right now"
+                PluginContract.ErrorCode.ERROR_NETWORK -> "$displayName could not be reached"
+                PluginContract.ErrorCode.ERROR_HOST_REJECTED -> "$displayName returned an address it is not allowed to use"
+                else -> when (error) {
+                    is PluginHostError.Timeout -> "$displayName did not answer in time"
+                    else -> "$displayName doesn't have this track"
+                }
+            }
+        }
+
         internal fun isTrackRefusal(error: PluginHostError.PluginReported): Boolean {
             val reported = error.pluginError
             val text = listOfNotNull(reported.message, reported.userMessage).joinToString(" ").lowercase()

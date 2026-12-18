@@ -32,7 +32,8 @@ object OrpheonInstaller {
         require(trimmed.isNotBlank()) { "Enter an address" }
         val store = OrpheonPackageStore(context)
         val target = File(context.cacheDir, "orpheon-install.zip")
-        val client = OkHttpClient.Builder().followRedirects(true).followSslRedirects(true).build()
+        // The shared client follows redirects, including between http and https, by default.
+        val client: OkHttpClient = com.music.spotui.net.SharedHttp.base
         val github = parseGithub(trimmed)
         val gitlab = if (github == null) parseGitLab(trimmed) else null
         val codeberg = if (github == null && gitlab == null) parseCodeberg(trimmed) else null

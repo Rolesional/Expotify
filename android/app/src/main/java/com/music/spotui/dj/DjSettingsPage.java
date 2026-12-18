@@ -13,6 +13,7 @@ package com.music.spotui.dj;
 
 import android.app.AlertDialog;
 import android.app.Dialog;
+import android.speech.tts.Voice;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -135,7 +136,7 @@ final class DjSettingsPage {
         packButton = k.button("Download voice", k.raised, k.text);
         voice.addView(packButton, k.wide(8));
         packButton.setOnClickListener(v -> packAction());
-        voicePick = k.button(label(), k.raised, k.text);
+        voicePick = k.button("", k.raised, k.text);
         voicePick.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
         voice.addView(voicePick, k.wide(8));
         voicePick.setOnClickListener(v -> pickVoice());
@@ -170,18 +171,66 @@ final class DjSettingsPage {
         root.addView(voice);
     }
 
-    private String label() {
-        return DjOfflineVoice.NAMES[s.localVoice()] + "  ›";
-    }
-
     private void pickVoice() {
+        if (!DjVoice.usesKitten(k.activity, s)) {
+            pickPhoneVoice();
+            return;
+        }
         Lang.title(new AlertDialog.Builder(k.activity), "DJ voice")
                 .setSingleChoiceItems(DjOfflineVoice.NAMES, s.localVoice(), (d, which) -> {
-                    s.put("localVoice", which);
-                    Lang.setText(voicePick, label());
+                    if (s.localVoice() != which) {
+                        s.put("localVoice", which);
+                        engine.voiceChanged();
+                    }
+                    Lang.setText(voicePick, DjOfflineVoice.NAMES[which] + "  ›");
                     d.dismiss();
                     preview();
                 }).show();
+    }
+
+    private void pickPhoneVoice() {
+        Dialog page = dialog;
+        TextView picker = voicePick;
+        picker.setEnabled(false);
+        Lang.setText(picker, "Loading phone voices…");
+        engine.runAi(() -> {
+            List<Voice> voices = DjPhoneVoice.voices(k.activity);
+            k.activity.runOnUiThread(() -> {
+                if (dialog != page || !page.isShowing()) {
+                    return;
+                }
+                picker.setEnabled(true);
+                if (DjVoice.usesKitten(k.activity, s)) {
+                    return;
+                }
+                String[] labels = new String[voices.size() + 1];
+                labels[0] = Lang.t("Default phone voice");
+                String saved = s.phoneVoice();
+                int selected = 0;
+                for (int i = 0; i < voices.size(); i++) {
+                    Voice voice = voices.get(i);
+                    labels[i + 1] = voice.getLocale().getDisplayName() + " · " + voice.getName();
+                    if (voice.getName().equals(saved)) {
+                        selected = i + 1;
+                    }
+                }
+                Lang.setText(picker, labels[selected] + "  ›");
+                Lang.title(new AlertDialog.Builder(k.activity), "Phone voice")
+                        .setSingleChoiceItems(labels, selected, (d, which) -> {
+                            d.dismiss();
+                            if (DjVoice.usesKitten(k.activity, s)) {
+                                return;
+                            }
+                            String chosen = which == 0 ? "" : voices.get(which - 1).getName();
+                            if (!chosen.equals(s.phoneVoice())) {
+                                s.put("phoneVoice", chosen);
+                                engine.voiceChanged();
+                            }
+                            Lang.setText(picker, labels[which] + "  ›");
+                            preview();
+                        }).show();
+            });
+        });
     }
 
     private String engineLabel() {
@@ -192,7 +241,10 @@ final class DjSettingsPage {
         String[] names = {Lang.t("KittenTTS 2 Pico (on device, English)"), Lang.t("Phone voice (Android text-to-speech)")};
         Lang.title(new AlertDialog.Builder(k.activity), "Voice engine")
                 .setSingleChoiceItems(names, s.voiceEngine(), (d, which) -> {
-                    s.put("voiceEngine", which);
+                    if (s.voiceEngine() != which) {
+                        s.put("voiceEngine", which);
+                        engine.voiceChanged();
+                    }
                     d.dismiss();
                     refreshEngine();
                 }).show();
@@ -204,7 +256,10 @@ final class DjSettingsPage {
         boolean kitten = s.voiceEngine() == DjSettings.ENGINE_KITTEN;
         boolean classes = DjVoicePack.runtimeClassesPresent();
         boolean ready = DjOfflineVoice.isAvailable(k.activity);
-        voicePick.setVisibility(kitten && ready ? View.VISIBLE : View.GONE);
+        String phoneVoice = s.phoneVoice();
+        String voiceLabel = kitten && ready ? DjOfflineVoice.NAMES[s.localVoice()]
+                : phoneVoice.isEmpty() ? "Default phone voice" : phoneVoice;
+        Lang.setText(voicePick, voiceLabel + "  ›");
         packStatus.setVisibility(kitten ? View.VISIBLE : View.GONE);
         packButton.setVisibility(View.GONE);
         if (!kitten || downloading) {
@@ -236,6 +291,7 @@ final class DjSettingsPage {
         }
         if (DjOfflineVoice.isAvailable(k.activity)) {
             DjVoicePack.remove(k.activity);
+            engine.voiceChanged();
             toast("Voice pack removed. The phone voice is used until you download it again.");
             refreshEngine();
             return;
@@ -247,25 +303,28 @@ final class DjSettingsPage {
         Dialog page = dialog;
         android.content.Context app = k.activity.getApplicationContext();
         Thread worker = new Thread(() -> {
-            String failure = null;
+            boolean success = false;
             try {
                 DjVoicePack.download(app, (done, total) -> k.activity.runOnUiThread(() -> {
                     if (page.isShowing()) {
                         Lang.setText(packStatus, "Downloading voice pack… " + (int) (done * 100 / Math.max(1, total)) + "%");
                     }
                 }));
+                success = true;
             } catch (Exception error) {
                 android.util.Log.w(DjSource.TAG, "DJ voice pack download failed", error);
-                failure = error.getMessage();
             }
-            String message = failure;
+            boolean installed = success;
             k.activity.runOnUiThread(() -> {
                 downloading = false;
+                if (installed) {
+                    engine.voiceChanged();
+                }
                 if (!page.isShowing()) {
                     return;
                 }
                 refreshEngine();
-                if (message != null) {
+                if (!installed) {
                     packStatus.setTextColor(k.accent);
                     Lang.setText(packStatus, "Couldn’t download the voice pack. Check your connection and try again.");
                     packButton.setVisibility(View.VISIBLE);
@@ -281,7 +340,6 @@ final class DjSettingsPage {
         Dialog page = dialog;
         TextView feedback = voiceStatus;
         feedback.setVisibility(View.VISIBLE);
-        boolean kitten = DjVoice.usesKitten(k.activity, s);
         feedback.setTextColor(k.muted);
         Lang.setText(feedback, "Preparing a voice preview…");
         String name = DjEngine.listenerName();
@@ -294,7 +352,7 @@ final class DjSettingsPage {
                 if (!page.isShowing()) {
                     return;
                 }
-                Lang.setText(feedback, ok ? (kitten ? "Playing KittenTTS preview." : "Playing phone voice preview.")
+                Lang.setText(feedback, ok ? "Playing voice preview."
                         : "Couldn’t render the DJ voice. Check that a text-to-speech engine is installed.");
                 feedback.setTextColor(ok ? k.muted : k.accent);
                 if (ok) {

@@ -12,14 +12,31 @@
 package com.music.spotui.ui.navigation
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.background
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Icon
@@ -29,6 +46,7 @@ import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.layout.onSizeChanged
@@ -36,48 +54,96 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.navigation.NavGraph
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.currentBackStackEntryAsState
-import com.music.spotui.desk.Desk
 import com.music.spotui.stream.Controls
+import com.music.spotui.stream.LookGlass
 import com.music.spotui.stream.LookUi
 import com.music.spotui.stream.PlayerMotion
+import com.music.spotui.ui.AppWindow
 import com.music.spotui.ui.components.MiniPlayer
+import com.music.spotui.ui.onboarding.FitOrScroll
+import com.music.spotui.ui.theme.ZiroAccent
 import com.music.spotui.ui.theme.ZiroBackground
+import com.music.spotui.ui.theme.ZiroOutline
 import com.music.spotui.ui.theme.ZiroTextPrimary
 import com.music.spotui.ui.theme.ZiroTextSecondary
+import com.music.spotui.vibes.tabBounce
+
+/** One shared source for every tab: it records no interactions, so it holds no state of its own. */
+private val NoRipple = NoRippleInteractionSource()
+
+/** Windows wider than tall and shorter than this get the side rail instead of the bottom tab bar. */
+const val SIDE_RAIL_MAX_HEIGHT_DP = 600
+
+/** Width of the side rail, including its divider. */
+private val RailWidth: Dp = 88.dp
+
+/**
+ * True on short landscape windows, such as car head units, where the bottom tab bar and the mini
+ * player together would take a large share of the height. The tabs then move to a rail on the
+ * left ([MainNavigationRail]) and only the mini player stays at the bottom.
+ */
+@Composable
+fun sideRailLayout(): Boolean {
+    val configuration = LocalConfiguration.current
+    return configuration.screenWidthDp > configuration.screenHeightDp &&
+        configuration.screenHeightDp < SIDE_RAIL_MAX_HEIGHT_DP &&
+        configuration.screenWidthDp >= 480
+}
+
+/**
+ * The tabs in display order: the default set, changed by [Controls.tabs] and then [LookUi.tabs],
+ * without Liked Songs while Spotify is switched off.
+ */
+@Composable
+private fun rememberTabs(): List<Routes> {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val overlayState by com.music.spotui.extensions.ExtensionOverlays.state.collectAsState()
+    val spotifyOn = com.music.spotui.modes.AppModes.spotifyEnabled(context)
+    return androidx.compose.runtime.remember(overlayState.navOrder, spotifyOn) {
+        LookUi.tabs(
+            Controls.tabs(listOf(Routes.Home, Routes.Search, Routes.Library)),
+        ).map { it as Routes }.filter { spotifyOn || it != Routes.Liked }
+    }
+}
 
 /**
  * Bottom navigation bar with the mini player above it.
  *
- * The bar is shown or hidden through [Desk.bar]. The tab list is passed
+ * The bar is shown while [bottomBarState] is true. The tab list is passed
  * through [Controls.tabs] and then [LookUi.tabs] before it is laid out. The
  * mini player appears above the bar while [bottomBarPlayerState] is true.
+ * With [showTabs] false (the side rail layout) only the mini player is shown.
  */
 @Composable
 fun MainBottomNavigation(
     navController: NavHostController,
     bottomBarState: MutableState<Boolean>,
     bottomBarPlayerState: MutableState<Boolean>,
+    showTabs: Boolean = true,
 ) {
-    val context = androidx.compose.ui.platform.LocalContext.current
-    val overlayState by com.music.spotui.extensions.ExtensionOverlays.state.collectAsState()
-    val spotifyOn = com.music.spotui.modes.AppModes.spotifyEnabled(context)
-    val tabs: List<Routes> = androidx.compose.runtime.remember(overlayState.navOrder, spotifyOn) {
-        LookUi.tabs(
-            Controls.tabs(listOf(Routes.Home, Routes.Search, Routes.Library)),
-        ).map { it as Routes }.filter { spotifyOn || it != Routes.Liked }
-    }
-    Desk.nav(navController)
-    val barVisible = Desk.bar(bottomBarState.value)
+    val tabs = rememberTabs()
+    AppWindow.nav(navController)
+    val barVisible = bottomBarState.value
     val chrome = LocalBottomChrome.current
     val density = LocalDensity.current
+
+    // The mini player leaves out its drop shadow while the tab bar sits right under it.
+    SideEffect { LookUi.miniOverTabs(showTabs) }
 
     // Reports zero once the bar leaves the composition, so screens drop the inset.
     DisposableEffect(chrome) {
@@ -97,12 +163,11 @@ fun MainBottomNavigation(
                 .onSizeChanged { size -> chrome.report(with(density) { size.height.toDp() }) }
                 .fillMaxWidth()
                 .background(
+                    // The gradient starts fully transparent, so it has no visible top edge
+                    // above the mini player or the bar (stops from LookGlass.stripAlphas).
                     brush = LookUi.strip(
                         Brush.verticalGradient(
-                            colors = listOf(
-                                ZiroBackground.copy(alpha = 0.55f),
-                                ZiroBackground.copy(alpha = 0.88f),
-                            ),
+                            colors = LookGlass.stripAlphas(1f).map { ZiroBackground.copy(alpha = it) },
                             startY = 0f,
                         ),
                     ) as Brush,
@@ -122,19 +187,106 @@ fun MainBottomNavigation(
                     MiniPlayer(navController)
                 }
 
-                NavigationBar(
-                    modifier = Modifier
-                        .height(LookUi.navHeight(56.dp.value).dp)
-                        .padding(horizontal = LookUi.navSide(18.dp.value).dp, vertical = 0.dp)
-                        .fillMaxWidth()
-                        .let { LookUi.nav(it) as Modifier },
-                    containerColor = Color.Transparent,
-                    windowInsets = WindowInsets(0, 0, 0, 0),
-                ) {
-                    NavigationItems(navController, tabs)
+                if (showTabs) {
+                    NavigationBar(
+                        modifier = Modifier
+                            .height(LookUi.navHeight(56.dp.value).dp)
+                            .padding(horizontal = LookUi.navSide(18.dp.value).dp, vertical = 0.dp)
+                            .fillMaxWidth()
+                            .let { LookUi.nav(it) as Modifier },
+                        containerColor = Color.Transparent,
+                        windowInsets = WindowInsets(0, 0, 0, 0),
+                    ) {
+                        NavigationItems(navController, tabs)
+                    }
                 }
             }
         }
+    }
+}
+
+/**
+ * The tabs as a vertical rail on the left edge, used in the side rail layout ([sideRailLayout]).
+ * It follows [bottomBarState] like the bottom bar, so it is hidden on the same screens (Now
+ * Playing, onboarding, sign-in and other full-screen pages). Each tab is a large target with its
+ * icon above its label; the column scrolls when the window is too short for every tab.
+ */
+@Composable
+fun MainNavigationRail(navController: NavHostController, bottomBarState: MutableState<Boolean>) {
+    val tabs = rememberTabs()
+    AppWindow.nav(navController)
+    val navStack by navController.currentBackStackEntryAsState()
+    val route = navStack?.destination?.route
+    AnimatedVisibility(
+        visible = bottomBarState.value,
+        enter = fadeIn(tween(220)) + expandHorizontally(tween(260), expandFrom = Alignment.Start),
+        exit = fadeOut(tween(160)) + shrinkHorizontally(tween(220), shrinkTowards = Alignment.Start),
+    ) {
+        Row(Modifier.fillMaxHeight().background(ZiroBackground)) {
+            FitOrScroll(
+                modifier = Modifier
+                    .width(RailWidth - 1.dp)
+                    .fillMaxHeight()
+                    .windowInsetsPadding(
+                        WindowInsets.systemBars.only(WindowInsetsSides.Vertical + WindowInsetsSides.Start),
+                    )
+                    .padding(vertical = 8.dp),
+                centred = true,
+            ) {
+                tabs.forEachIndexed { index, tab ->
+                    if (index > 0) Spacer(Modifier.height(6.dp))
+                    RailItem(tab, selected = route == tab.route) {
+                        navigateToRootTab(navController, route, tab.route)
+                    }
+                }
+            }
+            Box(Modifier.width(1.dp).fillMaxHeight().background(ZiroOutline.copy(alpha = 0.35f)))
+        }
+    }
+}
+
+/** One rail tab: icon over label on a rounded highlight when it is the current tab. */
+@Composable
+private fun RailItem(tab: Routes, selected: Boolean, onClick: () -> Unit) {
+    val tint = if (selected) {
+        Color(LookUi.navOn(ZiroTextPrimary.value.toLong()).toULong())
+    } else {
+        Color(LookUi.navOff(ZiroTextSecondary.value.toLong()).toULong())
+    }
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+        modifier = Modifier
+            .width(RailWidth - 13.dp)
+            .heightIn(min = 60.dp)
+            .clip(RoundedCornerShape(18.dp))
+            .background(if (selected) ZiroAccent.copy(alpha = 0.16f) else Color.Transparent)
+            .selectable(
+                selected = selected,
+                interactionSource = NoRipple,
+                indication = null,
+                role = Role.Tab,
+                onClick = onClick,
+            )
+            .padding(horizontal = 4.dp, vertical = 8.dp),
+    ) {
+        Icon(
+            painter = painterResource(tab.icon),
+            contentDescription = null,
+            tint = tint,
+            modifier = Modifier.size(26.dp).tabBounce(selected),
+        )
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = tab.label,
+            color = tint,
+            fontSize = 12.sp,
+            lineHeight = 14.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            textAlign = TextAlign.Center,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
@@ -168,6 +320,8 @@ private fun RowScope.NavigationItems(navController: NavHostController, tabs: Lis
                     // Looks that hide unselected labels leave this string as the
                     // only description of the tab, so it must name the tab.
                     contentDescription = routes.label,
+                    // The icon bounces when its tab is chosen, if that is on in Vibes.
+                    modifier = Modifier.tabBounce(selected),
                 )
             },
             modifier = LookUi.item(routes, this) as Modifier,
@@ -179,7 +333,7 @@ private fun RowScope.NavigationItems(navController: NavHostController, tabs: Lis
                 as (@Composable () -> Unit)?,
             alwaysShowLabel = LookUi.labels(true),
             colors = colors,
-            interactionSource = NoRippleInteractionSource(),
+            interactionSource = NoRipple,
         )
     }
 }

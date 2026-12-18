@@ -96,6 +96,12 @@ class ExtensionPrefetchSchedulerTest {
             listOf(ProviderDefaults.NOTEBURNER_ID, ProviderDefaults.YOUTUBE_ID),
             urgent.providers.map { it.id },
         )
+        // On an unmetered connection a screen offer also warms the second extension.
+        val unmetered = scheduler.plan(listOf(track("w")), ordered, urgent = false, unmetered = true)!!
+        assertEquals(
+            listOf(ProviderDefaults.NOTEBURNER_ID, ProviderDefaults.YOUTUBE_ID),
+            unmetered.providers.map { it.id },
+        )
     }
 
     @Test

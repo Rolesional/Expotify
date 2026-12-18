@@ -334,6 +334,9 @@ internal class ExampleTonePluginFixtureBinder(
     override fun getDownloadProvider(): IDownloadProvider? = downloadProviderOverride
     override fun getLyricsProvider(): ILyricsProvider? = lyricsProviderOverride
     override fun getConnectPlugin(): IConnectPlugin? = null
+    override fun getRadioProvider(): com.music.spotui.plugin.api.v1.IRadioProvider? = null
+    override fun getLibraryProvider(): com.music.spotui.plugin.api.v1.IMusicLibraryProvider? = null
+
     override fun getSettingsProvider(): IPluginSettingsProvider = object : IPluginSettingsProvider.Stub() {
         override fun getSettingsSchema(): List<SettingItem> = listOf(
             SettingItem(key = "tone_frequency_hz", type = PluginContract.SettingType.SLIDER, intValue = 440),

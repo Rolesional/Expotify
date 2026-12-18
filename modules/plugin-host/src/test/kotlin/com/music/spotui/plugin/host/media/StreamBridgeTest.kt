@@ -183,6 +183,277 @@ class StreamBridgeTest {
         }
     }
 
+    /** Records the holds the bridge takes and when each one ends. */
+    private class LeaseRecorder {
+        val taken = mutableListOf<Pair<String, Long>>()
+        var open = 0
+        val provider: (String, ParcelFileDescriptor, Long) -> AutoCloseable? = { pluginId, _, maxHoldMs ->
+            taken += pluginId to maxHoldMs
+            open += 1
+            AutoCloseable { open -= 1 }
+        }
+    }
+
+    @Test
+    fun pipeStreamHoldsTheExtensionUntilThePipeEnds() {
+        val leases = LeaseRecorder()
+        val pipe = ParcelFileDescriptor.createReliablePipe()
+        val writer = ParcelFileDescriptor.AutoCloseOutputStream(pipe[1])
+        writer.write("abcd".toByteArray())
+        writer.flush()
+        val bridged = PluginStreamBridge(producerLease = leases.provider).bridge(
+            pluginId = "org.example.pipe",
+            streamResult = StreamResult(
+                status = PluginContract.StreamStatus.OK,
+                transportType = PluginContract.TransportType.PIPE_FD,
+                streamFd = pipe[0],
+            ),
+        ) as PluginHostResult.Success
+        assertEquals(listOf("org.example.pipe" to PluginStreamBridge.PIPE_LEASE_MAX_MS), leases.taken)
+        val ds = bridged.value.dataSourceFactory.createDataSource()
+        try {
+            ds.open(DataSpec(bridged.value.mediaItem.localConfiguration!!.uri))
+            val buffer = ByteArray(16)
+            assertEquals(4, ds.read(buffer, 0, buffer.size))
+            assertEquals(1, leases.open)
+            writer.close()
+            assertEquals(C.RESULT_END_OF_INPUT, ds.read(buffer, 0, buffer.size))
+            assertEquals(0, leases.open)
+        } finally {
+            ds.close()
+            bridged.value.close()
+        }
+        assertEquals(0, leases.open)
+    }
+
+    @Test
+    fun growingFileHoldsTheExtensionUntilItReachesItsDeclaredLength() {
+        val leases = LeaseRecorder()
+        val file = File.createTempFile("growing-audio", ".bin")
+        file.deleteOnExit()
+        file.writeBytes("abcd".toByteArray())
+        val bridged = PluginStreamBridge(producerLease = leases.provider).bridge(
+            pluginId = "org.example.growing",
+            streamResult = StreamResult(
+                status = PluginContract.StreamStatus.OK,
+                transportType = PluginContract.TransportType.SEEKABLE_FD,
+                streamFd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY),
+                seekable = true,
+                audio = com.music.spotui.plugin.api.v1.AudioMetadata(contentLengthBytes = 8L),
+                extras = android.os.Bundle().apply {
+                    putBoolean(PluginStreamBridge.EXTRA_PROGRESSIVE_FD, true)
+                },
+            ),
+        ) as PluginHostResult.Success
+        assertEquals(listOf("org.example.growing" to PluginStreamBridge.GROWING_LEASE_MAX_MS), leases.taken)
+        val uri = bridged.value.mediaItem.localConfiguration!!.uri
+        val first = bridged.value.dataSourceFactory.createDataSource()
+        try {
+            assertEquals(8L, first.open(DataSpec(uri)))
+            assertEquals(4, first.read(ByteArray(8), 0, 8))
+            assertEquals(1, leases.open)
+        } finally {
+            first.close()
+        }
+        // Closing one reader of a seekable file does not end the hold: a seek opens another.
+        assertEquals(1, leases.open)
+        file.appendBytes("efgh".toByteArray())
+        val second = bridged.value.dataSourceFactory.createDataSource()
+        try {
+            assertEquals(4L, second.open(DataSpec(uri, 4L, C.LENGTH_UNSET.toLong())))
+            assertEquals(0, leases.open)
+        } finally {
+            second.close()
+            bridged.value.close()
+        }
+        assertEquals(0, leases.open)
+    }
+
+    @Test
+    fun growingFileThatStopsGrowingEndsTheHoldWithTheFailedRead() {
+        val file = File.createTempFile("stalled-audio", ".bin")
+        file.deleteOnExit()
+        file.writeBytes("abcd".toByteArray())
+        var open = 1
+        val lease = ProducerLease(AutoCloseable { open -= 1 })
+        val ds = ParcelFileDescriptorDataSource(
+            ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY),
+            seekable = true,
+            declaredLengthBytes = 8L,
+            growing = true,
+            stallTimeoutMs = 100L,
+            producerLease = lease,
+        )
+        try {
+            ds.open(DataSpec(Uri.parse("spotishit-plugin-fd://p/stall")))
+            assertEquals(4, ds.read(ByteArray(8), 0, 8))
+            assertEquals(1, open)
+            var caught: DataSourceException? = null
+            try {
+                ds.read(ByteArray(8), 0, 8)
+            } catch (e: DataSourceException) {
+                caught = e
+            }
+            assertEquals(PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT, caught?.reason)
+            assertEquals(0, open)
+        } finally {
+            ds.close()
+        }
+    }
+
+    /** A growing file that a reader opened before the extension finished writing it. */
+    private fun growingSource(file: File, lease: ProducerLease) = ParcelFileDescriptorDataSource(
+        ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY),
+        seekable = true,
+        declaredLengthBytes = 8L,
+        growing = true,
+        producerLease = lease,
+    )
+
+    @Test
+    fun growingFileThatCompletesBetweenSizeChecksEndsTheHoldWhenItsEndIsRead() {
+        val file = File.createTempFile("growing-end", ".bin")
+        file.deleteOnExit()
+        file.writeBytes("abcd".toByteArray())
+        var open = 1
+        val ds = growingSource(file, ProducerLease(AutoCloseable { open -= 1 }))
+        try {
+            assertEquals(8L, ds.open(DataSpec(Uri.parse("spotishit-plugin-fd://p/end"))))
+            // The first read checks the size (4 of 8 bytes); the next check is a second later.
+            assertEquals(4, ds.read(ByteArray(8), 0, 8))
+            assertEquals(1, open)
+            file.appendBytes("efgh".toByteArray())
+            assertEquals(4, ds.read(ByteArray(8), 0, 8))
+            // The last bytes were read inside the throttle window, and the hold ends with them.
+            assertEquals(0, open)
+            assertEquals(C.RESULT_END_OF_INPUT, ds.read(ByteArray(8), 0, 8))
+        } finally {
+            ds.close()
+        }
+        assertEquals(0, open)
+    }
+
+    @Test
+    fun closingAReaderOfAGrowingFileThatHasCompletedEndsTheHold() {
+        val file = File.createTempFile("growing-close", ".bin")
+        file.deleteOnExit()
+        file.writeBytes("abcd".toByteArray())
+        var open = 1
+        val ds = growingSource(file, ProducerLease(AutoCloseable { open -= 1 }))
+        try {
+            ds.open(DataSpec(Uri.parse("spotishit-plugin-fd://p/close")))
+            assertEquals(2, ds.read(ByteArray(2), 0, 2))
+            file.appendBytes("efgh".toByteArray())
+            // The player stops reading before the end; the next size check would be a second later.
+            assertEquals(2, ds.read(ByteArray(2), 0, 2))
+            assertEquals(1, open)
+        } finally {
+            ds.close()
+        }
+        assertEquals(0, open)
+    }
+
+    @Test
+    fun closingAReaderOfAnIncompleteGrowingFileKeepsTheHold() {
+        val file = File.createTempFile("growing-open", ".bin")
+        file.deleteOnExit()
+        file.writeBytes("abcd".toByteArray())
+        var open = 1
+        val ds = growingSource(file, ProducerLease(AutoCloseable { open -= 1 }))
+        try {
+            ds.open(DataSpec(Uri.parse("spotishit-plugin-fd://p/open")))
+            assertEquals(4, ds.read(ByteArray(8), 0, 8))
+        } finally {
+            ds.close()
+        }
+        // A seek opens another reader, and the extension still has bytes to write.
+        assertEquals(1, open)
+    }
+
+    @Test
+    fun needsProducerMatchesTheStreamsTheBridgeHolds() {
+        val file = File.createTempFile("producer-check", ".bin")
+        file.deleteOnExit()
+        file.writeBytes(ByteArray(8))
+        // Every descriptor opened here is closed when the test ends.
+        val opened = mutableListOf<ParcelFileDescriptor>()
+        fun fd() = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).also { opened += it }
+        val progressive = android.os.Bundle().apply { putBoolean(PluginStreamBridge.EXTRA_PROGRESSIVE_FD, true) }
+        val pipe = ParcelFileDescriptor.createReliablePipe()
+        try {
+            assertTrue(PluginStreamBridge.needsProducer(StreamResult(
+                status = PluginContract.StreamStatus.OK,
+                transportType = PluginContract.TransportType.PIPE_FD,
+                streamFd = pipe[0],
+            )))
+            assertTrue(PluginStreamBridge.needsProducer(StreamResult(
+                status = PluginContract.StreamStatus.OK,
+                transportType = PluginContract.TransportType.SEEKABLE_FD,
+                streamFd = fd(),
+                seekable = true,
+                audio = com.music.spotui.plugin.api.v1.AudioMetadata(contentLengthBytes = 8L),
+                extras = progressive,
+            )))
+            assertTrue(!PluginStreamBridge.needsProducer(StreamResult(
+                status = PluginContract.StreamStatus.OK,
+                transportType = PluginContract.TransportType.SEEKABLE_FD,
+                streamFd = fd(),
+                seekable = true,
+            )))
+            assertTrue(!PluginStreamBridge.needsProducer(StreamResult(
+                status = PluginContract.StreamStatus.OK,
+                transportType = PluginContract.TransportType.SEEKABLE_FD,
+                streamFd = fd(),
+                seekable = true,
+                extras = progressive,
+            )))
+            assertTrue(!PluginStreamBridge.needsProducer(StreamResult(
+                status = PluginContract.StreamStatus.OK,
+                transportType = PluginContract.TransportType.URL,
+                streamUrl = "https://example.org/a.mp3",
+            )))
+        } finally {
+            pipe[0].close()
+            pipe[1].close()
+            opened.forEach { runCatching { it.close() } }
+        }
+    }
+
+    @Test
+    fun completeFileTakesNoHoldAndClosingAStandbyEndsAPendingOne() {
+        val leases = LeaseRecorder()
+        val file = File.createTempFile("complete-audio", ".bin")
+        file.deleteOnExit()
+        file.writeBytes(ByteArray(64))
+        val complete = PluginStreamBridge(producerLease = leases.provider).bridge(
+            pluginId = "org.example.complete",
+            streamResult = StreamResult(
+                status = PluginContract.StreamStatus.OK,
+                transportType = PluginContract.TransportType.SEEKABLE_FD,
+                streamFd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY),
+                seekable = true,
+            ),
+        ) as PluginHostResult.Success
+        assertTrue(leases.taken.isEmpty())
+        complete.value.close()
+
+        // A standby that is cancelled before it is read closes its source, which ends the hold.
+        val pipe = ParcelFileDescriptor.createReliablePipe()
+        val standby = PluginStreamBridge(producerLease = leases.provider).bridge(
+            pluginId = "org.example.pipe",
+            streamResult = StreamResult(
+                status = PluginContract.StreamStatus.OK,
+                transportType = PluginContract.TransportType.PIPE_FD,
+                streamFd = pipe[0],
+            ),
+        ) as PluginHostResult.Success
+        assertEquals(1, leases.open)
+        standby.value.close()
+        standby.value.close()
+        assertEquals(0, leases.open)
+        pipe[1].close()
+    }
+
     @Test
     fun urlStreamInjectsHeadersIntoHttpDataSourceFactory() {
         val bridged = PluginStreamBridge(defaultUserAgent = "Spotishit/1.0").bridge(

@@ -12,26 +12,23 @@ package com.music.spotui.stream;
 
 import android.app.AlertDialog;
 import android.content.Context;
-import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
 import android.os.Looper;
-import android.view.Gravity;
 import android.view.View;
 import android.widget.CheckBox;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import com.music.spotui.cache.CacheSettings;
-import com.music.spotui.cache.ListeningSignals;
 import com.music.spotui.cache.PlaybackCache;
 import java.util.ArrayList;
 import java.util.List;
 
 /**
- * The "Playback cache" section of Settings > Data and storage: current usage, the size limit
- * (5 GB by default, up to what the device has room for), the predictive cache switches and a
- * button that clears the cache. Downloaded songs are not part of the cache and are never shown,
- * counted or removed here.
+ * The "Playback cache" group of Settings > Data and storage: a meter of the space in use against
+ * the limit, the limit itself (automatic by default, see CacheSettings), the predictive cache
+ * switches and an action that clears the cache. Downloaded songs are not part of the cache and are
+ * never shown, counted or removed here.
  */
 final class CacheSettingsUi {
 
@@ -39,79 +36,64 @@ final class CacheSettingsUi {
 
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
 
+    /** The views that [refresh] fills in once the cache has been measured. */
+    private static final class Meter {
+        TextView used, songs, limit;
+        View fill;
+        FrameLayout bar;
+    }
+
     static void append(Context context, LinearLayout content) {
-        PlaybackSettingsUi.section(context, content, "Playback cache");
-        LinearLayout card = PlaybackSettingsUi.card(context);
-
-        TextView usage = PlaybackSettingsUi.text(context, "Checking cache size…", 16, 2, ThemeStore.map(PlaybackSetupUi.TEXT));
-        usage.setPadding(0, PlaybackSetupUi.dp(context, 14), 0, PlaybackSetupUi.dp(context, 8));
-        card.addView(usage, new LinearLayout.LayoutParams(-1, -2));
-
-        FrameLayout bar = new FrameLayout(context);
-        GradientDrawable track = new GradientDrawable();
-        track.setColor(ThemeStore.map(PlaybackSetupUi.SURFACE));
-        track.setCornerRadius(PlaybackSetupUi.dp(context, 4));
-        bar.setBackground(track);
-        View fill = new View(context);
-        GradientDrawable fillShape = new GradientDrawable();
-        fillShape.setColor(ThemeStore.map(PlaybackSettingsUi.BRAND));
-        fillShape.setCornerRadius(PlaybackSetupUi.dp(context, 4));
-        fill.setBackground(fillShape);
-        bar.addView(fill, new FrameLayout.LayoutParams(0, -1));
-        card.addView(bar, new LinearLayout.LayoutParams(-1, PlaybackSetupUi.dp(context, 8)));
-
-        TextView detail = PlaybackSettingsUi.text(context, "", 13, 0, ThemeStore.map(PlaybackSetupUi.MUTED));
-        detail.setPadding(0, PlaybackSetupUi.dp(context, 8), 0, PlaybackSetupUi.dp(context, 12));
-        card.addView(detail, new LinearLayout.LayoutParams(-1, -2));
-
-        PlaybackSettingsUi.divider(context, card);
-        TextView limitValue = clickRow(card, context, "Cache limit", "", () -> { });
-        View limitRow = (View) limitValue.getParent().getParent();
-        limitRow.setOnClickListener(view -> chooseLimit(context, () -> refresh(context, usage, fill, bar, detail, limitValue)));
-
-        PlaybackSettingsUi.divider(context, card);
-        PlaybackSettingsUi.toggle(context, card, "Smart caching",
-                "Cache ahead the songs you are likely to play: the next songs in the queue, what is on screen and the playlists you open most",
+        SettingsKit.header(content, "Playback cache");
+        Meter meter = new Meter();
+        SettingsKit.block(content, meter(context, meter));
+        // The master switch of the cache (the old "Persistent Spotify cache" row). Off: nothing is
+        // kept on disk and every song streams again when it plays.
+        android.content.SharedPreferences prefs = context.getSharedPreferences("settings_prefs", 0);
+        SettingsKit.switchRow(content, null, "Cache songs on this phone", "Off: songs stream every time",
+                prefs.getBoolean("spotify_playback_cache_enabled", true),
+                (button, checked) -> prefs.edit().putBoolean("spotify_playback_cache_enabled", checked).apply());
+        meter.limit = SettingsKit.row(content, null, "Cache limit", "", () -> chooseLimit(context, () -> refresh(context, meter)));
+        SettingsKit.switchRow(content, null, "Smart caching", "Prepare the songs you are likely to play",
                 CacheSettings.INSTANCE.smartPrefetch(context),
                 (button, checked) -> CacheSettings.INSTANCE.setSmartPrefetch(context, checked));
-        PlaybackSettingsUi.toggle(context, card, "Keep favourites whole on Wi-Fi",
-                "Keep complete copies of your most played songs while on an unmetered network",
+        SettingsKit.switchRow(content, null, "Keep favourites whole on Wi-Fi", "",
                 CacheSettings.INSTANCE.deepCacheFavorites(context),
                 (button, checked) -> CacheSettings.INSTANCE.setDeepCacheFavorites(context, checked));
-        PlaybackSettingsUi.toggle(context, card, "Whole songs on mobile data",
-                "Off: on mobile data only the opening seconds are cached ahead, enough to start at once",
+        SettingsKit.switchRow(content, null, "Whole songs on mobile data", "Off: only the first seconds",
                 CacheSettings.INSTANCE.cellularFullTracks(context),
                 (button, checked) -> CacheSettings.INSTANCE.setCellularFullTracks(context, checked));
-
-        PlaybackSettingsUi.place(context, card,
-                PlaybackSettingsUi.button(context, "Clear playback cache", false,
-                        () -> confirmClear(context, () -> refresh(context, usage, fill, bar, detail, limitValue))),
-                8);
-        PlaybackSettingsUi.add(context, content, card);
-        refresh(context, usage, fill, bar, detail, limitValue);
+        SettingsKit.group(content);
+        SettingsKit.action(content, null, "Clear playback cache", SettingsKit.DANGER, () -> confirmClear(context, () -> refresh(context, meter)));
+        SettingsKit.footer(content, "Downloads are kept separately and never removed by the cache.");
+        refresh(context, meter);
     }
 
-    /** Adds a tappable two-line row and returns its value text. */
-    private static TextView clickRow(LinearLayout card, Context context, String heading, String value, Runnable action) {
-        LinearLayout row = new LinearLayout(context);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setMinimumHeight(PlaybackSetupUi.dp(context, 64));
-        row.setPadding(0, PlaybackSetupUi.dp(context, 12), 0, PlaybackSetupUi.dp(context, 12));
-        LinearLayout labels = new LinearLayout(context);
-        labels.setOrientation(LinearLayout.VERTICAL);
-        labels.addView(PlaybackSettingsUi.text(context, heading, 19, 2, ThemeStore.map(PlaybackSetupUi.TEXT)));
-        TextView sub = PlaybackSettingsUi.text(context, value, 15, 0, ThemeStore.map(PlaybackSetupUi.MUTED));
+    /** The meter: the space in use and the limit, a bar, and the number of songs and free space. */
+    private static View meter(Context context, Meter meter) {
+        LinearLayout block = new LinearLayout(context);
+        block.setOrientation(LinearLayout.VERTICAL);
+        int side = SettingsKit.dp(context, SettingsKit.INSET);
+        block.setPadding(side, SettingsKit.dp(context, 14), side, SettingsKit.dp(context, 14));
+        meter.used = SettingsKit.text(context, "…", 22, 2, SettingsKit.TEXT);
+        block.addView(meter.used, new LinearLayout.LayoutParams(-1, -2));
+        meter.bar = new FrameLayout(context);
+        meter.bar.setBackground(SettingsKit.round(context, 0xff3a3a3c, 3));
+        meter.bar.setClipToOutline(true);
+        meter.fill = new View(context);
+        meter.fill.setBackground(SettingsKit.round(context, 0xffffffff, 3));
+        meter.bar.addView(meter.fill, new FrameLayout.LayoutParams(0, -1));
+        LinearLayout.LayoutParams barSize = new LinearLayout.LayoutParams(-1, SettingsKit.dp(context, 6));
+        barSize.topMargin = SettingsKit.dp(context, 10);
+        block.addView(meter.bar, barSize);
+        meter.songs = SettingsKit.text(context, "", 13, 0, SettingsKit.MUTED);
         LinearLayout.LayoutParams gap = new LinearLayout.LayoutParams(-1, -2);
-        gap.topMargin = PlaybackSetupUi.dp(context, 4);
-        labels.addView(sub, gap);
-        row.addView(labels, new LinearLayout.LayoutParams(0, -2, 1f));
-        row.setOnClickListener(view -> action.run());
-        card.addView(row, new LinearLayout.LayoutParams(-1, -2));
-        return sub;
+        gap.topMargin = SettingsKit.dp(context, 8);
+        block.addView(meter.songs, gap);
+        return block;
     }
 
-    private static void refresh(Context context, TextView usage, View fill, FrameLayout bar, TextView detail, TextView limitValue) {
+    private static void refresh(Context context, Meter meter) {
         Context app = context.getApplicationContext();
         new Thread(() -> {
             PlaybackCache.Usage used = PlaybackCache.INSTANCE.usage(app);
@@ -120,30 +102,20 @@ final class CacheSettingsUi {
             long effective = CacheSettings.INSTANCE.effectiveLimitBytes(app, total);
             boolean automatic = CacheSettings.INSTANCE.isAutomatic(app);
             CacheSettings.Volume volume = CacheSettings.INSTANCE.volume(app);
-            kotlin.Pair<Integer, Integer> size = ListeningSignals.INSTANCE.size();
-            int[] known = new int[] {size.getFirst(), size.getSecond()};
             MAIN.post(() -> {
-                usage.setText(Lang.t("Using") + " " + CacheSettings.INSTANCE.format(total) + " " + Lang.t("of") + " "
-                        + CacheSettings.INSTANCE.format(effective) + " · " + used.getSongs() + " " + Lang.t("songs"));
+                if (!meter.used.isAttachedToWindow() && meter.used.getParent() == null) return;
+                meter.used.setText(CacheSettings.INSTANCE.format(total) + " " + Lang.t("of") + " " + CacheSettings.INSTANCE.format(effective));
                 float share = effective > 0 ? Math.min(1f, (float) total / (float) effective) : 0f;
-                bar.post(() -> {
-                    FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) fill.getLayoutParams();
-                    params.width = Math.max(PlaybackSetupUi.dp(context, 4), Math.round(bar.getWidth() * share));
-                    fill.setLayoutParams(params);
+                meter.bar.post(() -> {
+                    FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) meter.fill.getLayoutParams();
+                    params.width = total <= 0 ? 0 : Math.max(SettingsKit.dp(context, 6), Math.round(meter.bar.getWidth() * share));
+                    meter.fill.setLayoutParams(params);
                 });
-                StringBuilder text = new StringBuilder();
-                text.append(CacheSettings.INSTANCE.format(volume.getFreeBytes())).append(" ").append(Lang.t("free on this phone"));
-                if (effective < limit) {
-                    text.append(" · ").append(Lang.t("limit lowered to fit the free space"));
-                }
-                text.append("\n").append(Lang.t("Learned from")).append(" ").append(known[0]).append(" ")
-                        .append(Lang.t("songs and")).append(" ").append(known[1]).append(" ").append(Lang.t("playlists, albums and artists"));
-                text.append("\n").append(Lang.t("When the cache is full, the songs you are least likely to play soon are removed first; their opening seconds are kept longest so they still start at once."));
-                text.append("\n").append(Lang.t("Downloads are kept separately and are never removed by the cache."));
-                detail.setText(text.toString());
-                String value = CacheSettings.INSTANCE.format(limit);
-                if (automatic) value = Lang.t("Automatic") + " · " + value;
-                limitValue.setText(value);
+                meter.songs.setText(used.getSongs() + " " + Lang.t("songs") + " · " + CacheSettings.INSTANCE.format(volume.getFreeBytes()) + " " + Lang.t("free"));
+                String value = (automatic ? Lang.t("Automatic") + " · " : "") + CacheSettings.INSTANCE.format(limit);
+                Lang.setText(meter.limit, value);
+                View row = (View) meter.limit.getParent();
+                if (row != null) row.setContentDescription(Lang.t("Cache limit") + ", " + value);
             });
         }, "spotishit-cache-usage").start();
     }

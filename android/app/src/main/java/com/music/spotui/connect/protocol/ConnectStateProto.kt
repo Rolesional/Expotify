@@ -84,6 +84,8 @@ object ConnectStateProto {
             .string(9, "audio/episode")
             .bool(10, true)
             .bool(16, true)
+            // supports_transfer_command: other Spotify apps may hand their playback to this device.
+            .bool(19, true)
             .bool(20, true)
             .bool(22, false)
 

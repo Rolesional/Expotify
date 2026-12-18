@@ -29,11 +29,27 @@ public final class LikeBus {
     private static final ThreadLocal<Object[]> PENDING = new ThreadLocal<Object[]>();
     private static volatile Object service;
 
+    /**
+     * Raised after every change of the liked state that controls show: a single song
+     * ({@link #changed}) or the whole file ({@link #reloadAll}). Screens that read the liked
+     * state themselves instead of binding a control (the TV screens) observe it, so a refusal
+     * or an account change that puts a heart back is shown without leaving the screen (M52).
+     */
+    public static final kotlinx.coroutines.flow.MutableStateFlow<Integer> REVISION =
+            kotlinx.coroutines.flow.StateFlowKt.MutableStateFlow(Integer.valueOf(0));
+
     private LikeBus() {
     }
 
     public static void attach(Object value) {
         service = value;
+    }
+
+    /** Forgets [value] when it is still the attached service, so a destroyed service is not kept. */
+    public static void detach(Object value) {
+        if (service == value) {
+            service = null;
+        }
     }
 
     static Object service() {
@@ -87,6 +103,47 @@ public final class LikeBus {
         } catch (Throwable error) {
             Log.w(TAG, "like state failed: " + error);
         }
+        bumpRevision();
+        refreshNotification();
+        SearchOverlay.likesChanged();
+    }
+
+    /** Raises {@link #REVISION}; safe from any thread. */
+    private static void bumpRevision() {
+        synchronized (REVISION) {
+            REVISION.setValue(Integer.valueOf(REVISION.getValue().intValue() + 1));
+        }
+    }
+
+    /**
+     * Sets every bound like control, and the like state of the song playing now, to the state the
+     * `LikedSongs` preference file holds, for a change of the whole file such as an account
+     * change (see SpotifySync.restoreHearts). Call this from the main thread.
+     */
+    public static void reloadAll(Context context) {
+        android.content.SharedPreferences liked = context.getSharedPreferences("LikedSongs", 0);
+        List<Object[]> targets = new ArrayList<Object[]>();
+        synchronized (STATES) {
+            for (Object[] entry : STATES) {
+                Object state = ((WeakReference<?>) entry[0]).get();
+                if (state != null) {
+                    targets.add(new Object[] {state, entry[1]});
+                }
+            }
+        }
+        for (Object[] target : targets) {
+            Refl.setState(target[0], Boolean.valueOf(liked.contains((String) target[1])));
+        }
+        try {
+            Object current = LocalShuffle.state();
+            if (current != null) {
+                String id = String.valueOf(LocalShuffle.songId(current));
+                Refl.setState(Refl.call(current, "getLikeState"), Boolean.valueOf(liked.contains(id)));
+            }
+        } catch (Throwable error) {
+            Log.w(TAG, "like state failed: " + error);
+        }
+        bumpRevision();
         refreshNotification();
         SearchOverlay.likesChanged();
     }

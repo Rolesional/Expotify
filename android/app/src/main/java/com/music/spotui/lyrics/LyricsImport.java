@@ -23,7 +23,6 @@ import androidx.activity.ComponentActivity;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import com.music.spotui.stream.LyricsEmbed;
-import com.music.spotui.stream.LyricsProviders;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
@@ -90,28 +89,6 @@ public final class LyricsImport {
         try { return new JSONObject(data.toString()); } catch (Throwable error) { return data; }
     }
 
-    public static boolean begin(Context context, String track, String title, String artist, String album, long duration, final SpicyData.Callback callback) {
-        try {
-            String id = SpicyData.id(track);
-            if (id.isEmpty()) return false;
-            LyricsProviders.remember(id, title, artist, album, duration);
-            final JSONObject data = parsed(context.getApplicationContext(), id);
-            if (data == null) {
-                LyricsProviders.refreshStale(context.getApplicationContext(), id);
-                if (callback != null) {
-                    final Context app = context.getApplicationContext();
-                    WORK.execute(() -> LyricsProviders.prewarm(app, id));
-                }
-                return false;
-            }
-            if (callback != null) MAIN.post(() -> callback.done(data, "", true));
-            return true;
-        } catch (Throwable error) {
-            Log.w(TAG, "imported lyric lookup skipped " + error.getClass().getSimpleName());
-            return false;
-        }
-    }
-
     public static TtmlLyrics.Parsed verify(String id, long duration, String xml) throws IOException {
         return TtmlLyrics.verify(id, duration, xml);
     }
@@ -148,12 +125,14 @@ public final class LyricsImport {
             SpicyLyrics view = view(bridge);
             String id = view.track(), title = view.title();
             Context context = view.getContext();
-            boolean imported = valid(id) && file(context, id).isFile();
+            boolean available = valid(id);
+            boolean imported = available && file(context, id).isFile();
             String text = id.equals(messageTrack) && !message.isEmpty() ? message
-                    : !valid(id) ? "Play a Spotify track to import its TTML."
+                    : !available ? "Play a Spotify track to import its TTML."
                     : imported ? "Using your TTML for " + title + ". It's also saved inside downloads of this track."
                     : "Import a .ttml file for " + title + ". It has to match this exact track.";
-            return new JSONObject().put("track", id).put("title", title).put("imported", imported).put("busy", busy).put("message", text).toString();
+            return new JSONObject().put("track", id).put("title", title).put("available", available)
+                    .put("imported", imported).put("busy", busy).put("message", text).toString();
         } catch (Throwable error) {
             return "{\"imported\":false,\"busy\":false,\"message\":\"Lyrics import is unavailable.\"}";
         }

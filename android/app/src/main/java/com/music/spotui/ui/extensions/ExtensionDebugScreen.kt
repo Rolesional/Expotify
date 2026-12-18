@@ -15,7 +15,6 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
-import android.widget.Toast
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
@@ -41,6 +40,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -70,12 +70,12 @@ import com.music.spotui.plugins.SpotishitPlugins
 import com.music.spotui.stream.Lang
 import com.music.spotui.stream.PluginRoutes
 import com.music.spotui.ui.navigation.bottomChromeInset
-import com.music.spotui.ui.theme.AppPalette
-import com.music.spotui.ui.theme.ZiroBackground
-import com.music.spotui.ui.theme.ZiroRed
-import com.music.spotui.ui.theme.ZiroSurfaceRaised
-import com.music.spotui.ui.theme.ZiroTextPrimary
-import com.music.spotui.ui.theme.ZiroTextSecondary
+import com.music.spotui.ui.extensions.StorePalette.Accent as AppPalette
+import com.music.spotui.ui.extensions.StorePalette.Background as ZiroBackground
+import com.music.spotui.ui.extensions.StorePalette.Red as ZiroRed
+import com.music.spotui.ui.extensions.StorePalette.Raised as ZiroSurfaceRaised
+import com.music.spotui.ui.extensions.StorePalette.TextPrimary as ZiroTextPrimary
+import com.music.spotui.ui.extensions.StorePalette.TextSecondary as ZiroTextSecondary
 import dagger.hilt.android.lifecycle.HiltViewModel
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -125,6 +125,11 @@ fun ExtensionDebugScreen(
     onBack: () -> Unit,
     viewModel: ExtensionDebugViewModel = hiltViewModel(),
 ) {
+    // The debug console counts as the extension's page for its own messages (ExtensionAttention).
+    DisposableEffect(extensionId) {
+        com.music.spotui.extensions.ExtensionAttention.pageOpened(extensionId)
+        onDispose { com.music.spotui.extensions.ExtensionAttention.pageClosed(extensionId) }
+    }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val changes by ExtensionDebug.changes.collectAsState()
@@ -258,14 +263,14 @@ fun ExtensionDebugScreen(
                     onClick = {
                         val song = viewModel.currentSong()
                         if (song == null || host == null) {
-                            Toast.makeText(context, Lang.t("Play a song first, then run the test."), Toast.LENGTH_SHORT).show()
+                            com.music.spotui.update.AppNotice.show(Lang.t("Play a song first, then run the test."))
                             return@ExtensionPillButton
                         }
                         testRunning = true
                         scope.launch {
                             val outcome = withContext(Dispatchers.IO) { runPlaybackTest(context, extensionId, song) }
                             testRunning = false
-                            Toast.makeText(context, outcome, Toast.LENGTH_LONG).show()
+                            com.music.spotui.update.AppNotice.show(outcome, durationMs = com.music.spotui.update.AppNotice.LONG_MS)
                         }
                     },
                 )
@@ -534,7 +539,7 @@ private suspend fun shareReport(context: Context, extensionId: String) {
         .putExtra(Intent.EXTRA_SUBJECT, "Spotishit extension report: $extensionId")
         .putExtra(Intent.EXTRA_TEXT, text)
     runCatching { context.startActivity(Intent.createChooser(send, Lang.t("Share report"))) }
-        .onFailure { Toast.makeText(context, Lang.t("Couldn't open the share sheet"), Toast.LENGTH_SHORT).show() }
+        .onFailure { com.music.spotui.update.AppNotice.error(Lang.t("Couldn't open the share sheet")) }
 }
 
 private suspend fun copyReport(context: Context, extensionId: String) {
@@ -544,5 +549,5 @@ private suspend fun copyReport(context: Context, extensionId: String) {
 private fun copyText(context: Context, text: String) {
     val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
     clipboard.setPrimaryClip(ClipData.newPlainText("Spotishit extension debug", text))
-    Toast.makeText(context, Lang.t("Copied"), Toast.LENGTH_SHORT).show()
+    com.music.spotui.update.AppNotice.success(Lang.t("Copied"))
 }

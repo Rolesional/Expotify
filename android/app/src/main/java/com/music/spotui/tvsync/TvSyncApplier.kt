@@ -14,7 +14,6 @@ package com.music.spotui.tvsync
 import android.content.Context
 import android.util.Log
 import com.music.spotui.connect.ConnectManager
-import com.music.spotui.data.api.Api
 import com.music.spotui.data.api.SpotifySession
 import com.music.spotui.data.api.SpotifyTokenProvider
 import com.music.spotui.di.PlaybackTransitionGuard
@@ -70,8 +69,7 @@ object TvSyncApplier {
             snapshot.account?.let { acc ->
                 emit("Connecting your account…")
                 if (acc.spDc.isNotBlank()) {
-                    SpotifySession.setSpDc(app, acc.spDc)
-                    SpotifySession.setSpKey(app, acc.spKey)
+                    SpotifySession.setSession(app, acc.spDc, acc.spKey)
                 }
                 AppModes.setModes(app, spotify = acc.spotifyMode || !acc.localMode, local = acc.localMode, chosen = true)
                 TvSyncStreamBridge.applyPlaybackAccount(
@@ -237,11 +235,8 @@ object TvSyncApplier {
             )
             TvSyncStore.savePairedPhone(app, updatedPhone)
             TvSyncStore.setPhoneOnline(true)
-
-            // Warm Spotify home & library caches in background if signed in.
-            if (SpotifySession.spDc(app).isNotBlank()) {
-                Api.HomeCache.clear(app)
-            }
+            // A changed session was already retired when it was stored above; an unchanged one
+            // keeps its account data.
 
             val summary = "Synced with ${updatedPhone.phoneName}"
             onProgress(

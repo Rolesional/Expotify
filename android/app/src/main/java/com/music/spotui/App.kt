@@ -26,8 +26,10 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -36,15 +38,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Snackbar
-import androidx.compose.material3.SnackbarDuration
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.SnackbarResult
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -53,12 +51,14 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.navigation.compose.currentBackStackEntryAsState
@@ -69,7 +69,6 @@ import com.music.spotui.extensions.ExtensionEvents
 import com.music.spotui.extensions.ExtensionOverlays
 import com.music.spotui.extensions.ExternalInstallState
 import com.music.spotui.stream.Lang
-import com.music.spotui.stream.LookUi
 import com.music.spotui.ui.components.HomeEntryCornerTrace
 import com.music.spotui.ui.components.SpotuiProfileHub
 import com.music.spotui.ui.extensions.ExtensionInstallSheet
@@ -78,6 +77,8 @@ import com.music.spotui.ui.extensions.langFormat
 import com.music.spotui.ui.navigation.BottomChromeState
 import com.music.spotui.ui.navigation.LocalBottomChrome
 import com.music.spotui.ui.navigation.MainBottomNavigation
+import com.music.spotui.ui.navigation.MainNavigationRail
+import com.music.spotui.ui.navigation.sideRailLayout
 import com.music.spotui.ui.navigation.MyNavHost
 import com.music.spotui.ui.navigation.Routes
 import com.music.spotui.ui.navigation.albumRoute
@@ -102,6 +103,14 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.util.UUID
+
+/** Screens on which Vibes particles and decorations are never drawn. */
+private val VIBE_FREE_ROUTES = setOf(
+    Routes.Login.route,
+    Routes.Onboarding.route,
+    Routes.Setup.route,
+    Routes.Permissions.route,
+)
 
 /**
  * Root content of the main activity.
@@ -135,7 +144,6 @@ fun App(
     val extensionViewModel: ExtensionsViewModel = hiltViewModel()
     val externalInstallState by extensionViewModel.store.externalInstallState.collectAsState()
     val coroutineScope = rememberCoroutineScope()
-    val snackbarHostState = remember { SnackbarHostState() }
 
     // Consuming the launch intent clears it in the activity, which recomposes this block. The
     // install handler therefore runs in the composition scope so that verification of a bundle
@@ -148,7 +156,14 @@ fun App(
         handledExternalIntent.value = intent
         onExternalExtensionIntentConsumed()
         externalIntentScope.launch {
-            handleExternalExtensionIntent(context, intent, extensionViewModel.store)
+            // The activity stays until the bundle file has been staged, so the import is not
+            // cancelled by a release while the app is hidden.
+            com.music.spotui.ui.HiddenUiRelease.hold("extension import")
+            try {
+                handleExternalExtensionIntent(context, intent, extensionViewModel.store)
+            } finally {
+                com.music.spotui.ui.HiddenUiRelease.unhold("extension import")
+            }
         }
     }
 
@@ -156,9 +171,9 @@ fun App(
         val current = externalInstallState
         if (current is ExternalInstallState.Installed) {
             extensionViewModel.store.dismissExternalInstall()
-            snackbarHostState.showSnackbar(
-                message = langFormat("{} added", current.preview.name),
-                duration = SnackbarDuration.Short,
+            com.music.spotui.update.AppNotice.show(
+                langFormat("{} added", current.preview.name),
+                com.music.spotui.update.AppNoticeKind.SUCCESS,
             )
         }
     }
@@ -191,33 +206,30 @@ fun App(
         }.collectLatest { event ->
             when (event) {
                 is ExtensionEvent.SignInNeeded, is ExtensionEvent.DirectRateLimited -> Unit
-                is ExtensionEvent.PlaybackSignInPrompt -> {
-                    val result = snackbarHostState.showSnackbar(
-                        message = langFormat("Sign in to {} to play this song", event.extensionName),
-                        actionLabel = Lang.t("Sign in"),
-                        duration = SnackbarDuration.Short,
-                    )
-                    if (result == SnackbarResult.ActionPerformed) {
-                        if (!extensionViewModel.store.startSignIn(event.extensionId)) {
-                            navController.navigate(extensionDetailRoute(event.extensionId))
-                        }
+                // Brief playback messages use the shared notice pill; a button on the pill
+                // starts the sign-in or opens the accounts screen.
+                is ExtensionEvent.PlaybackSignInPrompt -> com.music.spotui.update.AppNotice.show(
+                    langFormat("Sign in to {} to play this song", event.extensionName),
+                    com.music.spotui.update.AppNoticeKind.WARNING,
+                    com.music.spotui.update.AppNotice.LONG_MS,
+                    Lang.t("Sign in"),
+                ) {
+                    if (!extensionViewModel.store.startSignIn(event.extensionId)) {
+                        navController.navigate(extensionDetailRoute(event.extensionId))
                     }
                 }
 
-                ExtensionEvent.PlaybackUnavailable -> snackbarHostState.showSnackbar(
-                    message = Lang.t("Couldn't play this track"),
-                    duration = SnackbarDuration.Short,
+                ExtensionEvent.PlaybackUnavailable -> com.music.spotui.update.AppNotice.error(
+                    Lang.t("Couldn't play this track"),
                 )
 
-                is ExtensionEvent.MoreAccountsSuggested -> {
-                    val result = snackbarHostState.showSnackbar(
-                        message = langFormat("{} hit its limit. Add an account so extensions can take turns.", event.extensionName),
-                        actionLabel = Lang.t("Add account"),
-                        duration = SnackbarDuration.Long,
-                    )
-                    if (result == SnackbarResult.ActionPerformed) {
-                        com.music.spotui.accounts.SpotifyAccountsActivity.open(context)
-                    }
+                is ExtensionEvent.MoreAccountsSuggested -> com.music.spotui.update.AppNotice.show(
+                    langFormat("{} hit its limit. Add an account so extensions can take turns.", event.extensionName),
+                    com.music.spotui.update.AppNoticeKind.WARNING,
+                    6_000L,
+                    Lang.t("Add account"),
+                ) {
+                    com.music.spotui.accounts.SpotifyAccountsActivity.open(context)
                 }
 
             }
@@ -225,6 +237,8 @@ fun App(
     }
 
     var profilePanelOpen by remember { mutableStateOf(false) }
+    // The profile panel holds its account and refresh callback in memory only.
+    com.music.spotui.ui.HiddenUiRelease.KeepWhile(profilePanelOpen, "profile panel")
     var profilePanelAccount by remember { mutableStateOf(AccountModel()) }
     var profilePanelRefresh by remember { mutableStateOf<() -> Unit>({}) }
 
@@ -245,6 +259,9 @@ fun App(
     // The bottom chrome height is measured by the navigation bar and read by every
     // scrolling screen, so the state is shared across the whole shell.
     val bottomChrome = remember { BottomChromeState() }
+    // In-window sheets opened by any screen are drawn above the screens by InWindowSheetHost.
+    val sheetCover = remember { com.music.spotui.ui.components.SheetCover() }
+    sheetCover.hostView = androidx.compose.ui.platform.LocalView.current
     val overlayState by ExtensionOverlays.state.collectAsState()
     val baseDensity = LocalDensity.current
     val scaledDensity = remember(baseDensity, overlayState.textScale) {
@@ -261,24 +278,26 @@ fun App(
         LocalBottomChrome provides bottomChrome,
         LocalDensity provides scaledDensity,
         LocalNoticePill provides rememberNoticePillState(),
+        com.music.spotui.ui.components.LocalSheetCover provides sheetCover,
     ) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val panelWidth: Dp = maxWidth * 0.92f
-        val contentOffset by animateDpAsState(
+        // The slide position is read only during layout and drawing, so the panel's slide does
+        // not recompose the whole shell on every frame.
+        val contentOffset = animateDpAsState(
             targetValue = if (profilePanelOpen) panelWidth else 0.dp,
             animationSpec = tween(330),
             label = "spotui-profile-panel-push",
         )
-        val openness = if (panelWidth == 0.dp) {
-            0f
-        } else {
-            (contentOffset / panelWidth).coerceIn(0f, 1f)
+        val openness: () -> Float = {
+            if (panelWidth == 0.dp) 0f else (contentOffset.value / panelWidth).coerceIn(0f, 1f)
         }
+        val panelShown by remember(panelWidth) { derivedStateOf { openness() > 0.001f } }
 
         // Like the shipped shell, the panel is composed before the content and the
         // content (with the dismiss scrim inside it) comes after, so panel rows are the
         // first focusable items and receive taps, keys and focus.
-        if (profilePanelOpen || openness > 0.001f) {
+        if (profilePanelOpen || panelShown) {
             SpotuiProfileHub(
                 account = profilePanelAccount,
                 onSettings = {
@@ -302,6 +321,10 @@ fun App(
                     profilePanelOpen = false
                     navController.navigate(Routes.History.route)
                 },
+                onReplay = {
+                    profilePanelOpen = false
+                    navController.navigate(Routes.Replay.route)
+                },
                 onRefresh = {
                     profilePanelOpen = false
                     profilePanelRefresh()
@@ -322,75 +345,94 @@ fun App(
         }
         Box(
             Modifier
-                .offset(x = contentOffset)
+                .offset { IntOffset(contentOffset.value.roundToPx(), 0) }
                 .fillMaxSize(),
         ) {
-            Scaffold(
-                modifier = Modifier.fillMaxSize(),
-                contentWindowInsets = WindowInsets(0, 0, 0, 0),
-                snackbarHost = {
-                    SnackbarHost(
-                        hostState = snackbarHostState,
-                        modifier = Modifier.padding(bottom = bottomChromeInset()),
-                    ) { data ->
-                        Snackbar(
-                            snackbarData = data,
-                            containerColor = ZiroSurfaceRaised,
-                            contentColor = ZiroTextPrimary,
-                            actionColor = AppPalette,
+            // Everything a sheet covers: hidden from accessibility services and keyboard focus
+            // while an in-window sheet is open.
+            com.music.spotui.ui.components.CoveredBySheets(sheetCover, Modifier.fillMaxSize()) {
+                // Short landscape windows (car head units) show the tabs as a rail on the left and
+                // keep only the mini player at the bottom; other windows use the bottom tab bar.
+                val sideRail = sideRailLayout()
+                Row(Modifier.fillMaxSize()) {
+                    if (sideRail) {
+                        MainNavigationRail(navController = navController, bottomBarState = bottomBarState)
+                    }
+                    Scaffold(
+                        modifier = Modifier.weight(1f).fillMaxHeight(),
+                        contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                        bottomBar = {
+                            MainBottomNavigation(
+                                navController = navController,
+                                bottomBarState = bottomBarState,
+                                bottomBarPlayerState = bottomBarPlayerState,
+                                showTabs = !sideRail,
+                            )
+                        },
+                    ) {
+                        MyNavHost(
+                            navHostController = navController,
+                            bottomBarState = bottomBarState,
+                            bottomBarPlayerState = bottomBarPlayerState,
+                            onOpenProfilePanel = { account, onRefresh ->
+                                profilePanelAccount = account
+                                profilePanelRefresh = onRefresh
+                                profilePanelOpen = true
+                            },
                         )
                     }
-                },
-                bottomBar = {
-                    MainBottomNavigation(
-                        navController = navController,
-                        bottomBarState = bottomBarState,
-                        bottomBarPlayerState = bottomBarPlayerState,
-                    )
-                },
-            ) {
-                MyNavHost(
-                    navHostController = navController,
-                    bottomBarState = bottomBarState,
-                    bottomBarPlayerState = bottomBarPlayerState,
-                    onOpenProfilePanel = { account, onRefresh ->
-                        profilePanelAccount = account
-                        profilePanelRefresh = onRefresh
-                        profilePanelOpen = true
-                    },
-                )
-            }
-
-            if (route != Routes.Player.route) {
-                val chromeHeight = bottomChrome.height
-                val inset = if (chromeHeight > 0.dp) {
-                    Modifier.padding(bottom = chromeHeight)
-                } else {
-                    Modifier.navigationBarsPadding()
                 }
-                NoticePill(
-                    Modifier.align(Alignment.BottomCenter).then(inset)
-                        .padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
-                )
+
+                // Vibes particles and decorations sit above the screens and below notices. They take
+                // no touches and are left out of sign-in and first-start screens.
+                if (route != null && route !in VIBE_FREE_ROUTES) {
+                    com.music.spotui.vibes.VibeLayer(onPlayer = route == Routes.Player.route)
+                }
+
+                if (route != Routes.Player.route) {
+                    val chromeHeight = bottomChrome.height
+                    val inset = if (chromeHeight > 0.dp) {
+                        Modifier.padding(bottom = chromeHeight)
+                    } else {
+                        Modifier.navigationBarsPadding()
+                    }
+                    NoticePill(
+                        Modifier.align(Alignment.BottomCenter).then(inset)
+                            .padding(start = 16.dp, end = 16.dp, bottom = 8.dp),
+                    )
+                }
+
+                if (route == Routes.Home.route) {
+                    HomeEntryCornerTrace()
+                }
+
+                com.music.spotui.ui.create.CreateFlowHost(navController)
+                // Spotify Codes: the code sheet and the scanner, opened from menus and Search.
+                com.music.spotui.codes.SpotifyCodeHost()
+                // Playlist editing pages (Add songs, Edit) opened from a playlist's header.
+                com.music.spotui.playlistedit.PlaylistEditHost()
             }
 
-            if (route == Routes.Home.route) {
-                HomeEntryCornerTrace()
+            // The queue sheet over Now Playing. It is drawn here, after the screens, Vibes and the
+            // hosts above, so it covers them as the separate window it replaced did.
+            if (route == Routes.Player.route && com.music.spotui.ui.screens.QueueSheetState.visible) {
+                com.music.spotui.ui.screens.QueueSheet(navController) {
+                    com.music.spotui.ui.screens.QueueSheetState.visible = false
+                }
             }
 
-            com.music.spotui.ui.create.CreateFlowHost(navController)
+            // Sheets that screens open through AppModalBottomSheet, above everything else.
+            com.music.spotui.ui.components.InWindowSheetHost(sheetCover)
 
             // The scrim covers only the content region, so a tap on the visible
             // strip beside the panel closes it. It is drawn after the content.
             if (profilePanelOpen) {
+                // A translucent black scrim never matches a Look surface colour, so it is drawn as a
+                // plain rectangle; its strength follows the slide in the draw phase.
                 Box(
-                    LookUi.bgd(
-                        Modifier.fillMaxSize(),
-                        Color.Black.copy(alpha = openness * 0.48f).value.toLong(),
-                        null,
-                        2,
-                        null,
-                    ).clickable(
+                    Modifier.fillMaxSize().drawBehind {
+                        drawRect(Color.Black.copy(alpha = openness() * 0.48f))
+                    }.clickable(
                         role = Role.Button,
                         onClickLabel = "Close profile panel",
                         onClick = { profilePanelOpen = false },
@@ -402,9 +444,12 @@ fun App(
     }
     }
 
-    val extensionsState by extensionViewModel.store.state.collectAsState()
     externalInstallState?.let { installState ->
         if (installState !is ExternalInstallState.Installed) {
+            // The extension list is collected only while the install sheet shows: while anything
+            // collects it, the store rebuilds it from the installed bundles a few times a second
+            // instead of every few seconds.
+            val extensionsState by extensionViewModel.store.state.collectAsState()
             ExtensionInstallSheet(
                 state = installState,
                 allowHostAccounts = extensionsState.allowHostAccounts,
@@ -529,6 +574,14 @@ private fun widgetRoute(intent: Intent): String? {
         WidgetLinks.KIND_PLAYLIST -> playlistRoute(id, name)
         WidgetLinks.KIND_ALBUM -> albumRoute(name, artist)
         WidgetLinks.KIND_ARTIST -> artistRoute(name, id)
+        WidgetLinks.KIND_SEARCH -> Routes.Search.route
+        WidgetLinks.KIND_WIDGET_SETTINGS -> {
+            // The launcher's reconfigure action names the widget; the page opens straight at it.
+            val widgetId = id.toIntOrNull()
+            if (widgetId != null) com.music.spotui.stream.WidgetsPage.startAt(widgetId)
+            else com.music.spotui.stream.SettingsHome.startAt(com.music.spotui.stream.WidgetsPage.TITLE)
+            Routes.Settings.route
+        }
         else -> null
     }
 }

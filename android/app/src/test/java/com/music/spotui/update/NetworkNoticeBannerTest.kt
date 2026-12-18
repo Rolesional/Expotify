@@ -53,6 +53,14 @@ class NetworkNoticeBannerTest {
     }
 
     @Test
+    fun limitedBySlowSourcesSaysSlowExtension() {
+        val spec = resolveNetworkNoticeSpec(
+            NetworkBannerState(state = NetworkState.LIMITED, reason = "stuck_start", offline = false, slowSourceOnly = true),
+        )
+        assertEquals(NetworkNoticeSpec("Slow extension", NetworkNoticeTone.SLOW_SOURCE), spec)
+    }
+
+    @Test
     fun offlineReasonsMapToExpectedTitlesAndTones() {
         assertEquals(
             NetworkNoticeSpec("Wi-Fi sign-in needed", NetworkNoticeTone.SIGN_IN),

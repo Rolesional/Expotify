@@ -115,6 +115,52 @@ public final class PlaybackStart {
     private static final Object DIRECT_BEGIN_LOCK = new Object();
     private static final LinkedHashMap<String, Boolean> ATTEMPTED_DIRECT_TOKENS = new LinkedHashMap<>(16, 0.75f, true);
     private static volatile ParkedDirectSession activeResumedSession;
+
+    /**
+     * The main player that the last park replaced, paired with the player that replaced it.
+     * A standby prepared for the next track names the outgoing player it follows. Parking at
+     * the start of the next request swaps that player out, so the standby checks this pair to
+     * recognise that it still follows the same transition (see CrossfadeStart.followsOutgoing).
+     */
+    private static volatile Object[] parkSwap = new Object[2];
+
+    private static void noteParkSwap(Object outgoing, Object replacement) {
+        parkSwap = new Object[] { outgoing, replacement };
+    }
+
+    /**
+     * Reports whether [outgoing] was the main player until parking at the start of the current
+     * request replaced it with [current].
+     */
+    public static boolean replacedByParking(Object outgoing, Object current) {
+        Object[] swap = parkSwap;
+        return outgoing != null && current != null && swap[0] == outgoing && swap[1] == current;
+    }
+
+    /**
+     * Ends the park relation when either player in it is released, so a released player is no
+     * longer reachable through it.
+     */
+    public static void forgetPlayer(Object player) {
+        Object[] swap = parkSwap;
+        if (player != null && (swap[0] == player || swap[1] == player)) parkSwap = new Object[2];
+        if (player == null) return;
+        ParkedDirectSession resumed = activeResumedSession;
+        if (resumed != null && resumed.player == player) activeResumedSession = null;
+        CrossfadeStart.retire(player);
+    }
+
+    /** Removes the playback identity of a parked player that is being released. */
+    private static void forgetIdentity(Object player) {
+        try {
+            Object owner = PlaybackReflect.owner(OWNER);
+            if (player == null || PlaybackReflect.field(owner.getClass(), "player") == player) return;
+            @SuppressWarnings("unchecked")
+            Map<Object, Object> identities = (Map<Object, Object>) PlaybackReflect.field(owner.getClass(), "nativeIdentityByPlayer");
+            if (identities != null) identities.remove(player);
+        } catch (Throwable ignored) {
+        }
+    }
     private static final Map<String, Long> START_TAP_ELAPSED_MS = new ConcurrentHashMap<>();
 
     private static final Map<String, RetainedPrep> RETAINED_PREPS = new LinkedHashMap<String, RetainedPrep>(32, 0.75f, true) {
@@ -125,6 +171,14 @@ public final class PlaybackStart {
     };
 
     private static final Map<String, ParkedDirectSession> PARKED_SESSIONS = new LinkedHashMap<>();
+    /**
+     * Tracks whose parked session was released after its background capture saved a complete
+     * copy, with the time the session was parked. Playback treats them like a parked session until
+     * the same time limit, so a replay still reaches the saved copy first. Guarded by
+     * [PARKED_SESSIONS].
+     */
+    private static final Map<String, Long> RETIRED_SESSION_COPIES = new LinkedHashMap<>();
+    private static final int MAX_RETIRED_SESSION_COPIES = 20;
     private static ParkedDirectSession activeBackgroundCapture;
     /**
      * Parked sessions waiting for their background capture while another one runs. Only one
@@ -607,6 +661,20 @@ public final class PlaybackStart {
         }
     }
 
+    /**
+     * Whether this `playSong` call for [query] is the request that a failed Direct attempt makes
+     * for its own song (see `ProtectedSpotify$Attempt.fail`). The mark is read before
+     * [consumeDirectFallbackHandoff] consumes it, and it does not depend on the queue entry.
+     */
+    public static boolean isDirectFailureRestart(String query) {
+        if (query == null || query.isEmpty()) return false;
+        try {
+            return query.equals(PlaybackReflect.field(ProtectedSpotify.class, "skipOnce"));
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     public static void beforeDirectBegin(Context context, String query, Object song) {
         boolean prepReused = prepareRetainedDirectAsset(song);
         noteDirectBeginStarted(context, query, song, prepReused);
@@ -674,7 +742,7 @@ public final class PlaybackStart {
                 }
             }
             boolean prepReused = prepareRetainedDirectAsset(song);
-            boolean started = ProtectedSpotify.begin(context, query, song, token);
+            boolean started = beginAtRestorePoint(context, query, song, token);
             if (started) {
                 noteDirectBeginStarted(context, query, song, prepReused);
             } else {
@@ -686,6 +754,22 @@ public final class PlaybackStart {
 
     public static void clearActiveResumedSession() {
         activeResumedSession = null;
+    }
+
+    /**
+     * Starts a Direct attempt and, when the restore point (or the start target held for this
+     * request) names it, asks the attempt to prepare at that position. The position stays held
+     * for the request until a route starts playing it: if the attempt fails before its first
+     * audio, the fallback route that starts the same request receives it, and a seek made
+     * meanwhile replaces it (see SongPlayer.seekDirect).
+     */
+    public static boolean beginAtRestorePoint(Context context, String query, Object song, long token) {
+        if (!ProtectedSpotify.begin(context, query, song, token)) return false;
+        long position = com.music.spotui.di.SongPlayer.takeRestorePositionFor(query);
+        if (position > 0L && !com.music.spotui.di.SongPlayer.seekDirect(position)) {
+            safeLogInfo("Direct start did not accept the restore point of " + position + " ms");
+        }
+        return true;
     }
 
     public static boolean isDirectPlayingOrPreparing() {
@@ -815,7 +899,7 @@ public final class PlaybackStart {
             return false;
         }
         beforeDirectBegin(context, query, song);
-        return ProtectedSpotify.begin(context, query, song, token);
+        return beginAtRestorePoint(context, query, song, token);
     }
 
     public static void selected(Context context, String query) {
@@ -908,6 +992,7 @@ public final class PlaybackStart {
                 resumed.player.setPlayWhenReady(false);
                 resumed.player.pause();
                 setStaticField(OWNER, "player", replacement);
+                noteParkSwap(resumed.player, replacement);
                 setStaticField(OWNER, "currentPlayerFilter", newFilter);
                 setStaticField(OWNER, "currentPlayerVisualizer", newVisualizer);
                 ProtectedCodec.remember(replacement);
@@ -983,6 +1068,7 @@ public final class PlaybackStart {
             attemptPlayerField.set(active, null);
 
             setStaticField(OWNER, "player", replacement);
+            noteParkSwap(activePlayer, replacement);
             setStaticField(OWNER, "currentPlayerFilter", newFilter);
             setStaticField(OWNER, "currentPlayerVisualizer", newVisualizer);
             ProtectedCodec.remember(replacement);
@@ -1191,6 +1277,7 @@ public final class PlaybackStart {
                     finishBackgroundCapturePlayer(parked);
                     Log.i(TAG, "background fast-capture ended for track=" + parked.trackId
                             + " committed=" + committed + " elapsedMs=" + elapsed);
+                    if (committed) retireCommittedSession(parked);
                 }
 
                 @Override
@@ -1256,11 +1343,42 @@ public final class PlaybackStart {
             session.player.setPlayWhenReady(false);
             session.player.pause();
             session.player.setPlaybackSpeed(1.0f);
-            session.player.setVolume(1.0f);
+            com.music.spotui.audio.PlayerVolume.exo(session.player, 1.0f);
             session.player.seekTo(0L);
         } catch (Throwable ignored) {
         }
         if (wasActive) scheduleNextQueuedCapture();
+    }
+
+    /**
+     * Releases a parked session whose background capture saved a complete copy of the track. Later
+     * plays start from that copy without a licence request, so the paused player, its buffers and
+     * its decoder are no longer needed. A session that playback has taken back is no longer in
+     * [PARKED_SESSIONS] and is left alone. Main thread only.
+     */
+    private static void retireCommittedSession(ParkedDirectSession session) {
+        if (session == null) return;
+        boolean removed = false;
+        synchronized (PARKED_SESSIONS) {
+            Iterator<Map.Entry<String, ParkedDirectSession>> it = PARKED_SESSIONS.entrySet().iterator();
+            while (it.hasNext()) {
+                Map.Entry<String, ParkedDirectSession> entry = it.next();
+                if (entry.getValue() == session) {
+                    it.remove();
+                    RETIRED_SESSION_COPIES.remove(entry.getKey());
+                    RETIRED_SESSION_COPIES.put(entry.getKey(), session.parkedAtElapsedMs);
+                    removed = true;
+                }
+            }
+            while (RETIRED_SESSION_COPIES.size() > MAX_RETIRED_SESSION_COPIES) {
+                Iterator<String> oldest = RETIRED_SESSION_COPIES.keySet().iterator();
+                oldest.next();
+                oldest.remove();
+            }
+        }
+        if (!removed) return;
+        releaseParkedPlayer(session);
+        Log.i(TAG, "released parked Direct session after its copy was saved for track=" + session.trackId);
     }
 
     /** Removes [session] from the waiting list; true when it was waiting. Main thread only. */
@@ -1321,9 +1439,9 @@ public final class PlaybackStart {
             session.player.setPlayWhenReady(false);
             session.player.pause();
             session.player.setPlaybackSpeed(1.0f);
-            session.player.setVolume(1.0f);
+            com.music.spotui.audio.PlayerVolume.exo(session.player, 1.0f);
             if (restoreForForeground) {
-                session.player.setAudioAttributes(session.player.getAudioAttributes(), true);
+                session.player.setAudioAttributes(session.player.getAudioAttributes(), com.music.spotui.audio.PlayAlongside.focus(true));
                 session.player.setHandleAudioBecomingNoisy(true);
                 setVisualizerGain(session.visualizer, 1.0f);
             }
@@ -1392,6 +1510,7 @@ public final class PlaybackStart {
             Map<Object, Object> identities = (Map<Object, Object>) PlaybackReflect.field(owner.getClass(), "nativeIdentityByPlayer");
             if (outgoing != null && outgoing != parked.player) {
                 identities.remove(outgoing);
+                forgetPlayer(outgoing);
                 try {
                     outgoing.setAudioAttributes(outgoing.getAudioAttributes(), false);
                     outgoing.setHandleAudioBecomingNoisy(false);
@@ -1423,14 +1542,18 @@ public final class PlaybackStart {
             if (parked.visualizer != null) setStaticField(OWNER, "currentPlayerVisualizer", parked.visualizer);
             ProtectedCodec.remember(parked.player);
 
-            parked.player.setAudioAttributes(parked.player.getAudioAttributes(), true);
+            parked.player.setAudioAttributes(parked.player.getAudioAttributes(), com.music.spotui.audio.PlayAlongside.focus(true));
             parked.player.setHandleAudioBecomingNoisy(true);
             setVisualizerGain(parked.visualizer, 1.0f);
             SoundFx.prepareTrack(context, parked.player, song);
-            parked.player.seekTo(0L);
+            // A parked session restarts its track. The restore point applies only when it names
+            // this request, for example a new service in the same process resuming its song.
+            parked.player.seekTo(com.music.spotui.di.SongPlayer.takeRestorePositionFor(query));
             ProtectedAudioOutput.configure(parked.player);
             parked.player.setPlayWhenReady(true);
             parked.player.play();
+            // The prepared session now plays this request, so its start target is no longer held.
+            com.music.spotui.di.SongPlayer.restoreTargetUsed(query);
 
             Object swapped = PlaybackReflect.field(owner.getClass(), "onPlayerSwapped");
             if (swapped != null) {
@@ -1470,6 +1593,7 @@ public final class PlaybackStart {
                 releaseParkedPlayer(session);
             }
         }
+        RETIRED_SESSION_COPIES.values().removeIf(parkedAt -> now - parkedAt > PARKED_SESSION_TTL_MS);
         while (PARKED_SESSIONS.size() > MAX_PARKED_SESSIONS) {
             Iterator<Map.Entry<String, ParkedDirectSession>> oldestIt = PARKED_SESSIONS.entrySet().iterator();
             if (!oldestIt.hasNext()) break;
@@ -1484,6 +1608,8 @@ public final class PlaybackStart {
         MAIN.post(() -> {
             try {
                 stopBackgroundCapture(session, false);
+                forgetIdentity(session.player);
+                forgetPlayer(session.player);
                 session.player.stop();
                 session.player.clearMediaItems();
                 session.player.release();
@@ -1520,7 +1646,11 @@ public final class PlaybackStart {
         String sessionKey = canonicalSessionKey(query);
         synchronized (PARKED_SESSIONS) {
             ParkedDirectSession parked = PARKED_SESSIONS.get(sessionKey);
-            if (parked == null || parked.player == null) return false;
+            if (parked == null || parked.player == null) {
+                Long retiredParkedAt = RETIRED_SESSION_COPIES.get(sessionKey);
+                return retiredParkedAt != null
+                        && SystemClock.elapsedRealtime() - retiredParkedAt <= PARKED_SESSION_TTL_MS;
+            }
             return SystemClock.elapsedRealtime() - parked.parkedAtElapsedMs <= PARKED_SESSION_TTL_MS;
         }
     }

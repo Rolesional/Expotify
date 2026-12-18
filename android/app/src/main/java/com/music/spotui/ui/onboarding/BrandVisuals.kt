@@ -28,13 +28,26 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
@@ -60,7 +73,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.music.spotui.R
-import com.music.spotui.desk.Desk
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
@@ -92,14 +104,13 @@ internal val BrandFaint = Color(0xFF9E7680)
 /**
  * The animated background of the welcome screens: a near-black page lit by slowly drifting red
  * glows and a few faint specks of light. [intensity] (0..1) scales the glow so a step can brighten
- * or dim it with an animation. Motion stops when the desktop layout asks for a static ambience.
+ * or dim it with an animation.
  */
 @Composable
 internal fun SignatureBackdrop(
     modifier: Modifier = Modifier,
     intensity: Float = 1f,
 ) {
-    val still = Desk.staticAmbience()
     val transition = rememberInfiniteTransition(label = "signature-backdrop")
     val drift by transition.animateFloat(
         initialValue = 0f,
@@ -116,8 +127,8 @@ internal fun SignatureBackdrop(
     val glow by animateFloatAsState(intensity, tween(900, easing = FastOutSlowInEasing), label = "glow")
     Canvas(modifier = modifier.fillMaxSize()) {
         drawRect(BrandNight)
-        val phase = if (still) 0.2f else drift
-        val pulse = if (still) 0.9f else breathe
+        val phase = drift
+        val pulse = breathe
         val angle = phase * 2f * PI.toFloat()
         val w = size.width
         val h = size.height
@@ -177,7 +188,6 @@ internal fun DiscoBall(
     haloStrength: Float = 1f,
     spinning: Boolean = false,
 ) {
-    val still = Desk.staticAmbience()
     val transition = rememberInfiniteTransition(label = "disco-ball")
     val halo by transition.animateFloat(
         initialValue = 0.86f,
@@ -197,9 +207,9 @@ internal fun DiscoBall(
         animationSpec = infiniteRepeatable(tween(if (spinning) 1_600 else 7_000, easing = LinearEasing), RepeatMode.Restart),
         label = "orbit",
     )
-    val haloScale = if (still) 1f else halo
-    val swayValue = if (still) 0f else sway
-    val orbitValue = if (still) 0f else orbit
+    val haloScale = halo
+    val swayValue = sway
+    val orbitValue = orbit
     Box(modifier = modifier.size(size * 1.9f), contentAlignment = Alignment.Center) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             val center = Offset(this.size.width / 2f, this.size.height / 2f)
@@ -306,7 +316,7 @@ internal fun GlowButton(
             // A red shadow gives a soft glow that fades out a short way under the button, so it
             // never reaches the text below it.
             .shadow(
-                elevation = if (enabled) (10f + 8f * (if (Desk.staticAmbience()) 0.8f else breathe)).dp else 0.dp,
+                elevation = if (enabled) (10f + 8f * breathe).dp else 0.dp,
                 shape = shape,
                 ambientColor = BrandRedHot,
                 spotColor = BrandRed,
@@ -383,6 +393,93 @@ internal fun StepDots(count: Int, current: Int, modifier: Modifier = Modifier) {
                     .size(width = width.coerceAtLeast(1f).dp, height = 7.dp)
                     .clip(RoundedCornerShape(50))
                     .background((if (active) BrandRedHot else Color.White).copy(alpha = alpha)),
+            )
+        }
+    }
+}
+
+/**
+ * True for short landscape windows, such as car head units, phones turned sideways and small
+ * tablets. Onboarding pages put their picture beside their content there, so the buttons stay on
+ * screen.
+ */
+internal fun onboardingSideBySide(width: Dp, height: Dp): Boolean =
+    width > height && height < 600.dp && width >= 480.dp
+
+/**
+ * The frame of an onboarding page, inside the system bars. On short landscape windows
+ * ([onboardingSideBySide]) [art] is centred in a column on the left and [content] fills the column
+ * on the right; elsewhere [art] sits above [content] in one column at most 600 dp wide. Both slots
+ * are told which layout is in use and the height available, and both columns centre their
+ * children horizontally. [horizontalPadding] is kept clear at both sides of the frame.
+ */
+@Composable
+internal fun OnboardingFrame(
+    modifier: Modifier = Modifier,
+    horizontalPadding: Dp = 0.dp,
+    art: @Composable ColumnScope.(sideBySide: Boolean, height: Dp) -> Unit,
+    content: @Composable ColumnScope.(sideBySide: Boolean, height: Dp) -> Unit,
+) {
+    // The layout is chosen from the space inside the system bars, before the side padding, so
+    // a page with wide padding makes the same choice as the other pages.
+    BoxWithConstraints(
+        modifier
+            .fillMaxSize()
+            .statusBarsPadding()
+            .navigationBarsPadding(),
+    ) {
+        val side = onboardingSideBySide(maxWidth, maxHeight)
+        val height = maxHeight
+        Box(Modifier.fillMaxSize().padding(horizontal = horizontalPadding)) {
+            if (side) {
+                Row(
+                    modifier = Modifier.align(Alignment.Center).widthIn(max = 1040.dp).fillMaxSize(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(
+                        modifier = Modifier.weight(0.42f).fillMaxHeight(),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                    ) { art(true, height) }
+                    Spacer(Modifier.width(16.dp))
+                    Column(
+                        modifier = Modifier.weight(0.58f).fillMaxHeight(),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) { content(true, height) }
+                }
+            } else {
+                Column(
+                    modifier = Modifier.align(Alignment.TopCenter).widthIn(max = 600.dp).fillMaxSize(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    art(false, height)
+                    content(false, height)
+                }
+            }
+        }
+    }
+}
+
+/**
+ * A column that fills the space it is given and scrolls when its content is taller. A
+ * [ColumnScope.weight] spacer inside it pushes the items after it to the bottom when there is room
+ * and shrinks to nothing when there is not. With [centred] the content is centred vertically
+ * instead. Children are centred horizontally.
+ */
+@Composable
+internal fun FitOrScroll(
+    modifier: Modifier = Modifier,
+    centred: Boolean = false,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    BoxWithConstraints(modifier) {
+        val viewport = if (constraints.hasBoundedHeight) maxHeight else 0.dp
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+            Column(
+                modifier = Modifier.fillMaxWidth().heightIn(min = viewport),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = if (centred) Arrangement.Center else Arrangement.Top,
+                content = content,
             )
         }
     }

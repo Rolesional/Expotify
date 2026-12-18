@@ -87,6 +87,28 @@ public final class Lang {
     private static volatile Map<String, String> table = new HashMap<>();
     private static volatile List<Template> templates = new ArrayList<>();
     private static volatile boolean ready;
+    /**
+     * Serialises {@link #init} and {@link #load}, so only one of them decides the language state
+     * at a time: the saved tag is read and its table loaded in one step, and an older read cannot
+     * replace the tag a newer load has just set.
+     */
+    private static final Object INIT = new Object();
+
+    /** Opens the string table of a language. */
+    interface TableOpener { InputStream open(Context c, String tag) throws Exception; }
+
+    /** Opens the bundled string tables; tests replace it, because they run without the app's assets. */
+    static volatile TableOpener openTable = (c, next) -> c.getAssets().open("lang/" + next + ".json");
+
+    /** Receives the application context after the language changed; see {@link #onScopeChanged}. */
+    public interface ScopeListener { void languageChanged(Context app); }
+
+    /**
+     * Called after a load changed the language of an already initialised process, outside the
+     * {@link #INIT} lock. The catalog memory cache registers it, so data loaded in the previous
+     * language is dropped at once rather than at the next catalog request.
+     */
+    public static volatile ScopeListener onScopeChanged;
     private static final Map<String, String> CACHE = new LinkedHashMap<String, String>(256, 0.75f, true) {
         protected boolean removeEldestEntry(Map.Entry<String, String> e) { return size() > 3000; }
     };
@@ -115,9 +137,32 @@ public final class Lang {
             java.io.File dir = app.getExternalFilesDir(null);
             collect = dir != null && new java.io.File(dir, "lang-collect").exists() ? new java.io.File(dir, "lang-misses.txt") : null;
         } catch (Throwable ignored) { collect = null; }
-        String next = prefs(app).getString("tag", DEFAULT);
-        if (!ready || !next.equals(tag)) load(app, next);
+        boolean changed = false;
+        synchronized (INIT) {
+            // The saved tag is read under the lock, so a language saved and loaded by another
+            // thread meanwhile is not replaced by an older value.
+            String next = savedTag(app);
+            if (!ready || !next.equals(tag)) changed = loadLocked(app, next);
+        }
+        if (changed) notifyScope(app);
         try { Locale.setDefault(Locale.forLanguageTag(tag)); } catch (Throwable ignored) { }
+    }
+
+    /** The saved language tag when it names a supported language, else the default language. */
+    private static String savedTag(Context app) {
+        try { return supported(prefs(app).getString("tag", DEFAULT)); } catch (Throwable ignored) { return DEFAULT; }
+    }
+
+    /** {@code code} when it names a supported language, else the default language. */
+    private static String supported(String code) {
+        if (code != null) for (String[] l : LANGS) if (l[0].equals(code)) return code;
+        return DEFAULT;
+    }
+
+    private static void notifyScope(Context app) {
+        ScopeListener listener = onScopeChanged;
+        if (listener == null) return;
+        try { listener.languageChanged(app); } catch (Throwable ignored) { }
     }
 
     private static void ensure() {
@@ -127,15 +172,42 @@ public final class Lang {
     }
 
     static void load(Context c, String next) {
+        boolean changed;
+        synchronized (INIT) { changed = loadLocked(c, next); }
+        if (changed) notifyScope(c.getApplicationContext() == null ? c : c.getApplicationContext());
+    }
+
+    /**
+     * Loads the string table of {@code next} (the default language when it is not supported or
+     * its table cannot be read) and makes it current. Runs under {@link #INIT}. Returns true when
+     * an initialised process changed its language, so the caller notifies
+     * {@link #onScopeChanged} once the lock is released.
+     */
+    private static boolean loadLocked(Context c, String next) {
+        boolean wasReady = ready;
+        String previous = tag;
+        next = supported(next);
         Map<String, String> map = new HashMap<>();
         List<Template> list = new ArrayList<>();
-        if (!DEFAULT.equals(next)) {
-            try (InputStream in = c.getAssets().open("lang/" + next + ".json")) {
-                read(new JSONObject(text(in)), map, list);
-            } catch (Throwable error) { next = DEFAULT; map.clear(); list.clear(); }
-        }
+        if (!readTable(c, next, map, list)) { next = DEFAULT; map.clear(); list.clear(); }
         synchronized (CACHE) { CACHE.clear(); }
         table = map; templates = list; tag = next; ready = true;
+        return wasReady && !previous.equals(next);
+    }
+
+    /**
+     * Reads the string table of {@code next} into {@code map} and {@code list}. Returns false when
+     * the table is missing or cannot be read, in which case the default language applies. The
+     * default language has no table and always succeeds.
+     */
+    private static boolean readTable(Context c, String next, Map<String, String> map, List<Template> list) {
+        if (DEFAULT.equals(next)) return true;
+        try (InputStream in = openTable.open(c, next)) {
+            read(new JSONObject(text(in)), map, list);
+            return true;
+        } catch (Throwable error) {
+            return false;
+        }
     }
 
     static void read(JSONObject json, Map<String, String> map, List<Template> list) throws Exception {
@@ -206,6 +278,17 @@ public final class Lang {
     }
 
     public static String tag() { ensure(); return tag; }
+    /**
+     * Initialises the language from the saved choice (see {@link #init}) when nothing has done so
+     * yet. A process started in the background (a widget, the media service or a scheduled job)
+     * then requests catalog data, and scopes the offline catalog key, in the listener's language
+     * rather than the default one. The string table is read once and kept, so later reads do no
+     * disk work. Does nothing once the language was initialised.
+     */
+    public static void prime(Context c) {
+        if (ready || c == null) return;
+        init(c);
+    }
     public static String scope(String identity) {
         if (identity == null || identity.isEmpty()) return identity;
         String current = tag();
@@ -303,7 +386,8 @@ public final class Lang {
 
     public static void describe(View v, CharSequence s) { v.setContentDescription(view(s)); }
 
-    public static Toast toast(Context c, CharSequence s, int length) { return Toast.makeText(c, view(s), length); }
+    /** Returns a toast whose show() posts the translated text to the app's notice pill. */
+    public static Toast toast(Context c, CharSequence s, int length) { return com.music.spotui.update.AppNotice.toast(c, view(s), length); }
 
     public static AlertDialog.Builder title(AlertDialog.Builder b, CharSequence s) { return b.setTitle(view(s)); }
     public static AlertDialog.Builder message(AlertDialog.Builder b, CharSequence s) { return b.setMessage(view(s)); }
@@ -482,7 +566,6 @@ public final class Lang {
             String current = prefs(c).getString("tag", DEFAULT);
             List<String[]> list = available(c);
             String suggestion = suggested(c, list);
-            SoundSettings.hint(c, content, "Spotishit and the music it shows from Spotify use this language. Song and artist names stay as they are.");
             SoundSettings.group(c, content, "App language");
             for (String[] l : list) {
                 boolean on = l[0].equals(current);
@@ -493,6 +576,7 @@ public final class Lang {
                             .setNegativeButton("Cancel", null).setPositiveButton("Restart", (d, w) -> apply(c, l[0], true)).show();
                 });
             }
+            SoundSettings.hint(c, content, "Song and artist names stay as they are.");
         });
     }
 

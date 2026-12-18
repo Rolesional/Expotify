@@ -46,7 +46,15 @@ public final class PlaybackPlaylistBar {
     private static final int LIKED_TOP = 0xff3d6272;
     private static WeakReference<Object> likedAction = new WeakReference<>(null);
     private static final ThreadLocal<Bar> PENDING = new ThreadLocal<>();
+    /**
+     * Bars keyed by their list state. A bar refers to the navigation controller and through it to
+     * the activity, whose composition in turn holds the list state, so an entry is never cleared
+     * by the weak key alone. Entries of an activity are therefore removed when it is destroyed
+     * (see {@link #watchDestroy}); otherwise every released or recreated main screen stayed in
+     * memory with its whole view tree.
+     */
     private static final Map<Object, Bar> BARS = new WeakHashMap<>();
+    private static boolean destroyWatched;
     private static Typeface typeface;
     private static Method layoutInfo;
     private static Method visibleItems;
@@ -164,6 +172,7 @@ public final class PlaybackPlaylistBar {
     public static void bar(Object list, boolean weekly, Object album, Object title, Object copy, Object palette, int count, Object facts,
                            Object downloading, boolean playing, Object nav, Object download, Object shuffle, Object mode, Object play) {
         try {
+            if (!keep(nav)) { PENDING.remove(); return; }
             Bar bar;
             synchronized (BARS) { bar = BARS.get(list); if (bar == null) { bar = new Bar(list); BARS.put(list, bar); } }
             bar.title = title; bar.palette = palette; bar.playing = playing; bar.nav = nav; bar.play = play;
@@ -173,10 +182,11 @@ public final class PlaybackPlaylistBar {
 
     public static void liked(Object list, Object nav) {
         try {
+            if (!keep(nav)) { PENDING.remove(); return; }
             Bar bar;
             synchronized (BARS) { bar = BARS.get(list); if (bar == null) { bar = new Bar(list); BARS.put(list, bar); } }
             bar.header = LIKED_HEADER; bar.liked = true; bar.title = "Liked Songs"; bar.nav = nav; bar.palette = null;
-            bar.brand = ThemeStore.map(BRAND); bar.icon = ThemeStore.map(BACKGROUND); bar.color = com.music.spotui.desk.Desk.likedBar(blend(LIKED_TOP, bar.icon, 0.78f));
+            bar.brand = ThemeStore.map(BRAND); bar.icon = ThemeStore.map(BACKGROUND); bar.color = blend(LIKED_TOP, bar.icon, 0.78f);
             PENDING.set(bar);
         } catch (Throwable ignored) { PENDING.remove(); }
     }
@@ -191,26 +201,84 @@ public final class PlaybackPlaylistBar {
         } catch (Throwable ignored) { return false; }
     }
 
+    /**
+     * Returns whether a bar is kept for the screen of [nav]; it always is. Before the
+     * first bar is kept, the clean-up of destroyed activities is registered, so that it does not
+     * depend on the bar being drawn.
+     */
+    private static boolean keep(Object nav) throws Exception {
+        if (!destroyWatched) { watchDestroy((Context) PlaybackReflect.call(nav, "getContext")); }
+        return true;
+    }
+
+    private static Activity owner(Bar bar) {
+        try { return activity((Context) PlaybackReflect.call(bar.nav, "getContext")); } catch (Throwable ignored) { return null; }
+    }
+
     private static Activity activity(Context context) {
         while (context instanceof ContextWrapper) { if (context instanceof Activity) { return (Activity) context; } context = ((ContextWrapper) context).getBaseContext(); }
         return null;
     }
 
+    /**
+     * Registers, once, a callback that removes the bars of an activity when it is destroyed.
+     * Bars are created again by the next composition of a new activity.
+     */
+    private static void watchDestroy(Context context) {
+        if (destroyWatched) { return; }
+        Context app = context.getApplicationContext();
+        if (!(app instanceof android.app.Application)) { return; }
+        destroyWatched = true;
+        ((android.app.Application) app).registerActivityLifecycleCallbacks(new android.app.Application.ActivityLifecycleCallbacks() {
+            @Override public void onActivityDestroyed(Activity destroyed) { forget(destroyed); }
+            @Override public void onActivityCreated(Activity a, android.os.Bundle state) { }
+            @Override public void onActivityStarted(Activity a) { }
+            @Override public void onActivityResumed(Activity a) { }
+            @Override public void onActivityPaused(Activity a) { }
+            @Override public void onActivityStopped(Activity a) { }
+            @Override public void onActivitySaveInstanceState(Activity a, android.os.Bundle state) { }
+        });
+    }
+
+    /**
+     * Removes the bars whose navigation controller belongs to [destroyed], including a bar that
+     * waits for a list that was never composed. Runs on the main thread, which owns that bar.
+     */
+    static void forget(Activity destroyed) {
+        synchronized (BARS) {
+            java.util.Iterator<Bar> bars = BARS.values().iterator();
+            while (bars.hasNext()) {
+                Activity owner = owner(bars.next());
+                if (owner == null || owner == destroyed) { bars.remove(); }
+            }
+        }
+        Bar pending = PENDING.get();
+        if (pending != null) {
+            Activity owner = owner(pending);
+            if (owner == null || owner == destroyed) { PENDING.remove(); }
+        }
+    }
+
+    /** Number of bars kept, for tests. */
+    static int keptBars() { synchronized (BARS) { return BARS.size(); } }
+
+    /** Whether the calling thread has a bar waiting for its list, for tests. */
+    static boolean hasPending() { return PENDING.get() != null; }
+
     private static void prepare(Bar bar) throws Exception {
         Context context = (Context) PlaybackReflect.call(bar.nav, "getContext");
+        watchDestroy(context);
         bar.density = context.getResources().getDisplayMetrics().density;
         bar.width = context.getResources().getDisplayMetrics().widthPixels;
         float status = 0;
-        if (!com.music.spotui.desk.Desk.isActive()) {
-            Activity activity = activity(context);
-            if (activity != null) {
-                View decor = activity.getWindow().getDecorView(); WindowInsets insets = decor.getRootWindowInsets();
-                if (insets != null) { status = Build.VERSION.SDK_INT >= 30 ? insets.getInsets(WindowInsets.Type.statusBars()).top : insets.getSystemWindowInsetTop(); }
-            }
-            if (status <= 0) {
-                int id = context.getResources().getIdentifier("status_bar_height", "dimen", "android");
-                status = id != 0 ? context.getResources().getDimensionPixelSize(id) : 24 * bar.density;
-            }
+        Activity activity = activity(context);
+        if (activity != null) {
+            View decor = activity.getWindow().getDecorView(); WindowInsets insets = decor.getRootWindowInsets();
+            if (insets != null) { status = Build.VERSION.SDK_INT >= 30 ? insets.getInsets(WindowInsets.Type.statusBars()).top : insets.getSystemWindowInsetTop(); }
+        }
+        if (status <= 0) {
+            int id = context.getResources().getIdentifier("status_bar_height", "dimen", "android");
+            status = id != 0 ? context.getResources().getDimensionPixelSize(id) : 24 * bar.density;
         }
         bar.status = status;
         bar.scale = context.getResources().getConfiguration().fontScale;
@@ -311,7 +379,7 @@ public final class PlaybackPlaylistBar {
 
     public static void column(Object modifier, Object state, Object padding, boolean reverse, Object arrangement, Object alignment, Object fling,
                               boolean scroll, Object overscroll, Object content, Object composer, int changed, int defaults) throws Exception {
-        Bar bar = (Bar)com.music.spotui.desk.Desk.stickyBar(PENDING.get()); PENDING.remove();
+        Bar bar = PENDING.get(); PENDING.remove();
         Object overlay = null; Object tap = null; Object back = null; Object button = null;
         if (bar != null && bar.list.get() == state) {
             try {

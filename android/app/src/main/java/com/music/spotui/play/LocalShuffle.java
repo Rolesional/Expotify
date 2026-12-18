@@ -103,6 +103,15 @@ public final class LocalShuffle {
     }
 
     static void setQueue(Object state, List<Object> list) {
+        Refl.call(state, "updateQueue", list, queueContext(state));
+    }
+
+    /**
+     * The Spotify context to keep with a queue this tracker sets: none while shuffle is on (the
+     * shuffled order is not the context's), and the context saved when shuffle was switched on
+     * once it is off again.
+     */
+    private static Object queueContext(Object state) {
         Object context = Refl.stateValue(Refl.call(state, "getSpotifyPlaybackContext"));
         synchronized (LOCK) {
             if (context != null) {
@@ -117,7 +126,30 @@ public final class LocalShuffle {
                 context = null;
             }
         }
-        Refl.call(state, "updateQueue", list, context);
+        return context;
+    }
+
+    /**
+     * Sets [list] (or keeps the queue when it is null), the selected [index] (when it is 0 or
+     * more) and the shuffle flag together, so the session is saved once with all three and a
+     * restart never sees a reordered queue with the old flag.
+     */
+    @SuppressWarnings("unchecked")
+    static void publish(Object state, List<Object> list, int index, boolean flag) {
+        if (state instanceof com.music.spotui.di.CurrentSongState) {
+            Object context = list == null ? null : queueContext(state);
+            ((com.music.spotui.di.CurrentSongState) state).applyQueueState(
+                    (List) list,
+                    (com.music.spotui.di.SpotifyPlaybackContext) context,
+                    index,
+                    Boolean.valueOf(flag));
+            return;
+        }
+        if (list != null) {
+            setQueue(state, list);
+        }
+        setIndex(state, index);
+        setFlag(state, flag);
     }
 
     static void setIndex(Object state, int index) {
@@ -128,6 +160,29 @@ public final class LocalShuffle {
 
     static void setFlag(Object state, boolean value) {
         Refl.setState(Refl.call(state, "getShuffle"), Boolean.valueOf(value));
+        // The queue change that came with the flag was saved before the flag was set; saving
+        // again stores both together, so a restart does not see a shuffled queue with shuffle off.
+        if (state instanceof com.music.spotui.di.CurrentSongState) {
+            ((com.music.spotui.di.CurrentSongState) state).persistSessionState();
+        }
+    }
+
+    /**
+     * The position of the song [songId] in [list]: the selected index when it is valid and holds
+     * that song (a queue can hold the same song more than once), otherwise its first position.
+     */
+    static int indexFor(Object state, List<Object> list, int songId) {
+        Object value = Refl.stateValue(Refl.call(state, "getSongIndex"));
+        if (value instanceof Number) {
+            int at = ((Number) value).intValue();
+            if (at >= 0 && at < list.size()) {
+                Song song = Song.of(list.get(at));
+                if (song != null && song.id == songId) {
+                    return at;
+                }
+            }
+        }
+        return indexOf(list, songId);
     }
 
     static boolean owns(Object state) {
@@ -138,6 +193,40 @@ public final class LocalShuffle {
     static void adopt(List<Object> list) {
         synchronized (LOCK) {
             ours = list;
+        }
+    }
+
+    /**
+     * Takes a queue restored from the saved session as the shuffled order this tracker owns, so
+     * the first song notification after a cold start keeps the saved order instead of shuffling
+     * it again. The order before shuffling is not saved, so turning shuffle off afterwards keeps
+     * the current order.
+     */
+    @SuppressWarnings("unchecked")
+    public static void adoptRestored(List<?> queue) {
+        if (queue == null || queue.isEmpty() || current() == OFF) {
+            return;
+        }
+        synchronized (LOCK) {
+            ours = (List<Object>) queue;
+            original = null;
+        }
+    }
+
+    /**
+     * Keeps ownership of the shuffled order when the queue list is replaced by a copy with the
+     * same songs in the same order (a cover or a length filled in), so the next song does not
+     * shuffle the queue again.
+     */
+    @SuppressWarnings("unchecked")
+    public static void replacedList(List<?> before, List<?> after) {
+        if (before == null || after == null || before == after) {
+            return;
+        }
+        synchronized (LOCK) {
+            if (ours != null && ours == before) {
+                ours = (List<Object>) after;
+            }
         }
     }
 
@@ -253,8 +342,12 @@ public final class LocalShuffle {
             return;
         }
         if (current() == OFF) {
-            restore(state, queue, id);
-            setFlag(state, false);
+            List<Object> restored = restore(queue, id);
+            if (restored != null) {
+                publish(state, restored, indexOf(restored, id), false);
+            } else {
+                setFlag(state, false);
+            }
             return;
         }
         if (!owns(state) && !queue.isEmpty()) {
@@ -263,16 +356,17 @@ public final class LocalShuffle {
                 original = new ArrayList<Object>(queue);
                 ours = shuffled;
             }
-            setQueue(state, shuffled);
-            setIndex(state, indexOf(shuffled, id));
+            publish(state, shuffled, indexOf(shuffled, id), true);
+        } else {
+            setFlag(state, true);
         }
-        setFlag(state, true);
         if (current() == SMART) {
             SmartPicker.kick(state);
         }
     }
 
-    private static void restore(Object state, List<Object> queue, int id) {
+    /** The order before shuffling with the song [id] kept in it, or null when there is none. */
+    private static List<Object> restore(List<Object> queue, int id) {
         List<Object> base;
         synchronized (LOCK) {
             base = original;
@@ -281,7 +375,7 @@ public final class LocalShuffle {
         }
         SmartPicker.reset();
         if (base == null || queue.isEmpty()) {
-            return;
+            return null;
         }
         List<Object> out = new ArrayList<Object>(base);
         if (indexOf(out, id) < 0) {
@@ -293,8 +387,7 @@ public final class LocalShuffle {
                 }
             }
         }
-        setQueue(state, out);
-        setIndex(state, indexOf(out, id));
+        return out;
     }
 
     public static void onSong(Object state, int id) {
@@ -339,13 +432,10 @@ public final class LocalShuffle {
                 synchronized (LOCK) {
                     ours = next;
                 }
-                setQueue(state, next);
+                publish(state, next, indexFor(state, next, id), true);
+            } else {
+                publish(state, null, indexFor(state, queue, id), true);
             }
-            List<Object> now = queue(state);
-            if (now != null) {
-                setIndex(state, indexOf(now, id));
-            }
-            setFlag(state, true);
             if (current() == SMART) {
                 SmartPicker.kick(state);
             }

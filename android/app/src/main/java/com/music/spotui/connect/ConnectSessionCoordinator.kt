@@ -21,7 +21,6 @@ import com.music.spotui.connect.core.ConnectionEffect
 import com.music.spotui.connect.core.DealerConnectionState
 import com.music.spotui.connect.core.DealerFrame
 import com.music.spotui.connect.core.FocusLossGuard
-import com.music.spotui.connect.core.PendingTransferTracker
 import com.music.spotui.connect.core.RemoteCommandParser
 import com.music.spotui.connect.core.TakeoverGuard
 import com.music.spotui.connect.net.ConnectHttpClient
@@ -94,7 +93,6 @@ class ConnectSessionCoordinator(
 
     private val stateMachine = ConnectStateMachine()
     private val focusLossGuard = FocusLossGuard()
-    private val pendingTransfer = PendingTransferTracker()
     private val logRing = ArrayDeque<String>(MAX_LOG_ENTRIES)
 
     private val deviceId: String = storage.getOrCreateDeviceId()
@@ -122,6 +120,44 @@ class ConnectSessionCoordinator(
     @Volatile
     private var lastClusterSnapshot: ClusterSnapshot? = null
 
+    /**
+     * Grows with every account change ([forgetAccountState]). A device list or cluster read
+     * while it had an older value belongs to the previous account and is neither kept nor
+     * returned.
+     */
+    private val accountMark = java.util.concurrent.atomic.AtomicLong(0L)
+
+    /**
+     * Held while [accountMark] is raised with the cluster cleared, and while a cluster or chosen
+     * device read under a mark is kept, so nothing read for the previous account is kept after
+     * [forgetAccountState] cleared it.
+     */
+    private val markLock = Any()
+
+    /** Keeps [cluster] as the last cluster read when the account did not change since [mark]. */
+    private fun keepCluster(mark: Long, cluster: ClusterSnapshot): Boolean = synchronized(markLock) {
+        if (accountMark.get() != mark) return false
+        lastClusterSnapshot = cluster
+        true
+    }
+
+    /**
+     * Forgets the devices of the account that was signed in: the last cluster read and the
+     * remote device chosen from it, so another account never sees them, also not as the fallback
+     * of a failed lookup. A token refresh of the same account does not call this, so the
+     * cluster survives it. Called when the account data is retired (sign-in, sign-out, language
+     * change; see `ConnectManager.init`).
+     */
+    fun forgetAccountState() {
+        // The chosen device is cleared under the same lock as the mark, at once, so a device a
+        // newer account chooses afterwards is never cleared by a delayed task (M45).
+        synchronized(markLock) {
+            accountMark.incrementAndGet()
+            lastClusterSnapshot = null
+            selectedRemote = null
+        }
+    }
+
     @Volatile
     private var currentStatus: ConnectStatus = ConnectStatus(
         ready = false,
@@ -146,6 +182,7 @@ class ConnectSessionCoordinator(
     private var lastCommandId: Int = 0
     private var latestSnapshot: ConnectSnapshot? = null
     private var isRenderingLocally: Boolean = true
+    @Volatile
     private var selectedRemote: SelectedRemoteTarget? = null
     private var lastClusterActiveDeviceId: String? = null
     private var lastClusterLogLine: String = ""
@@ -317,16 +354,6 @@ class ConnectSessionCoordinator(
             ) {
                 return@execute
             }
-            if (command.commandType == ConnectCommandType.PLAY) {
-                command.spotifyTrackId?.let { id ->
-                    pendingTransfer.begin(
-                        trackId = id,
-                        seekMs = command.positionMs,
-                        paused = command.boolValue,
-                        nowMs = clockElapsedMs(),
-                    )
-                }
-            }
             val result = executeHostCommand(command)
             appendLog("play count page command endpoint=${envelope.endpoint} handled=${result.isSuccess}")
         }
@@ -336,11 +363,6 @@ class ConnectSessionCoordinator(
     fun onMirrorFollow(command: ConnectCommand) {
         executor.execute {
             if (shutDown) return@execute
-            if (command.commandType == ConnectCommandType.PLAY) {
-                command.spotifyTrackId?.let { id ->
-                    pendingTransfer.begin(trackId = id, seekMs = command.positionMs, paused = command.boolValue, nowMs = clockElapsedMs())
-                }
-            }
             val result = executeHostCommand(command)
             appendLog("play count page state followed type=${command.commandType} handled=${result.isSuccess}")
         }
@@ -402,10 +424,12 @@ class ConnectSessionCoordinator(
 
     fun getRemoteDevices(): List<ConnectDevice> {
         if (!effectiveEnabled()) return emptyList()
+        val mark = accountMark.get()
         val token = tokenProvider.currentToken() ?: return emptyList()
         val cluster = fetchObserverCluster(token)
+        if (accountMark.get() != mark) return emptyList()
         if (cluster != null) {
-            lastClusterSnapshot = cluster
+            if (!keepCluster(mark, cluster)) return emptyList()
             return cluster.devices
         }
         return try {
@@ -415,6 +439,7 @@ class ConnectSessionCoordinator(
                 token = token,
                 includeClientToken = false,
             )
+            if (accountMark.get() != mark) return emptyList()
             if (!response.isSuccess) return lastClusterSnapshot?.devices ?: emptyList()
             val root = JsonCodec.parseObjectOrNull(String(response.body, StandardCharsets.UTF_8)) ?: return emptyList()
             ClusterParser.parseWebApiDevices(root, ownIds)
@@ -454,6 +479,7 @@ class ConnectSessionCoordinator(
         if (deviceId.isBlank()) {
             return ConnectResult.failure("Target deviceId must not be blank")
         }
+        val mark = accountMark.get()
         val token = tokenProvider.currentToken()
             ?: return ConnectResult.failure("Spotify authentication required to transfer playback")
 
@@ -466,7 +492,12 @@ class ConnectSessionCoordinator(
         }
 
         if (resultError.isSuccess) {
-            selectedRemote = SelectedRemoteTarget(deviceId = deviceId, selectedAtMs = clockElapsedMs())
+            // A transfer answered after an account change chose a device of the previous account.
+            synchronized(markLock) {
+                if (accountMark.get() == mark) {
+                    selectedRemote = SelectedRemoteTarget(deviceId = deviceId, selectedAtMs = clockElapsedMs())
+                }
+            }
         }
         return resultError
     }
@@ -490,9 +521,10 @@ class ConnectSessionCoordinator(
     }
 
     fun queryRemoteTrackPosition(spotifyTrackId: String): Long {
+        val mark = accountMark.get()
         val token = tokenProvider.currentToken() ?: return 0L
         val cluster = fetchObserverCluster(token) ?: lastClusterSnapshot ?: return 0L
-        lastClusterSnapshot = cluster
+        if (!keepCluster(mark, cluster)) return 0L
         return cluster.estimateTrackPositionMs(spotifyTrackId, clockEpochMs())
     }
 
@@ -674,22 +706,10 @@ class ConnectSessionCoordinator(
         lastCommandDeviceId = envelope.sentByDeviceId
         lastCommandId = envelope.messageId
 
-        val handled = if (resolvedCommand != null) {
-            if (resolvedCommand.commandType == ConnectCommandType.PLAY) {
-                resolvedCommand.spotifyTrackId?.let { id ->
-                    pendingTransfer.begin(
-                        trackId = id,
-                        seekMs = resolvedCommand.positionMs,
-                        paused = resolvedCommand.boolValue,
-                        nowMs = nowMs,
-                    )
-                }
-            }
-            val result = executeHostCommand(resolvedCommand)
-            result.isSuccess
-        } else {
-            false
-        }
+        // A pick (PLAY) carries its position and paused state to the host, which applies both
+        // when it starts the song; nothing is applied later from here, so a refused pick leaves
+        // nothing behind.
+        val handled = resolvedCommand != null && executeHostCommand(resolvedCommand).isSuccess
 
         appendLog("remote command endpoint=${envelope.endpoint} handled=$handled")
         val replyJson = RemoteCommandParser.buildReplyJson(envelope.key, handled)
@@ -730,25 +750,6 @@ class ConnectSessionCoordinator(
         if (!playing && snapshot.pauseReason == ConnectPauseReason.AUDIO_FOCUS_LOSS) {
             focusLossGuard.onAudioFocusLost(nowMs)
             scheduleFocusCheck()
-        }
-
-        pendingTransfer.onSnapshot(
-            trackId = trackId,
-            isPlaying = playing,
-            positionMs = snapshot.positionMs,
-            nowMs = nowMs,
-        )?.let { adjustment ->
-            adjustment.seekPositionMs?.let { targetMs ->
-                executeHostCommand(
-                    ConnectCommand(
-                        commandType = ConnectCommandType.SEEK,
-                        positionMs = targetMs,
-                    ),
-                )
-            }
-            if (adjustment.pauseAfterStart) {
-                executeHostCommand(ConnectCommand(commandType = ConnectCommandType.PAUSE))
-            }
         }
 
         val currentRemote = selectedRemote

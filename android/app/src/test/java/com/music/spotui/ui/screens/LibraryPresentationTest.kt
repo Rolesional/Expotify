@@ -40,7 +40,7 @@ class LibraryPresentationTest {
 
     @Test
     fun labelsMatchShippedText() {
-        assertEquals(listOf("All", "Playlists", "Albums", "Artists", "Local"), LibraryFilter.entries.map { it.label })
+        assertEquals(listOf("All", "Playlists", "Albums", "Artists", "Podcasts", "Local"), LibraryFilter.entries.map { it.label })
         assertEquals(listOf("Recents", "Alphabetical", "Creator", "Custom order"), LibrarySortOrder.entries.map { it.label })
         assertEquals(listOf("All playlists", "By you", "By Spotify"), PlaylistOwnerFilter.entries.map { it.label })
     }

@@ -156,6 +156,18 @@ object LockGlowPublisher {
         }
     }
 
+    /**
+     * Better lyrics were stored for the playing song: asks for them again, keeping the lines
+     * already shown until the answer arrives. Main thread.
+     */
+    fun lyricsStored() {
+        val context = app ?: return
+        if (!enabled() || !LockGlow.lyrics(context)) return
+        val current = song?.invoke() ?: return
+        if (current.title.isBlank() || current.key != lyricsFor) return
+        loadLyrics(context, current)
+    }
+
     /** The play state or position may have changed. Main thread. */
     fun playbackChanged() {
         main.removeCallbacks(heartbeat)
@@ -221,7 +233,11 @@ object LockGlowPublisher {
         runCatching {
             SpicyData.request(context, track, current.title, current.artist, current.album, current.durationMs) { data, _, _ ->
                 if (lyricsFor != current.key) return@request
-                val parsed = data?.let { runCatching { linesOf(it) }.getOrNull() }
+                // The listener's timing for this song, set on its lyrics screen, applies here too.
+                val songOffset = com.music.spotui.lyrics.LyricsTrackOffsets.get(context, track).toLong()
+                val shown = if (songOffset == 0L || data == null) data
+                else runCatching { com.music.spotui.lyrics.LyricsTiming.shifted(data, songOffset) }.getOrDefault(data)
+                val parsed = shown?.let { runCatching { linesOf(it) }.getOrNull() }
                 if (parsed == null || parsed.length() == 0) return@request
                 lines = parsed
                 synced = true

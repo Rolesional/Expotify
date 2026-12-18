@@ -26,7 +26,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
@@ -77,8 +80,15 @@ object TvCast {
 
     private val _activeName = MutableStateFlow<String?>(null)
 
-    /** Name of the TV that is the output, or null; the player shows "Playing on" this name. */
-    val activeName: StateFlow<String?> = _activeName
+    /** Name of the TV that is the output, or null. */
+    val tvName: StateFlow<String?> = _activeName
+
+    /**
+     * Name of the remote output, a paired TV or a Cast speaker ([com.music.spotui.cast.SpeakerCast]),
+     * or null; the player shows "Playing on" this name.
+     */
+    val activeName: StateFlow<String?> = combine(_activeName, com.music.spotui.cast.SpeakerCast.activeName) { tv, speaker -> tv ?: speaker }
+        .stateIn(scope, SharingStarted.Eagerly, null)
 
     @Volatile
     private var appContext: Context? = null
@@ -234,7 +244,8 @@ object TvCast {
             ?: songs.indexOfFirst { it.spotifyTrackId == state.spotifyTrackId }.takeIf { it >= 0 }
             ?: return
         val song = songs[at]
-        if (current.queue.value.map { it.url } != songs.map { it.url }) current.updateQueue(songs)
+        // A queue changed on the TV is a list the listener chose there (see replaceQueueByUser).
+        if (current.queue.value.map { it.url } != songs.map { it.url }) current.replaceQueueByUser(songs)
         current.updateSongState(song.coverUri, song.title, song.singer, state.playing, song.id, at, song.album)
     }
 
@@ -297,8 +308,10 @@ object TvCast {
     /** Sends the phone's repeat mode to the TV that is the output. Does nothing otherwise. */
     fun forwardRepeatMode(mode: com.music.spotui.di.TrackRepeat) {
         if (target == null || adopting) return
-        forward("repeat", mapOf("on" to (mode != com.music.spotui.di.TrackRepeat.OFF), "mode" to mode.name)) {
-            it.copy(repeat = mode != com.music.spotui.di.TrackRepeat.OFF, repeatMode = mode.name)
+        // "on" is the track-repeat flag that builds without Repeat list read; they take Repeat
+        // list, which they do not know by name, as repeat off.
+        forward("repeat", mapOf("on" to mode.repeatsTrack, "mode" to mode.name)) {
+            it.copy(repeat = mode.repeatsTrack, repeatMode = mode.name)
         }
     }
 
@@ -309,10 +322,10 @@ object TvCast {
     }
 
     /**
-     * Plays [query] on the TV instead of the phone, with the phone's current queue around it.
-     * Returns false when no TV is the output.
+     * Plays [query] on the TV instead of the phone, with the phone's current queue around it,
+     * from [startMs] (0: the beginning). Returns false when no TV is the output.
      */
-    fun forwardPlaySong(query: String): Boolean {
+    fun forwardPlaySong(query: String, startMs: Long = 0L): Boolean {
         val tv = target ?: return false
         val state = SongPlayer.currentState()
         var queue: List<SongsModel> = state?.queue?.value.orEmpty()
@@ -340,7 +353,7 @@ object TvCast {
                     coverUri = song.coverUri,
                     spotifyTrackId = song.spotifyTrackId,
                     playing = true,
-                    positionMs = 0L,
+                    positionMs = startMs.coerceAtLeast(0L),
                     durationMs = song.durationMs.toLong(),
                 ),
             )
@@ -350,7 +363,7 @@ object TvCast {
         val sentQueue = queue
         val sentIndex = index
         scope.launch(commands) {
-            TvRemoteClient.playQueue(tv, sentQueue, sentIndex, 0L, contextName = "")
+            TvRemoteClient.playQueue(tv, sentQueue, sentIndex, startMs.coerceAtLeast(0L), contextName = "")
                 .onFailure { Log.w(TAG, "track change not sent to ${tv.label}: ${it.message}") }
         }
         return true
@@ -513,7 +526,7 @@ object TvCast {
         val song = queue.getOrNull(index) ?: return
         val position = state?.let { currentPosition(it) } ?: 0L
         current.updateSongState(song.coverUri, song.title, song.singer, true, song.id, index, song.album)
-        if (position > 1_500L) SongPlayer.setRestorePoint(song.url, position)
+        SongPlayer.handOverStart(song.url, if (position > 1_500L) position else 0L)
         SongPlayer.markNextPlayOrigin("user")
         SongPlayer.playSong(song.url, app)
     }

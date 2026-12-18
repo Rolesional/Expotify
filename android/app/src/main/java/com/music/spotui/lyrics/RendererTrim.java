@@ -24,6 +24,9 @@ final class RendererTrim {
     private RendererTrim() {}
 
     static String release() {
+        // A process whose main activity was released has no window; a pass would only create a
+        // new GPU context.
+        if (!SpicyPerformance.analyze() && com.music.spotui.ui.HiddenUiRelease.isReleased()) return "skipped-no-window";
         long begun = SystemClock.elapsedRealtime();
         String cpu = "cpu-kept-visible";
         if (!SpicyPerformance.analyze()) {

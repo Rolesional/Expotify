@@ -25,6 +25,8 @@ import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.RequestBody.Companion.toRequestBody
 
 /**
  * Host-side [IExtensionNet] implementation that executes HTTPS requests for a sandboxed
@@ -33,13 +35,21 @@ import java.util.concurrent.atomic.AtomicInteger
 class ExtensionNetBroker(
     private val extensionId: String,
     private val allowedSites: List<String>,
+    /** API 1.6: hosts the listener added for this extension ([ListenerSites]), read per request. */
+    private val listenerSites: () -> List<String> = { emptyList() },
     private val connectTimeoutMs: Int = DEFAULT_CONNECT_TIMEOUT_MS,
     private val readTimeoutMs: Int = DEFAULT_READ_TIMEOUT_MS,
-    private val transport: Transport = UrlConnectionTransport(connectTimeoutMs, readTimeoutMs),
+    private val transport: Transport = MethodAwareTransport(connectTimeoutMs, readTimeoutMs),
     private val onSiteDenied: (extensionId: String, url: String, reason: String) -> Unit = { id, url, reason ->
         runCatching { Log.w(TAG, "Refused request from $id to '$url': $reason") }
     },
 ) : IExtensionNet.Stub() {
+
+    /** The manifest's sites and the hosts the listener added. */
+    private fun sites(): List<String> {
+        val added = runCatching { listenerSites() }.getOrDefault(emptyList())
+        return if (added.isEmpty()) allowedSites else allowedSites + added
+    }
 
     /** Low-level single-hop HTTP execution hook, overridable for JVM unit tests. */
     fun interface Transport {
@@ -128,7 +138,7 @@ class ExtensionNetBroker(
         var currentHeaders: List<HeaderEntry> = headers.orEmpty()
         var currentBody = rawBody
 
-        val initialDecision = SitePolicy.evaluate(currentUrl, allowedSites)
+        val initialDecision = SitePolicy.evaluate(currentUrl, sites())
         if (initialDecision is SitePolicy.Decision.Denied) {
             onSiteDenied(extensionId, currentUrl, initialDecision.reason)
             return ExtensionNetResponse(
@@ -149,7 +159,7 @@ class ExtensionNetBroker(
                     runCatching { resp.bodyStream?.close() }
                     runCatching { resp.closeHandle() }
                     val resolved = resolveRedirect(currentUrl, location)
-                    val redirectDecision = SitePolicy.evaluate(resolved, allowedSites)
+                    val redirectDecision = SitePolicy.evaluate(resolved, sites())
                     if (redirectDecision is SitePolicy.Decision.Denied) {
                         onSiteDenied(extensionId, resolved, redirectDecision.reason)
                         return ExtensionNetResponse(
@@ -250,6 +260,54 @@ class ExtensionNetBroker(
         location
     }
 
+    /**
+     * Sends the WebDAV read methods in [WEBDAV_READ_METHODS] through OkHttp, because
+     * HttpURLConnection accepts only the standard HTTP methods, and everything else through
+     * [UrlConnectionTransport]. Redirects are never followed here; [performRequest] checks each one.
+     */
+    private class MethodAwareTransport(
+        private val connectTimeoutMs: Int,
+        private val readTimeoutMs: Int,
+    ) : Transport {
+        private val standard = UrlConnectionTransport(connectTimeoutMs, readTimeoutMs)
+        private val client by lazy {
+            okhttp3.OkHttpClient.Builder()
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .retryOnConnectionFailure(false)
+                .connectTimeout(connectTimeoutMs.toLong(), java.util.concurrent.TimeUnit.MILLISECONDS)
+                .readTimeout(readTimeoutMs.toLong(), java.util.concurrent.TimeUnit.MILLISECONDS)
+                .build()
+        }
+
+        override fun executeHop(
+            method: String,
+            url: String,
+            headers: List<HeaderEntry>,
+            bodyBytes: ByteArray?,
+        ): HopResponse {
+            if (method !in WEBDAV_READ_METHODS) return standard.executeHop(method, url, headers, bodyBytes)
+            val builder = okhttp3.Request.Builder().url(url)
+            var contentType: String? = null
+            for (entry in headers) {
+                val name = entry.name.trim()
+                if (name.isEmpty()) continue
+                if (name.equals("Content-Type", ignoreCase = true)) contentType = entry.value
+                builder.addHeader(name, entry.value)
+            }
+            val body = (bodyBytes ?: ByteArray(0)).toRequestBody(contentType?.toMediaTypeOrNull())
+            val response = client.newCall(builder.method(method, body).build()).execute()
+            val outHeaders = response.headers.map { (name, value) -> HeaderEntry(name, value) }
+            return HopResponse(
+                statusCode = response.code,
+                statusMessage = response.message,
+                headers = outHeaders,
+                bodyStream = response.body.byteStream(),
+                closeHandle = { response.close() },
+            )
+        }
+    }
+
     private class UrlConnectionTransport(
         private val connectTimeoutMs: Int,
         private val readTimeoutMs: Int,
@@ -319,6 +377,9 @@ class ExtensionNetBroker(
         private const val MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024
         private val REDIRECT_CODES = setOf(301, 302, 303, 307, 308)
         private val NO_BODY_METHODS = setOf("GET", "HEAD")
+
+        /** WebDAV methods that only read, sent through OkHttp (API 1.6 library extensions). */
+        private val WEBDAV_READ_METHODS = setOf("PROPFIND", "REPORT", "SEARCH")
 
         private val threadIdx = AtomicInteger(0)
         private val pipeExecutor: ExecutorService = Executors.newCachedThreadPool { r ->

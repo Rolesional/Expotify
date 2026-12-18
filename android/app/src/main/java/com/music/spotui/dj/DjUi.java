@@ -248,11 +248,29 @@ public final class DjUi {
     public static long miniTint(long color) {
         try {
             if (DjMini.readLive()) {
-                return ((long) 0xff8e1020) << 32;
+                int[] colors = DjMini.vibe;
+                int tint = 0xff8e1020;
+                if (colors != null && colors.length > 0) {
+                    // The vibe's first colour at about half brightness, like the plain DJ red.
+                    int c = colors[0];
+                    int r = ((c >> 16) & 0xff) * 55 / 100;
+                    int g = ((c >> 8) & 0xff) * 55 / 100;
+                    int bl = (c & 0xff) * 55 / 100;
+                    tint = 0xff000000 | (r << 16) | (g << 8) | bl;
+                }
+                return ((long) tint) << 32;
             }
         } catch (Throwable ignored) {
         }
         return color;
+    }
+
+    /**
+     * Sets the colours of the current vibe for the AI DJ's mini player border, tint and badge, or
+     * null for the DJ's own red. Called by the mini player whenever the vibe changes.
+     */
+    public static void setMiniVibe(int[] colors) {
+        DjMini.vibe = colors;
     }
 
     /** Returns true while the AI DJ live border replaces the mini player's edge sweep. */

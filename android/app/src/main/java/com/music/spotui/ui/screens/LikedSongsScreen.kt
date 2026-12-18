@@ -34,8 +34,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyItemScope
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -83,12 +83,6 @@ import androidx.navigation.NavController
 import com.music.spotui.R
 import com.music.spotui.data.api.Response
 import com.music.spotui.data.entity.SongsModel
-import com.music.spotui.desk.Desk
-import com.music.spotui.desk.DeskHero
-import com.music.spotui.desk.DeskHover
-import com.music.spotui.desk.DeskLiked
-import com.music.spotui.desk.DeskPlaylistTools
-import com.music.spotui.desk.DeskRows
 import com.music.spotui.di.SongPlayer
 import com.music.spotui.di.CoverPaletteColors
 import com.music.spotui.di.SpotifyShuffleMode
@@ -126,7 +120,7 @@ import java.util.Locale
  * by title or artist and can sort it alphabetically.
  *
  * The playback queue always holds the full liked list. The rows show the filtered
- * view over the Desk layout. Long-press or the dots control opens [SongOptionsSheet].
+ * view. Long-press or the dots control opens [SongOptionsSheet].
  * Swiping a row adds the track to the queue, and the swipe's second action restarts
  * the track from the full list.
  *
@@ -177,8 +171,8 @@ fun LikedSongsScreen(navController: NavController) {
         )
     }
 
-    // The page state is held in MutableState objects because the Desk helpers
-    // read and write these holders directly.
+    // The page state is held in MutableState objects so the header and the playlist bar
+    // helpers can read and write the same holders.
     val showSearchState = rememberSaveable { mutableStateOf(false) }
     val queryState = rememberSaveable { mutableStateOf("") }
     val alphabeticalState = rememberSaveable { mutableStateOf(false) }
@@ -215,8 +209,8 @@ fun LikedSongsScreen(navController: NavController) {
     }
 
     // The search row reveals while the list scrolls down and hides on the way back up.
-    // The reveal flag goes through Desk.stickySearch, as in the shipped page.
-    val createdState = remember { LazyListState() }
+    // Saved with the screen, so a main screen created again from saved state keeps the position.
+    val createdState = rememberSaveable(saver = LazyListState.Saver) { LazyListState() }
     val listState: LazyListState =
         PlaybackPlaylistTop.state(createdState, currentComposer, "liked-songs") as LazyListState
     val revealSearch = remember(listState) {
@@ -224,11 +218,11 @@ fun LikedSongsScreen(navController: NavController) {
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
                 if (source == NestedScrollSource.UserInput) {
                     if (available.y <= 10f || listState.firstVisibleItemIndex != 0) {
-                        if (available.y < -10f && Desk.stickySearch(showSearchState.value)) {
-                            showSearchState.value = Desk.stickySearch(false)
+                        if (available.y < -10f && showSearchState.value) {
+                            showSearchState.value = false
                         }
                     } else {
-                        showSearchState.value = Desk.stickySearch(true)
+                        showSearchState.value = true
                     }
                 }
                 return Offset.Zero
@@ -237,7 +231,16 @@ fun LikedSongsScreen(navController: NavController) {
     }
 
     val downloadAction: () -> Unit = {
-        DownloadPanel.show(context, songs, savedIds)
+        DownloadPanel.show(
+            context, songs, savedIds,
+            com.music.spotui.downloads.KeptDownloads.LIKED, com.music.spotui.downloads.KeptDownloads.LIKED_ID, "Liked Songs", "",
+        )
+    }
+    // Liked Songs kept downloaded fetches songs liked since the last check when it is opened.
+    LaunchedEffect(songs, savedIds) {
+        com.music.spotui.downloads.KeptDownloadSync.onListShown(
+            context, com.music.spotui.downloads.KeptDownloads.LIKED, com.music.spotui.downloads.KeptDownloads.LIKED_ID, songs, savedIds,
+        )
     }
 
     val onShuffleModeChange: (SpotifyShuffleMode) -> Unit = { mode ->
@@ -264,6 +267,7 @@ fun LikedSongsScreen(navController: NavController) {
         PlaybackPlaylistBar.liked(listState, navController)
         PlaybackPlaylistTop.hold(listState)
         PrefetchPlaylistRows(listState, shown, headerRows = 1)
+        PreloadTrackRowArtwork(listState, shown, headerRows = 1)
         PlaybackPlaylistBar.column(
             Modifier.fillMaxSize().nestedScroll(revealSearch),
             listState,
@@ -329,7 +333,6 @@ private fun buildLikedList(
 ) {
     scope.item(key = "liked-header") {
         LikedHeader(
-            scope = this,
             likedSongsViewModel = likedSongsViewModel,
             songs = songs,
             navController = navController,
@@ -381,7 +384,6 @@ private fun buildLikedList(
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 private fun LikedHeader(
-    scope: LazyItemScope,
     likedSongsViewModel: LikedSongsViewModel,
     songs: List<SongsModel>,
     navController: NavController,
@@ -399,18 +401,17 @@ private fun LikedHeader(
     val alphabetical = alphabeticalState.value
     val shuffleMode = shuffleState.value
     val likedDownloaded = likedDownloadedState.value
+    val response by likedSongsViewModel.songs.collectAsState()
 
-    val likedColor = Color(Desk.likedColor(4281421402L))
-    val likedColorDeep = Color(Desk.likedColor(4280431932L))
+    val likedColor = Color(4281421402L)
+    val likedColorDeep = Color(4280431932L)
     val background = Modifier.fillMaxWidth().clipToBounds().playlistAmbience(
         CoverPaletteColors(likedColorDeep, likedColor, likedColor),
     )
-    val headerBase = Desk.noStatusBarsPadding(background) as Modifier
+    val headerBase = background.statusBarsPadding()
     val headerModifier = PlaybackPlaylistUi.liked(headerBase.padding(horizontal = 20.dp)) as Modifier
 
-    DeskPlaylistTools.likedStates(showSearchState, queryState, alphabeticalState, likedDownloadedState)
     PlaybackPlaylistUi.enter(queryState, null)
-    DeskPlaylistTools.download(downloadAction)
     val sortToggle: () -> Unit = sortToggleAction(alphabeticalState)
     val playAction: () -> Unit = {
         playOrToggleLiked(
@@ -426,10 +427,8 @@ private fun LikedHeader(
         modifier = headerModifier,
         verticalArrangement = Arrangement.Top,
     ) {
-        DeskHero.liked(likedSongsViewModel, shuffleState, scope, currentComposer)
-
         Box(
-            modifier = Desk.heroModifier(Modifier.fillMaxWidth().height(58.dp)) as Modifier,
+            modifier = Modifier.fillMaxWidth().height(58.dp),
             contentAlignment = Alignment.TopStart,
         ) {
             Icon(
@@ -442,7 +441,6 @@ private fun LikedHeader(
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
-                        enabled = clickEnabled(),
                         onClick = { navController.navigateUp() },
                     ),
             )
@@ -503,21 +501,20 @@ private fun LikedHeader(
             }
         }
 
-        Spacer(modifier = Modifier.height(Desk.headerSpace(if (showSearch) 78f else 112f).dp))
+        Spacer(modifier = Modifier.height((if (showSearch) 78f else 112f).dp))
 
         Text(
             text = "Liked Songs",
-            modifier = (Desk.heroModifier(null) ?: Modifier) as Modifier,
             color = ZiroTextPrimary,
             fontSize = 34.sp,
             fontWeight = FontWeight.Black,
             letterSpacing = (-1.1).sp,
         )
         Text(
-            text = DeskLiked.count(songs, likedSongsViewModel, currentComposer),
-            modifier = Desk.heroModifier(
-                DeskLiked.retry(Modifier.padding(top = 5.dp), likedSongsViewModel) as Modifier
-            ) as Modifier,
+            text = likedCountLabel(songs.size, response),
+            modifier = Modifier
+                .padding(top = 5.dp)
+                .clickable(onClickLabel = "Refresh liked songs") { likedSongsViewModel.refresh() },
             color = ZiroTextSecondary,
             fontSize = 14.sp,
             fontWeight = FontWeight.Medium,
@@ -526,25 +523,17 @@ private fun LikedHeader(
         Row(
             horizontalArrangement = Arrangement.Start,
             verticalAlignment = Alignment.CenterVertically,
-            modifier = Desk.heroModifier(Modifier.fillMaxWidth().height(88.dp)) as Modifier,
+            modifier = Modifier.fillMaxWidth().height(88.dp),
         ) {
             if (songs.isNotEmpty()) {
-                Icon(
-                    imageVector = if (likedDownloaded) {
-                        Icons.Default.CheckCircle
-                    } else {
-                        ImageVector.vectorResource(R.drawable.ic_download)
-                    },
+                com.music.spotui.ui.components.ListDownloadButton(
+                    songs = songs,
+                    downloaded = likedDownloaded,
+                    onClick = downloadAction,
                     contentDescription = "Download liked songs",
-                    tint = if (likedDownloaded) AppPalette else ZiroTextSecondary,
-                    modifier = Modifier
-                        .size(28.dp)
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            enabled = clickEnabled(),
-                            onClick = downloadAction,
-                        ),
+                    size = 34.dp,
+                    idleTint = ZiroTextSecondary,
+                    accent = ZiroRed,
                 )
             }
             Spacer(modifier = Modifier.weight(1f))
@@ -585,14 +574,13 @@ private fun LikedHeader(
                 }
             }
         }
-        DeskRows.header(currentComposer)
     }
 }
 
 /**
  * One liked track row. The row is wrapped in [SwipeSongRow], whose two actions queue the
- * track or restart it from the full list. The row shows the index and tail slots of the
- * Desk row layout, the cover, the playing-aware title, the artist line and the dots menu.
+ * track or restart it from the full list. The row shows the cover, the playing-aware
+ * title, the artist line and the dots menu.
  */
 @Composable
 private fun LikedSongRow(
@@ -607,7 +595,7 @@ private fun LikedSongRow(
     context: Context,
     onMenuSong: (SongsModel) -> Unit,
 ) {
-    DeskSongRow(
+    TrackListRow(
         index = index,
         song = song,
         isDownloaded = isDownloaded,
@@ -649,16 +637,30 @@ private fun LikedSongRow(
     )
 }
 
+/** Size of the cover in [TrackListRow]; [PreloadTrackRowArtwork] reads covers at this size. */
+internal val TrackRowCoverSize = 52.dp
+
 /**
- * The track row shared by the Liked Songs and Playlist pages. It shows the Desk index
- * and tail slots, the cover, the playing-aware title and the artist line, and the dots
- * menu. Tapping the row calls [onPlay], long-press and the dots call [onMenu], and the
+ * Reads the covers of the [TrackListRow]s just past the edge of [listState]'s viewport into memory,
+ * so covers already on disk are drawn as soon as their rows appear. [headerRows] is the number of
+ * list items before the first song.
+ */
+@Composable
+internal fun PreloadTrackRowArtwork(listState: LazyListState, songs: List<SongsModel>, headerRows: Int) {
+    com.music.spotui.ui.components.PreloadListArtwork(listState, TrackRowCoverSize) { index ->
+        songs.getOrNull(index - headerRows)?.coverUri
+    }
+}
+
+/**
+ * The track row shared by the Liked Songs and Playlist pages. It shows the cover, the
+ * playing-aware title and the artist line, and the dots menu. Tapping the row calls [onPlay], long-press and the dots call [onMenu], and the
  * swipe actions call [onQueue] and [onRestart]. [showSavedIn] adds the heart control the
  * Playlist page shows before the dots; the Liked Songs page does not show it.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-internal fun DeskSongRow(
+internal fun TrackListRow(
     index: Int,
     song: SongsModel,
     isCurrent: Boolean,
@@ -670,32 +672,29 @@ internal fun DeskSongRow(
     showSavedIn: Boolean = false,
     isDownloaded: Boolean,
     offlineUnavailable: Boolean = false,
+    addedBy: com.music.spotui.playlistedit.AddedBy? = null,
 ) {
     LaunchedEffect(song) { NativePrefetch.row(song) }
-    val fields = DeskRowFields(index, isCurrent, song)
 
     SongSwipeRow(onQueue, onRestart) {
         Row(
             horizontalArrangement = Arrangement.Start,
             verticalAlignment = Alignment.CenterVertically,
-            modifier = DeskHover.modifier(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 7.dp)
-                    .combinedClickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onLongClick = onMenu,
-                        onClick = onPlay,
-                    ),
-            ) as Modifier,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp, vertical = 7.dp)
+                .combinedClickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onLongClick = onMenu,
+                    onClick = onPlay,
+                ),
         ) {
-            DeskRows.index(fields, this, currentComposer)
             com.music.spotui.ui.components.ResilientArtworkImage(
                 url = song.coverUri,
                 compact = true,
                 modifier = Modifier
-                    .size(52.dp)
+                    .size(TrackRowCoverSize)
                     .clip(LookUi.round(5f))
                     .offlineUnavailableContent(offlineUnavailable),
             )
@@ -726,16 +725,15 @@ internal fun DeskSongRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                // Shared playlists name the person who added each song.
+                if (addedBy != null) com.music.spotui.playlistedit.AddedByLine(addedBy)
             }
-            DeskRows.tail(fields, this, currentComposer)
-            if (isDownloaded) {
-                Icon(
-                    imageVector = androidx.compose.material.icons.Icons.Filled.CheckCircle,
-                    contentDescription = com.music.spotui.stream.Lang.t("Downloaded"),
-                    tint = Color(0xFF1DB954),
-                    modifier = Modifier.padding(end = 4.dp).size(16.dp),
-                )
-            }
+            // Queued, saving, just saved, failed, or saved earlier.
+            com.music.spotui.ui.components.TrackDownloadMark(
+                url = song.url,
+                isDownloaded = isDownloaded,
+                modifier = Modifier.padding(end = 4.dp),
+            )
             if (showSavedIn) {
                 SavedInTrackControl(song, LocalContext.current)
             }
@@ -743,16 +741,14 @@ internal fun DeskSongRow(
                 painter = painterResource(id = R.drawable.ic_dots),
                 contentDescription = "Track options",
                 tint = ZiroTextSecondary,
-                modifier = Desk.dotsModifier(
-                    Modifier
-                        .size(44.dp)
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            onClick = onMenu,
-                        )
-                        .padding(12.dp)
-                ) as Modifier,
+                modifier = Modifier
+                    .size(44.dp)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = onMenu,
+                    )
+                    .padding(12.dp),
             )
         }
     }
@@ -803,18 +799,11 @@ private fun sortToggleAction(alphabeticalState: MutableState<Boolean>): () -> Un
     PlaybackPlaylistUi.sort({ alphabeticalState.value = !alphabeticalState.value }) as () -> Unit
 
 /**
- * The enabled flag for the header's click targets. The shipped click masks take the
- * Desk control state only while the Desk layout is active. Otherwise the targets
- * stay enabled.
+ * The count line under the Liked Songs title: a loading or retry note while the list is
+ * empty and still loading or failed, otherwise the number of songs.
  */
-private fun clickEnabled(): Boolean = if (Desk.isActive()) Desk.controls(false) else true
-
-/**
- * The captured row values that the Desk row helpers read by field name. The helpers
- * look up the names `$index`, `$isCurrent` and `$song`.
- */
-private class DeskRowFields(
-    @JvmField val `$index`: Int,
-    @JvmField val `$isCurrent`: Boolean,
-    @JvmField val `$song`: SongsModel,
-)
+private fun likedCountLabel(count: Int, response: Response<*>?): String = when {
+    count == 0 && response is Response.Error -> "Couldn't load liked songs \u00b7 Tap to retry"
+    count == 0 && (response == null || response is Response.Loading) -> "Loading your liked songs\u2026"
+    else -> "$count " + if (count == 1) "song" else "songs"
+}

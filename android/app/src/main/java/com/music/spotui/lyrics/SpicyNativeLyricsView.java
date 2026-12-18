@@ -76,7 +76,7 @@ import org.json.JSONObject;
  * artwork/backdrop integration, controls, settings, TTML import, and accessibility without
  * creating a Chromium WebView process.
  */
-final class SpicyNativeLyricsView extends FrameLayout implements Choreographer.FrameCallback {
+final class SpicyNativeLyricsView extends FrameLayout implements Choreographer.FrameCallback, LyricsSurface {
 
     private static final ExecutorService MEDIA_WORK = Executors.newSingleThreadExecutor(runnable -> {
         Thread thread = new Thread(runnable, "Spotishit-native-lyrics-art");
@@ -489,7 +489,9 @@ final class SpicyNativeLyricsView extends FrameLayout implements Choreographer.F
         return super.dispatchTouchEvent(ev);
     }
 
-    void setActive(boolean active) {
+    @Override public View view() { return this; }
+
+    @Override public void setActive(boolean active) {
         if (hostActive == active) return;
         hostActive = active;
         if (active) {
@@ -501,7 +503,7 @@ final class SpicyNativeLyricsView extends FrameLayout implements Choreographer.F
         updateLoopState();
     }
 
-    void setLyrics(String title, String artist, String id, JSONObject data, boolean isLoading, String status) {
+    @Override public void setLyrics(String title, String artist, String id, JSONObject data, boolean isLoading, String status) {
         titleView.setText(title == null ? "" : title);
         artistView.setText(artist == null ? "" : artist);
         boolean trackChanged = !trackId.equals(id == null ? "" : id);
@@ -519,7 +521,7 @@ final class SpicyNativeLyricsView extends FrameLayout implements Choreographer.F
         renderCurrentData();
     }
 
-    void configure(JSONObject json) {
+    @Override public void configure(JSONObject json) {
         if (json == null) return;
         SpicyNativeMotion.Config prev = motion.config().copy();
         SpicyNativeMotion.Config next = motion.config().copy();
@@ -529,7 +531,8 @@ final class SpicyNativeLyricsView extends FrameLayout implements Choreographer.F
         next.horizontal = json.optBoolean("horizontal", next.horizontal);
         next.romanized = json.optBoolean("romanized", next.romanized);
         next.seekCompensation = json.optBoolean("seekCompensation", next.seekCompensation);
-        next.sizePercent = Math.max(50, Math.min(200, json.optInt("size", next.sizePercent)));
+        // Classic keeps its own text size; Studio's "size" uses a larger 100 %.
+        next.sizePercent = Math.max(50, Math.min(200, json.optInt("classic_size", json.optInt("size", next.sizePercent))));
         next.align = Math.max(0, Math.min(2, json.optInt("align", next.align)));
         next.spacing = Math.max(0, Math.min(2, json.optInt("spacing", next.spacing)));
         next.dim = Math.max(0, Math.min(2, json.optInt("dim", next.dim)));
@@ -555,13 +558,13 @@ final class SpicyNativeLyricsView extends FrameLayout implements Choreographer.F
         settle(1500L);
     }
 
-    void setCatalogConnectionState(String note, boolean connected) {
+    @Override public void setCatalogConnectionState(String note, boolean connected) {
         if (settingsDialog != null && settingsDialog.isShowing()) {
             settingsDialog.updateCatalogState(note);
         }
     }
 
-    void setCover(SpicyArt.Entry entry) {
+    @Override public void setCover(SpicyArt.Entry entry) {
         if (entry == null || entry.jpeg == null || entry.jpeg.length == 0) return;
         if (entry.address.equals(coverKey) && coverBitmap != null && !coverBitmap.isRecycled()) return;
         coverKey = entry.address;
@@ -602,7 +605,7 @@ final class SpicyNativeLyricsView extends FrameLayout implements Choreographer.F
         });
     }
 
-    void setPlayback(
+    @Override public void setPlayback(
             long positionMs,
             long durationMs,
             boolean playing,
@@ -642,7 +645,7 @@ final class SpicyNativeLyricsView extends FrameLayout implements Choreographer.F
         updateLoopState();
     }
 
-    void restoreScroll(double top) {
+    @Override public void restoreScroll(double top) {
         motion.holdFollowing(SystemClock.uptimeMillis());
         main.post(() -> {
             viewport.scrollToImmediate((float) top);
@@ -651,7 +654,7 @@ final class SpicyNativeLyricsView extends FrameLayout implements Choreographer.F
         });
     }
 
-    void releaseTransientMemory() {
+    @Override public void releaseTransientMemory() {
         stopFrameLoop();
         main.removeCallbacks(hideChromeTask);
         clearCoverBitmap();
@@ -707,7 +710,7 @@ final class SpicyNativeLyricsView extends FrameLayout implements Choreographer.F
         List<SpicyNativeMotion.LineData> lines = SpicyNativeMotion.parseLines(loadedData);
         motion.setLyrics(lines, mode);
         canvasView.setLyricsRows(motion.rows());
-        if (inline) {
+        if (inline && loadedData.optString("sourceUrl").isEmpty()) {
             creditsView.setVisibility(GONE);
             creditsView.removeAllViews();
         } else {
@@ -719,7 +722,7 @@ final class SpicyNativeLyricsView extends FrameLayout implements Choreographer.F
         creditsView.removeAllViews();
         creditsView.setVisibility(VISIBLE);
 
-        if (!credits.writers.isEmpty()) {
+        if (!inline && !credits.writers.isEmpty()) {
             TextView w = creditLine("Written by: ", TextUtils.join(", ", credits.writers), 16f, 0x8CFFFFFF);
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
             lp.bottomMargin = dp(10);
@@ -727,10 +730,18 @@ final class SpicyNativeLyricsView extends FrameLayout implements Choreographer.F
         }
         if (!credits.provider.isEmpty()) {
             TextView p = creditLine("Provided by: ", credits.provider, 13f, 0x8CFFFFFF);
+            linkCredit(p, loadedData.optString("sourceUrl"));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
             lp.bottomMargin = dp(5);
             creditsView.addView(p, lp);
         }
+        String submitter = loadedData.optString("submitterName");
+        if (!submitter.isEmpty()) {
+            TextView credit = creditLine("Submitted by: ", submitter, 13f, 0x8CFFFFFF);
+            linkCredit(credit, loadedData.optString("submitterUrl"));
+            creditsView.addView(credit, new LinearLayout.LayoutParams(-1, -2));
+        }
+        if (inline) return;
         if (credits.community) {
             TextView c = new TextView(getContext());
             c.setText("These lyrics have been provided by our community");
@@ -813,6 +824,14 @@ final class SpicyNativeLyricsView extends FrameLayout implements Choreographer.F
         view.setTextSize(TypedValue.COMPLEX_UNIT_DIP, sizeDp);
         view.setLineSpacing(0f, 1.45f);
         return view;
+    }
+
+    private void linkCredit(TextView credit, String address) {
+        if (address.isEmpty()) return;
+        credit.setPaintFlags(credit.getPaintFlags() | Paint.UNDERLINE_TEXT_FLAG);
+        credit.setMinHeight(dp(36));
+        credit.setGravity(Gravity.CENTER_VERTICAL);
+        credit.setOnClickListener(view -> bridge.openProfile(address));
     }
 
     private void loadAvatarAsync(String url, ImageView target) {
@@ -1533,6 +1552,22 @@ final class SpicyNativeLyricsView extends FrameLayout implements Choreographer.F
                     layoutSyllableRow(row, textPaint, fontSize, rowWidth, alignCode, cfg.horizontal);
                 }
 
+                row.textHeight = row.height;
+                row.translationLayout = null;
+                if (!isBg && row.line.translation != null && !row.line.translation.isEmpty()) {
+                    textPaint.setTypeface(regularFont);
+                    textPaint.setTextSize(fontSize * 0.5f);
+                    textPaint.setLetterSpacing(0f);
+                    Layout.Alignment ta = alignCode == 1 ? Layout.Alignment.ALIGN_CENTER
+                            : alignCode == 2 ? Layout.Alignment.ALIGN_OPPOSITE : Layout.Alignment.ALIGN_NORMAL;
+                    StaticLayout translation = StaticLayout.Builder
+                            .obtain(row.line.translation, 0, row.line.translation.length(), textPaint, Math.round(rowWidth))
+                            .setAlignment(ta)
+                            .setIncludePad(false)
+                            .build();
+                    row.translationLayout = translation;
+                    row.height += fontSize * 0.18f + translation.getHeight();
+                }
                 row.bottomMargin = isBg ? dpF(25) : leadMargin;
                 cursorY += row.height + row.bottomMargin;
             }
@@ -1793,6 +1828,21 @@ final class SpicyNativeLyricsView extends FrameLayout implements Choreographer.F
                 } else {
                     drawSyllableRow(
                             canvas, row, leftEdge, rowWidth, fontSize, isBg, blurFilter, cfg.horizontal);
+                }
+                if (row.translationLayout instanceof StaticLayout) {
+                    textPaint.setTypeface(regularFont);
+                    textPaint.setTextSize(fontSize * 0.5f);
+                    textPaint.setLetterSpacing(0f);
+                    textPaint.setShader(null);
+                    textPaint.setMaskFilter(blurFilter);
+                    textPaint.setColor(0xFFFFFFFF);
+                    textPaint.setAlpha(Math.round(255 * Math.min(1f, row.opacity) * 0.66f));
+                    canvas.save();
+                    canvas.translate(leftEdge, row.top + row.textHeight + fontSize * 0.18f);
+                    ((StaticLayout) row.translationLayout).draw(canvas);
+                    canvas.restore();
+                    textPaint.setMaskFilter(null);
+                    textPaint.setAlpha(255);
                 }
                 canvas.restore();
             }

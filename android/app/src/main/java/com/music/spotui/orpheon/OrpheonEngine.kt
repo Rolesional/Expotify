@@ -17,7 +17,6 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import com.music.spotui.plugin.host.debug.ExtensionDebug
-import android.widget.Toast
 import com.music.spotui.data.entity.SongsModel
 import com.music.spotui.stream.PlaybackQueue
 import java.io.Closeable
@@ -51,6 +50,7 @@ import org.mozilla.javascript.NativeArray
 import org.mozilla.javascript.Scriptable
 import org.mozilla.javascript.ScriptableObject
 import org.mozilla.javascript.Undefined
+import org.mozilla.javascript.WrapFactory
 import org.mozilla.javascript.Wrapper
 import kotlin.math.abs
 
@@ -77,6 +77,8 @@ class OrpheonEngine(
     val pkg: OrpheonPackage,
     private val settingsStore: OrpheonSettingsStore,
     val lookupOnly: Boolean = false,
+    /** True for the copies of the script that run one lane of `myspoti.sources.race`. */
+    private val raceLane: Boolean = false,
 ) : Closeable {
 
     /** State every instance of one extension shares: its storage and its recent HTTP requests. */
@@ -99,6 +101,7 @@ class OrpheonEngine(
 
     private val appContext = context.applicationContext
     private val lastCallFailure = ThreadLocal<Int>()
+    private val lastCallNetworkFailures = ThreadLocal<Int>()
     private val taskSeq = AtomicLong(0L)
     private val executor = ThreadPoolExecutor(
         1,
@@ -125,6 +128,18 @@ class OrpheonEngine(
     private var rhinoContext: RhinoContext? = null
     private var rhinoScope: Scriptable? = null
 
+    /** True while the script's top-level code runs for the first time on this instance. */
+    @Volatile
+    private var loadingScript = false
+
+    /** True when the script asked for an `online` event while its top-level code ran. */
+    @Volatile
+    private var onlineRequestedDuringLoad = false
+
+    /** True once a storage write from a lookup instance's start-up code was left out. */
+    @Volatile
+    private var loggedLoadWriteSkip = false
+
     @Volatile
     private var loadError: String? = null
 
@@ -138,6 +153,13 @@ class OrpheonEngine(
     private val activeCallHttp = AtomicReference<okhttp3.Call?>(null)
 
     /**
+     * Counts the script's HTTP requests that ended without an answer (a timeout, a refused or
+     * reset connection, an unknown host) during the hook call that is running. Only one hook call
+     * runs at a time, so requests made through `http.all` on the pool threads count for it too.
+     */
+    private val activeCallNetworkFailures = AtomicReference<AtomicInteger?>(null)
+
+    /**
      * Unchecked [Error] thrown inside host HTTP callbacks when a hook call times out or a
      * background prefetch is preempted. Because Mozilla Rhino JavaScript `try/catch` blocks do not
      * catch `java.lang.Error`, throwing this unwinds stalled extension code immediately instead of
@@ -147,6 +169,9 @@ class OrpheonEngine(
 
     /** True when the script registered a hook named [name]. */
     fun hasHook(name: String): Boolean = hooks.containsKey(name)
+
+    /** True when the script listens to [event]. */
+    fun hasListener(event: String): Boolean = listeners[event]?.isNotEmpty() == true
 
     /** The reason the script could not be loaded, or null. */
     fun loadError(): String? = loadError
@@ -197,9 +222,25 @@ class OrpheonEngine(
         timeoutMs: Long,
         priority: Int = PRIORITY_INTERACTIVE,
         trackKey: String? = null,
-    ): Map<String, Any?>? {
+    ): Map<String, Any?>? = hookAnswerMap(callHookValue(name, argument, timeoutMs, priority, trackKey))
+
+    /**
+     * Calls the hook [name] with [argument] and returns the script's answer as Kotlin maps, lists
+     * and primitives, without reading it as a source answer. Block hooks (`home`, `menu`, …)
+     * answer lists, and the `message` hook may answer any value. Null when the script has no such
+     * hook, has no answer, or fails.
+     */
+    fun callHookValue(
+        name: String,
+        argument: Any?,
+        timeoutMs: Long,
+        priority: Int = PRIORITY_INTERACTIVE,
+        trackKey: String? = null,
+    ): Any? {
         lastCallFailure.set(CALL_OK)
+        lastCallNetworkFailures.set(0)
         if (closed) return null
+        val networkFailures = AtomicInteger(0)
         val isPrefetch = priority >= PRIORITY_PREFETCH
         if (!isPrefetch) {
             // Preempt any in-flight background prefetch HTTP request immediately so the single
@@ -211,6 +252,7 @@ class OrpheonEngine(
         val future = submitPriority(priority) {
             if (callCancelled.get()) return@submitPriority null
             activeCallCancelled.set(callCancelled)
+            activeCallNetworkFailures.set(networkFailures)
             if (isPrefetch) {
                 cancelPrefetch.set(false)
                 activePrefetchKey.set(trackKey)
@@ -226,6 +268,7 @@ class OrpheonEngine(
                 null
             } finally {
                 activeCallCancelled.compareAndSet(callCancelled, null)
+                activeCallNetworkFailures.compareAndSet(networkFailures, null)
                 activeCallHttp.set(null)
                 if (isPrefetch) {
                     runningPrefetch.set(false)
@@ -235,8 +278,7 @@ class OrpheonEngine(
             }
         }
         return try {
-            @Suppress("UNCHECKED_CAST")
-            future.get(timeoutMs, TimeUnit.MILLISECONDS) as? Map<String, Any?>
+            future.get(timeoutMs, TimeUnit.MILLISECONDS)
         } catch (_: TimeoutException) {
             callCancelled.set(true)
             if (activeCallCancelled.get() === callCancelled) {
@@ -258,6 +300,8 @@ class OrpheonEngine(
                 debug(ExtensionDebug.Level.ERROR, "$name failed: ${error.cause?.message ?: error.message}")
             }
             null
+        } finally {
+            lastCallNetworkFailures.set(networkFailures.get())
         }
     }
 
@@ -269,9 +313,20 @@ class OrpheonEngine(
      */
     fun lastCallFailure(): Int = lastCallFailure.get() ?: CALL_OK
 
+    /**
+     * How many of the script's HTTP requests ended without an answer during the most recent
+     * [callHook] made on the calling thread. When a script reports that it found nothing after one
+     * of its servers did not answer, the empty answer may only mean that server was slow, so
+     * providers do not take it as proof that the song is missing.
+     */
+    fun lastCallNetworkFailures(): Int = lastCallNetworkFailures.get() ?: 0
+
     /** Delivers an event to the script's listeners without waiting for the answer. */
     fun emit(event: String, argument: Map<String, Any?>) {
         if (closed) return
+        // A lookup instance runs the same script for background lookups only. Events that start
+        // sign-in, verification or settings work go to the main instance, which owns that state.
+        if (lookupOnly) return
         val registered = listeners[event] ?: return
         if (registered.isEmpty()) return
         runCatching {
@@ -279,16 +334,48 @@ class OrpheonEngine(
                 val context = ensureLoaded() ?: return@submitPriority
                 val scope = rhinoScope ?: return@submitPriority
                 val jsArgument = toJs(argument, context, scope)
-                for (listener in registered) {
-                    runCatching { listener.call(context, scope, scope, arrayOf(jsArgument)) }
-                        .onFailure { Log.w(TAG, "${pkg.manifest.id}: $event listener failed: ${it.message}") }
+                // Each event has the Orpheon time limit for its kind. When it runs out, the
+                // listener is stopped at its next network request, sleep or storage call, so the
+                // extension's hooks do not wait behind it for longer than that.
+                val stop = AtomicBoolean(false)
+                activeCallCancelled.set(stop)
+                val budgetMs = eventBudgetMs(event)
+                val watchdog = eventWatchdog.schedule({
+                    stop.set(true)
+                    if (activeCallCancelled.get() === stop) activeCallHttp.getAndSet(null)?.cancel()
+                }, budgetMs, TimeUnit.MILLISECONDS)
+                try {
+                    for (listener in registered) {
+                        if (stop.get()) break
+                        runCatching { listener.call(context, scope, scope, arrayOf(jsArgument)) }
+                            .onFailure { error ->
+                                if (error is HookAbortedError || stop.get()) {
+                                    Log.w(TAG, "${pkg.manifest.id}: $event listener stopped after ${budgetMs}ms")
+                                    debug(ExtensionDebug.Level.WARN, "$event listener stopped after ${budgetMs}ms")
+                                } else {
+                                    Log.w(TAG, "${pkg.manifest.id}: $event listener failed: ${error.message}")
+                                }
+                            }
+                    }
+                } finally {
+                    watchdog.cancel(false)
+                    activeCallCancelled.compareAndSet(stop, null)
+                    activeCallHttp.set(null)
                 }
             }
         }
     }
 
+    /** The Orpheon time limit for one delivery of [event]. */
+    private fun eventBudgetMs(event: String): Long = when (event) {
+        "setting", "online" -> 30_000L
+        "auth" -> 10_000L
+        else -> 3_000L
+    }
+
     /** Tells the script that a button setting was pressed. */
     fun fireSetting(key: String) {
+        OrpheonAuthHost.noteListenerAction(pkg.manifest.id)
         emit("setting", mapOf("key" to key, "pressed" to true))
     }
 
@@ -326,21 +413,51 @@ class OrpheonEngine(
     private fun ensureLoaded(): RhinoContext? {
         rhinoContext?.let { return it }
         if (loadError != null) return null
-        val context = RhinoContext.enter()
+        val context = try {
+            RhinoContext.enter()
+        } catch (error: Throwable) {
+            // The JavaScript engine itself could not start, for example because a Rhino class it
+            // loads by name is missing from the build. The error is kept so later calls report it
+            // at once instead of starting the engine again.
+            loadError = (error.cause ?: error).message ?: error.javaClass.simpleName
+            Log.e(TAG, "${pkg.manifest.id}: the JavaScript engine could not start: $loadError", error)
+            debug(ExtensionDebug.Level.ERROR, "The JavaScript engine could not start: $loadError")
+            return null
+        }
         return try {
             context.setOptimizationLevel(-1)
             context.languageVersion = RhinoContext.VERSION_ES6
+            // Strings, numbers and booleans returned by host methods (storage, settings, util,
+            // locale) reach the script as JavaScript values, as in the Orpheon API. Rhino would
+            // otherwise wrap them as Java objects, so `typeof` reports "object", `=== true` and
+            // `=== 'text'` are false, and string methods such as `slice` are missing.
+            context.wrapFactory = WrapFactory().apply { isJavaPrimitiveWrap = false }
             val scope = context.initStandardObjects()
             val host = Host(context, scope)
             ScriptableObject.putProperty(scope, "myspoti", RhinoContext.javaToJS(host, scope))
             ScriptableObject.putProperty(scope, "console", consoleObject(context, scope))
             val source = File(pkg.directory, pkg.manifest.main).readText()
-            context.evaluateString(scope, source, pkg.manifest.main, 1, null)
+            onlineRequestedDuringLoad = false
+            loadingScript = true
+            try {
+                context.evaluateString(scope, source, pkg.manifest.main, 1, null)
+            } finally {
+                loadingScript = false
+            }
             rhinoContext = context
             rhinoScope = scope
-            Log.i(TAG, "loaded ${pkg.manifest.id} ${pkg.manifest.version} with hooks ${hooks.keys}")
+            Log.i(
+                TAG,
+                "loaded ${pkg.manifest.id} ${pkg.manifest.version} with hooks ${hooks.keys}" +
+                    if (lookupOnly) " (lookup instance)" else "",
+            )
             debug(ExtensionDebug.Level.INFO, "Loaded script ${pkg.manifest.version} with hooks ${hooks.keys}")
-            if (listeners["online"]?.isNotEmpty() == true && isDeviceOnline()) {
+            // The main instance tells the script that the network is available once, unless the
+            // script already asked for that event while it loaded. Lookup instances only answer
+            // lookups and receive no events.
+            if (!lookupOnly && !onlineRequestedDuringLoad &&
+                listeners["online"]?.isNotEmpty() == true && isDeviceOnline()
+            ) {
                 emit("online", emptyMap())
             }
             context
@@ -355,6 +472,12 @@ class OrpheonEngine(
 
     override fun close() {
         closed = true
+        synchronized(raceEngines) {
+            raceEngines.forEachIndexed { index, engine ->
+                runCatching { engine?.close() }
+                raceEngines[index] = null
+            }
+        }
         runCatching {
             submitPriority(PRIORITY_INTERACTIVE) { runCatching { RhinoContext.exit() } }
         }
@@ -400,13 +523,12 @@ class OrpheonEngine(
     ) {
         val apiVersion: Int get() = 1
 
-        val locale: String get() = Locale.getDefault().toLanguageTag()
+        val locale: String
+            get() = runCatching { com.music.spotui.stream.Lang.tag() }.getOrNull()
+                ?.takeIf { it.isNotBlank() } ?: Locale.getDefault().toLanguageTag()
 
         val features: Scriptable
-            get() = context.newArray(
-                scope,
-                arrayOf<Any?>("http.all", "status", "audio.expires", "audio.quality", "util.sleep"),
-            )
+            get() = context.newArray(scope, hostFeatures(appContext).toTypedArray<Any?>())
 
         val extension: Scriptable
             get() = context.newObject(scope).also { objectValue ->
@@ -433,7 +555,7 @@ class OrpheonEngine(
                 throw RhinoContext.reportRuntimeError("on(\"$event\") needs a function")
             }
             val action = when (event) {
-                "track", "playback" -> "playback.events"
+                "track", "playback", "queue" -> "playback.events"
                 "setting" -> "settings.page"
                 "online" -> "network"
                 "auth" -> "webview.auth"
@@ -448,8 +570,15 @@ class OrpheonEngine(
         fun notify(message: Any?) {
             val text = jsToKotlin(message)?.toString().orEmpty().take(200)
             if (text.isBlank()) return
-            Handler(Looper.getMainLooper()).post {
-                Toast.makeText(appContext, text, Toast.LENGTH_SHORT).show()
+            if (!OrpheonNotices.shared.allow(pkg.manifest.id, text)) {
+                debug(ExtensionDebug.Level.DEBUG, "notice not shown again yet: $text")
+                return
+            }
+            // Extensions write notices in their own language; they are shown in the app's language,
+            // and only while the listener has this extension's page open or just left it. Other
+            // notices go to the extension's debug journal (ExtensionAttention).
+            com.music.spotui.extensions.ExtensionAttention.offer("orpheon.${pkg.manifest.id}", text) {
+                com.music.spotui.update.NoticeTranslator.show(appContext, text)
             }
         }
 
@@ -483,11 +612,14 @@ class OrpheonEngine(
 
         fun getUi(): Ui = Ui()
 
-        /** Spotify account access is not exposed to Orpheon extensions in Spotishit. */
-        fun getSpotify(): UnsupportedSpotify = UnsupportedSpotify()
+        /** `myspoti.spotify.<area>.<method>(...)`, built from [OrpheonSpotify.METHODS]. */
+        fun getSpotify(): Scriptable = spotifyObject(context, scope)
 
-        /** The extension's own web page is not hosted; calls are harmless no-ops. */
-        fun getPage(): NoOpPage = NoOpPage()
+        /** `myspoti.sources.race(hook, query, lanes)`. */
+        fun getSources(): Sources = Sources()
+
+        /** `myspoti.page.post(data)`: sends to the extension's page while it is open. */
+        fun getPage(): Page = Page()
 
         /** Opens an isolated WebView sign-in/verification sheet when `webview.auth` is declared. */
         fun getAuth(): Auth = Auth()
@@ -534,9 +666,10 @@ class OrpheonEngine(
                     }
                 })
             }.map { future -> future.get(25, TimeUnit.SECONDS) }
+            // Rhino accepts only an Object[] here; an array typed Scriptable[] is refused.
             return context.newArray(
                 scope,
-                answers.map { raw ->
+                answers.map<RawResponse, Any?> { raw ->
                     if (raw.error != null) {
                         context.newObject(scope).also { errObj ->
                             ScriptableObject.putProperty(errObj, "error", raw.error)
@@ -616,6 +749,7 @@ class OrpheonEngine(
             call.cancel()
             throw HookAbortedError()
         }
+        val startedAt = System.currentTimeMillis()
         return try {
             call.execute().use { response ->
                 val stream = response.body?.byteStream()
@@ -634,8 +768,12 @@ class OrpheonEngine(
                         output.write(buffer, 0, read)
                     }
                 }
-                val responseHeaders = response.headers.names().associateWith { response.header(it).orEmpty() }
-                Log.d(TAG, "${pkg.manifest.id}: http $method $url -> ${response.code} (${output.size()}B)")
+                val responseHeaders = responseHeaderMap(response.headers)
+                Log.d(
+                    TAG,
+                    "${pkg.manifest.id}: http $method $url -> ${response.code} (${output.size()}B, " +
+                        "${System.currentTimeMillis() - startedAt}ms)",
+                )
                 RawResponse(response.code, responseHeaders, output.toString(Charsets.UTF_8.name()))
             }
         } catch (aborted: HookAbortedError) {
@@ -644,7 +782,12 @@ class OrpheonEngine(
             if (callCancelFlag?.get() == true || (isPrefetchCall && cancelPrefetch.get())) {
                 throw HookAbortedError()
             }
-            Log.w(TAG, "${pkg.manifest.id}: http $method $url failed: ${error.message ?: error.javaClass.simpleName}")
+            if (error is java.io.IOException) activeCallNetworkFailures.get()?.incrementAndGet()
+            Log.w(
+                TAG,
+                "${pkg.manifest.id}: http $method $url failed after ${System.currentTimeMillis() - startedAt}ms: " +
+                    (error.message ?: error.javaClass.simpleName),
+            )
             throw RhinoContext.reportRuntimeError("http: ${error.message ?: error.javaClass.simpleName}")
         } finally {
             activeCallHttp.compareAndSet(call, null)
@@ -756,6 +899,7 @@ class OrpheonEngine(
         }
 
         fun set(key: String, value: Any?) {
+            if (skipStartupWrite(key)) return
             val converted = jsToKotlin(value)
             synchronized(shared.storageLock) {
                 val values = loadStorage()
@@ -769,12 +913,28 @@ class OrpheonEngine(
         }
 
         fun remove(key: String) {
+            if (skipStartupWrite(key)) return
             synchronized(shared.storageLock) {
                 val values = loadStorage()
                 values.remove(key)
                 saveStorage(values)
             }
         }
+    }
+
+    /**
+     * True when a storage write comes from a lookup instance's top-level script code. That code
+     * runs again each time a lookup instance starts, and many scripts reset start-up state there
+     * (for example a pending verification). The main instance owns that state, so the write is
+     * left out; reads still see the shared values. Writes made later during lookups are kept.
+     */
+    private fun skipStartupWrite(key: String): Boolean {
+        if (!lookupOnly || !loadingScript) return false
+        if (!loggedLoadWriteSkip) {
+            loggedLoadWriteSkip = true
+            Log.d(TAG, "${pkg.manifest.id}: lookup instance left out start-up storage writes (first: $key)")
+        }
+        return true
     }
 
     /** Must be called while holding [SharedState.storageLock]. */
@@ -803,6 +963,26 @@ class OrpheonEngine(
     /** `myspoti.player`. */
     inner class Player {
         fun current(): Any? = currentTrack()?.let { toJs(it, rhinoContext, rhinoScope) }
+
+        fun play(): Boolean = control("play", -1L)
+
+        fun pause(): Boolean = control("pause", -1L)
+
+        fun next(): Boolean = control("next", -1L)
+
+        fun previous(): Boolean = control("previous", -1L)
+
+        fun seek(positionMs: Any?): Boolean =
+            control("seek", (jsToKotlin(positionMs) as? Number)?.toLong() ?: throw RhinoContext.reportRuntimeError("player.seek needs a position in ms"))
+
+        private fun control(command: String, positionMs: Long): Boolean {
+            if (!pkg.manifest.hasAction("playback.control")) {
+                throw RhinoContext.reportRuntimeError("player.$command needs the playback.control action in the manifest")
+            }
+            if (lookupOnly) return false
+            Log.i(TAG, "${pkg.manifest.id}: player.$command")
+            return OrpheonPlayer.control(appContext, command, positionMs)
+        }
     }
 
     /** `myspoti.util`. */
@@ -847,9 +1027,48 @@ class OrpheonEngine(
             if (!pkg.manifest.hasAction("network")) {
                 throw RhinoContext.reportRuntimeError("work.whenOnline needs the network action in the manifest")
             }
+            if (lookupOnly) return
+            if (loadingScript) onlineRequestedDuringLoad = true
             if (isDeviceOnline()) {
                 emit("online", emptyMap())
+            } else {
+                // Asked while offline: the event is delivered once when a network with internet
+                // access becomes available, as the Orpheon API describes.
+                OnlineWaiters.add(appContext, this@OrpheonEngine)
             }
+        }
+    }
+
+    /**
+     * Engines that asked for an `online` event while the phone had no network. One default
+     * network callback is registered while any engine waits; each waiting engine gets one event.
+     */
+    private object OnlineWaiters {
+        private val waiting = java.util.Collections.newSetFromMap(
+            java.util.concurrent.ConcurrentHashMap<OrpheonEngine, Boolean>(),
+        )
+        private var callback: ConnectivityManager.NetworkCallback? = null
+
+        @Synchronized
+        fun add(context: Context, engine: OrpheonEngine) {
+            waiting.add(engine)
+            if (callback != null) return
+            val manager = context.getSystemService(ConnectivityManager::class.java) ?: return
+            val next = object : ConnectivityManager.NetworkCallback() {
+                override fun onCapabilitiesChanged(network: android.net.Network, caps: NetworkCapabilities) {
+                    if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) deliver(manager)
+                }
+            }
+            if (runCatching { manager.registerDefaultNetworkCallback(next) }.isSuccess) callback = next
+        }
+
+        @Synchronized
+        private fun deliver(manager: ConnectivityManager) {
+            val engines = waiting.toList()
+            waiting.clear()
+            callback?.let { runCatching { manager.unregisterNetworkCallback(it) } }
+            callback = null
+            engines.filterNot { it.closed }.forEach { it.emit("online", emptyMap()) }
         }
     }
 
@@ -866,6 +1085,11 @@ class OrpheonEngine(
             if (!pkg.manifest.hasAction("webview.auth")) {
                 Log.w(TAG, "${pkg.manifest.id}: auth.open denied (no webview.auth action)")
                 throw RhinoContext.reportRuntimeError("auth.open needs the webview.auth action in the manifest")
+            }
+            if (lookupOnly) {
+                // Sign-in results are delivered to the main instance only, so a page opened here
+                // could never complete.
+                throw RhinoContext.reportRuntimeError("auth.open is not available during background lookups")
             }
             val map = optionMap(options)
             val url = (map["url"] as? String)?.trim().orEmpty()
@@ -889,80 +1113,217 @@ class OrpheonEngine(
                 Log.w(TAG, "${pkg.manifest.id}: auth.open bad callback scheme: $callback")
                 throw RhinoContext.reportRuntimeError("auth.open: callback scheme not allowed")
             }
+            val hidden = map["hidden"] == true
+            if (OrpheonAuthHost.busy()) {
+                throw RhinoContext.reportRuntimeError("auth.open: another sign-in page is open")
+            }
             val requestId = java.util.UUID.randomUUID().toString()
-            Log.i(TAG, "${pkg.manifest.id}: auth.open launching WebView id=$requestId url=$url")
+            Log.i(TAG, "${pkg.manifest.id}: auth.open id=$requestId hidden=$hidden url=$url")
+            val request = OrpheonAuthHost.Request(
+                extensionId = pkg.manifest.id,
+                extensionName = pkg.manifest.name,
+                requestId = requestId,
+                url = url,
+                callback = callback,
+                hidden = hidden,
+                askFirst = hidden,
+            )
             Handler(Looper.getMainLooper()).post {
-                runCatching {
-                    OrpheonAuthActivity.launch(
-                        context = appContext,
-                        extensionId = pkg.manifest.id,
-                        extensionName = pkg.manifest.name,
-                        requestId = requestId,
-                        url = url,
-                        callback = callback,
-                    )
-                }.onFailure { error ->
-                    Log.w(TAG, "${pkg.manifest.id}: auth.open launch failed: ${error.message}")
-                    emit("auth", mapOf("id" to requestId, "error" to (error.message ?: "could not open auth page")))
+                if (closed) return@post
+                if (!OrpheonAuthHost.open(appContext, request)) {
+                    emit("auth", mapOf("id" to requestId, "error" to "closed"))
                 }
             }
             return requestId
         }
     }
 
-    /** Safe no-op for `myspoti.page` so extensions calling `page.post` do not fail. */
-    inner class NoOpPage {
-        fun open() {}
-        fun open(options: Any?) {}
-        fun post() {}
-        fun post(data: Any?) {}
-        fun close() {}
+
+    /** `myspoti.page`: talks to the extension's own page ([OrpheonPages]). */
+    inner class Page {
+        fun post(data: Any?): Boolean {
+            if (!pkg.manifest.hasAction("webview.page")) {
+                throw RhinoContext.reportRuntimeError("page.post needs the webview.page action in the manifest")
+            }
+            if (lookupOnly) return false
+            return OrpheonPages.post(pkg.manifest.id, jsToKotlin(data))
+        }
+
+        fun post(): Boolean = post(null)
     }
 
-    /** `myspoti.ui`; the host redraws on its own, so a refresh request has nothing to do. */
+    /** `myspoti.ui.refresh(surface)`: asks Spotishit to ask the extension's blocks again. */
     inner class Ui {
         fun refresh(surface: Any?) {
-            // No host-owned block surfaces are shown for Orpheon extensions.
+            val name = jsToKotlin(surface)?.toString().orEmpty()
+            if (name !in REFRESHABLE) {
+                throw RhinoContext.reportRuntimeError("ui.refresh: one of ${REFRESHABLE.joinToString()}")
+            }
+            if (lookupOnly) return
+            OrpheonSurfaces.refresh(name)
         }
     }
 
-    /** A `myspoti` surface Spotishit does not provide to Orpheon extensions. */
-    inner class UnsupportedFeature(private val action: String) {
-        fun open(): Nothing = unsupported()
-
-        fun open(options: Any?): Nothing = unsupported()
-
-        fun post(): Nothing = unsupported()
-
-        fun post(data: Any?): Nothing = unsupported()
-
-        fun close(): Nothing = unsupported()
-
-        private fun unsupported(): Nothing = throw RhinoContext.reportRuntimeError(
-            "$action is not available to Orpheon extensions in Spotishit",
+    /** `myspoti.sources`: independent lanes of the same script, raced for one answer. */
+    inner class Sources {
+        fun race(hook: Any?, query: Any?, lanes: Any?): Any? = sourceRace(
+            jsToKotlin(hook)?.toString().orEmpty(),
+            jsToKotlin(query),
+            jsToKotlin(lanes),
         )
     }
 
-    /** `myspoti.spotify`: the account API is not exposed to Orpheon extensions. */
-    inner class UnsupportedSpotify {
-        private fun unsupported(): Nothing = throw RhinoContext.reportRuntimeError(
-            "Spotify access is not available to Orpheon extensions in Spotishit",
-        )
+    /** The copies of the script that run the lanes of [sourceRace], made on first use. */
+    private val raceEngines = arrayOfNulls<OrpheonEngine>(MAX_RACE_LANES)
+    private val raceExecutor by lazy {
+        Executors.newCachedThreadPool { runnable ->
+            Thread(runnable, "orpheon-race-${pkg.manifest.id}").apply { isDaemon = true }
+        }
+    }
+    private val spotifyCallTimes = ArrayDeque<Long>()
 
-        fun getSearch(): Nothing = unsupported()
-        fun getLibrary(): Nothing = unsupported()
-        fun getPlayer(): Nothing = unsupported()
-        fun getPlaylists(): Nothing = unsupported()
-        fun getDevices(): Nothing = unsupported()
-        fun getRaw(): Nothing = unsupported()
-        fun getUsers(): Nothing = unsupported()
-        fun getPodcasts(): Nothing = unsupported()
-        fun getExtras(): Nothing = unsupported()
-        fun media(): Nothing = unsupported()
-        fun media(uri: Any?): Nothing = unsupported()
+    /**
+     * Runs [hook] in up to four independent copies of the script at once, each with
+     * `query.source` set to its lane name, and returns the first answer that is not empty. The
+     * copies share nothing with this instance's script scope, start no sign-in and receive no
+     * events, and cannot race in turn. Waits at most [RACE_TIMEOUT_MS], and stops when the call
+     * that asked is cancelled.
+     */
+    private fun sourceRace(hook: String, query: Any?, lanes: Any?): Any? {
+        if (raceLane) throw RhinoContext.reportRuntimeError("sources.race: not inside a race lane")
+        if (hook !in RACE_HOOKS) throw RhinoContext.reportRuntimeError("sources.race: hook must be one of ${RACE_HOOKS.joinToString()}")
+        val action = pkg.manifest.actionForHook(hook)
+        if (action != null && !pkg.manifest.hasAction(action)) {
+            throw RhinoContext.reportRuntimeError("sources.race: $hook needs the $action action")
+        }
+        val names = (lanes as? List<*>)?.map { it?.toString().orEmpty() }?.distinct()
+            ?: throw RhinoContext.reportRuntimeError("sources.race: lanes must be an array")
+        if (names.isEmpty() || names.size > MAX_RACE_LANES || names.any { !LANE_NAME.matches(it) }) {
+            throw RhinoContext.reportRuntimeError("sources.race: one to four named lanes")
+        }
+        val input = (query as? Map<*, *>)?.entries?.associate { it.key.toString() to it.value }
+            ?: throw RhinoContext.reportRuntimeError("sources.race: query must be an object")
+        val cancelled = activeCallCancelled.get()
+        val deadline = android.os.SystemClock.elapsedRealtime() + RACE_TIMEOUT_MS
+        val completion = java.util.concurrent.ExecutorCompletionService<Any?>(raceExecutor)
+        val futures = names.mapIndexed { index, lane ->
+            val engine = synchronized(raceEngines) {
+                raceEngines[index] ?: OrpheonEngine(appContext, pkg, settingsStore, lookupOnly = true, raceLane = true)
+                    .also { raceEngines[index] = it }
+            }
+            completion.submit {
+                val left = (deadline - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(1L)
+                engine.callHookValue(hook, input + ("source" to lane), left, PRIORITY_INTERACTIVE)
+            }
+        }
+        try {
+            var pending = futures.size
+            while (pending > 0) {
+                if (cancelled?.get() == true || closed) throw HookAbortedError()
+                val left = deadline - android.os.SystemClock.elapsedRealtime()
+                if (left <= 0) break
+                val done = completion.poll(left.coerceAtMost(RACE_POLL_MS), TimeUnit.MILLISECONDS) ?: continue
+                pending--
+                val answer = runCatching { done.get() }.getOrNull()
+                if (raceAnswerUsable(answer)) {
+                    Log.i(TAG, "${pkg.manifest.id}: sources.race answered by lane ${names[futures.indexOf(done)]}")
+                    return toJs(answer, rhinoContext, rhinoScope)
+                }
+            }
+            return null
+        } finally {
+            futures.forEach { it.cancel(true) }
+        }
+    }
+
+    private fun raceAnswerUsable(answer: Any?): Boolean = when (answer) {
+        null -> false
+        is List<*> -> answer.isNotEmpty()
+        is Map<*, *> -> answer.isNotEmpty() && !(answer.containsKey("outcome") && !answer.containsKey("url") && !answer.containsKey("manifest"))
+        is String -> answer.isNotBlank()
+        else -> true
+    }
+
+    /** `myspoti.spotify`: one object per area, one function per method of [OrpheonSpotify.METHODS]. */
+    private fun spotifyObject(context: RhinoContext, scope: Scriptable): Scriptable {
+        val root = context.newObject(scope)
+        for (area in OrpheonSpotify.AREAS) {
+            val areaObject = context.newObject(scope)
+            for (method in OrpheonSpotify.METHODS.filter { it.area == area }) {
+                ScriptableObject.putProperty(areaObject, method.name, object : BaseFunction(scope, scope) {
+                    override fun call(cx: RhinoContext, scope: Scriptable, thisObj: Scriptable, args: Array<out Any?>): Any? =
+                        spotifyCall(area, method.name, args.map { jsToKotlin(it) }, cx, scope)
+                })
+            }
+            if (area == "player") {
+                ScriptableObject.putProperty(areaObject, "media", object : BaseFunction(scope, scope) {
+                    override fun call(cx: RhinoContext, scope: Scriptable, thisObj: Scriptable, args: Array<out Any?>): Any? = null
+                })
+            }
+            ScriptableObject.putProperty(root, area, areaObject)
+        }
+        ScriptableObject.putProperty(root, "media", object : BaseFunction(scope, scope) {
+            override fun call(cx: RhinoContext, scope: Scriptable, thisObj: Scriptable, args: Array<out Any?>): Any? = null
+        })
+        return root
+    }
+
+    private fun spotifyCall(area: String, method: String, args: List<Any?>, cx: RhinoContext, scope: Scriptable): Any? {
+        val name = "spotify.$area.$method"
+        val right = OrpheonSpotify.rightFor(area, method) ?: throw RhinoContext.reportRuntimeError("$name: no such method")
+        if (!hasSpotifyRight(right)) {
+            throw RhinoContext.reportRuntimeError("$name: $right is not in this extension's manifest (actions)")
+        }
+        synchronized(spotifyCallTimes) {
+            val now = android.os.SystemClock.elapsedRealtime()
+            while (spotifyCallTimes.isNotEmpty() && now - spotifyCallTimes.first() > 60_000L) spotifyCallTimes.removeFirst()
+            if (spotifyCallTimes.size >= SPOTIFY_PER_MINUTE) {
+                throw RhinoContext.reportRuntimeError("$name: more than $SPOTIFY_PER_MINUTE spotify calls in a minute")
+            }
+            spotifyCallTimes.addLast(now)
+        }
+        val result = try {
+            OrpheonSpotify.call(appContext, area, method, args)
+        } catch (error: HookAbortedError) {
+            throw error
+        } catch (error: Throwable) {
+            val message = (error.cause ?: error).message ?: error.javaClass.simpleName
+            debug(ExtensionDebug.Level.WARN, "$name failed: $message")
+            throw RhinoContext.reportRuntimeError("$name: $message")
+        }
+        return toJs(result, cx, scope)
+    }
+
+    /** Whether the manifest grants [right], also under its older `streaming service.` spelling. */
+    private fun hasSpotifyRight(right: String): Boolean {
+        if (pkg.manifest.hasAction(right)) return true
+        // The Orpheon documentation spells the Spotify actions both ways.
+        if (right.startsWith("spotify.") && pkg.manifest.hasAction("streaming service." + right.removePrefix("spotify."))) return true
+        // Reading what plays is part of playback.events and library.read alike.
+        if (right == "playback.events" && pkg.manifest.hasAction("library.read")) return true
+        return false
     }
 
     companion object {
+        private const val MAX_RACE_LANES = 4
+        private const val RACE_TIMEOUT_MS = 13_000L
+        private const val RACE_POLL_MS = 100L
+        private const val SPOTIFY_PER_MINUTE = 60
+        private val LANE_NAME = Regex("[a-zA-Z0-9_-]{1,40}")
+        private val RACE_HOOKS = setOf("audio-source", "download-source", "lyrics")
+        private val REFRESHABLE = setOf("home", "search", "menu", "player", "trackinfo")
+
+        /**
+         * The `myspoti.features` list: what this host supports beyond the base API. `sources.race`
+         * is offered only on phones that are not low-end, because each lane is a further copy of
+         * the script in memory.
+         */
+        fun hostFeatures(context: Context): List<String> = buildList {
+            addAll(listOf("audio.expires", "audio.quality", "audio.source", "audio.ahead", "http.all", "status", "results"))
+            if (!com.music.spotui.cache.BackgroundBudget.lowEndDevice(context)) add("sources.race")
+            addAll(listOf("settings.section", "util.sleep", "lyrics.romanize"))
+        }
+
         const val PRIORITY_INTERACTIVE = 0
         const val PRIORITY_EVENT = 1
         const val PRIORITY_PREFETCH = 2
@@ -982,8 +1343,15 @@ class OrpheonEngine(
         private val FORBIDDEN_HEADERS = setOf("host", "content-length", "connection", "cookie", "transfer-encoding")
         private val ALLOWED_METHODS = setOf("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD")
 
+        /** Ends events that run past their time limit; one daemon thread for every extension. */
+        private val eventWatchdog: java.util.concurrent.ScheduledExecutorService by lazy {
+            Executors.newSingleThreadScheduledExecutor { runnable ->
+                Thread(runnable, "orpheon-event-watchdog").apply { isDaemon = true }
+            }
+        }
+
         /** Shared base OkHttp client so Orpheon HTTP calls, probes and downloads reuse one pool. */
-        internal val sharedHttpClient: OkHttpClient by lazy { OkHttpClient() }
+        internal val sharedHttpClient: OkHttpClient by lazy { com.music.spotui.net.SharedHttp.base }
 
         /** Bounded daemon pool reused across `http.all` batches so threads are not created per call. */
         private val parallelHttpPool: ThreadPoolExecutor by lazy {
@@ -1001,6 +1369,20 @@ class OrpheonEngine(
 }
 
 /** Converts a Kotlin value into a JavaScript value for the extension's scope. */
+/**
+ * Response headers as Orpheon extensions read them: lower-case names, with repeated values of one
+ * name joined by ", ".
+ */
+internal fun responseHeaderMap(headers: okhttp3.Headers): Map<String, String> {
+    val map = LinkedHashMap<String, String>()
+    for (index in 0 until headers.size) {
+        val name = headers.name(index).lowercase(java.util.Locale.ROOT)
+        val value = headers.value(index)
+        map[name] = map[name]?.let { "$it, $value" } ?: value
+    }
+    return map
+}
+
 internal fun toJs(value: Any?, context: RhinoContext?, scope: Scriptable?): Any? {
     if (context == null || scope == null) return value
     return when (value) {
@@ -1034,6 +1416,17 @@ internal fun jsToKotlin(value: Any?): Any? = when (value) {
     is Double -> if (value.isFinite() && value % 1.0 == 0.0 && abs(value) < 9.0e15) value.toLong() else value
     is Float -> value.toDouble()
     else -> value
+}
+
+/**
+ * Turns a hook's answer into the map the providers read. Myspoti scripts answer
+ * `download-source` with an array of files; that array is returned under `files`, which is the
+ * key the download path reads. Other answers that are not objects count as no answer.
+ */
+internal fun hookAnswerMap(answer: Any?): Map<String, Any?>? = when (answer) {
+    is Map<*, *> -> answer.entries.associate { it.key.toString() to it.value }
+    is List<*> -> if (answer.isEmpty()) null else mapOf("files" to answer)
+    else -> null
 }
 
 /** Converts parsed JSON into JavaScript values. */

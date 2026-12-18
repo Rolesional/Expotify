@@ -108,6 +108,18 @@ public final class TtmlLyrics {
         }
         Element body = first(root, "body");
         if (body == null) throw new IOException("This TTML has no lyrics body");
+        // Apple-style files keep translations in the head, keyed by each paragraph's key.
+        java.util.Map<String, String> headTranslations = new java.util.HashMap<>();
+        String translationLang = "";
+        for (Element block : descendants(root, "translation")) {
+            if (isInside(block, body)) continue;
+            for (Element entry : descendants(block, "text")) {
+                String target = attr(entry, "for");
+                String value = plainText(entry).trim();
+                if (!target.isEmpty() && !value.isEmpty()) headTranslations.put(target, value);
+            }
+            if (!headTranslations.isEmpty()) { translationLang = attr(block, "lang"); break; }
+        }
         long declared = time(attr(body, "dur"));
         String timing = attr(root, "timing").toLowerCase(Locale.ROOT);
         JSONArray lines = new JSONArray();
@@ -128,6 +140,10 @@ public final class TtmlLyrics {
             int index = people.indexOf(agent);
             boolean opposite = !agent.isEmpty() && !groups.contains(agent) && index > 0 && index % 2 == 1;
             JSONObject line = lead.json(start, Math.max(start, end)).put("opposite", opposite);
+            String translation = lead.translation.toString().trim();
+            if (translation.isEmpty()) translation = headTranslations.getOrDefault(attr(p, "key"), "");
+            if (!translation.isEmpty()) line.put("translation", translation);
+            if (translationLang.isEmpty() && !lead.translationLang.isEmpty()) translationLang = lead.translationLang;
             JSONArray background = new JSONArray();
             for (Group group : backgrounds) {
                 if (group.text.toString().trim().isEmpty()) continue;
@@ -152,12 +168,16 @@ public final class TtmlLyrics {
             }
         }
         JSONObject data = new JSONObject().put("mode", mode).put("source", "Your TTML").put("provider", "ttml").put("lines", lines);
+        if (!translationLang.isEmpty()) data.put("translationLang", translationLang);
         return new Parsed(data, ids, declared, mode.equals("Static") ? 0 : lastEnd, lines.length());
     }
 
     private static final class Group {
         final StringBuilder text = new StringBuilder();
         final JSONArray words = new JSONArray();
+        /** The translation of this line carried by the file, if any. */
+        final StringBuilder translation = new StringBuilder();
+        String translationLang = "";
         boolean space;
 
         void plain(String value) throws Exception {
@@ -191,7 +211,15 @@ public final class TtmlLyrics {
             if (node.getNodeType() != Node.ELEMENT_NODE) continue;
             Element element = (Element) node;
             String role = attr(element, "role").toLowerCase(Locale.ROOT);
-            if (role.startsWith("x-translation") || role.startsWith("x-roman") || role.startsWith("x-transliteration")) continue;
+            if (role.startsWith("x-translation")) {
+                String value = plainText(element).trim();
+                if (!value.isEmpty() && lead.translation.length() == 0) {
+                    lead.translation.append(value);
+                    lead.translationLang = attr(element, "lang");
+                }
+                continue;
+            }
+            if (role.startsWith("x-roman") || role.startsWith("x-transliteration")) continue;
             if (role.equals("x-bg")) {
                 Group group = new Group();
                 collect(element, group, backgrounds);
@@ -202,6 +230,23 @@ public final class TtmlLyrics {
             if (begin >= 0 && !hasElementChildren(element)) lead.word(element.getTextContent(), begin, time(attr(element, "end")));
             else collect(element, lead, backgrounds);
         }
+    }
+
+    /** The text of [element] without its backing-vocal spans. */
+    private static String plainText(Element element) {
+        StringBuilder out = new StringBuilder();
+        NodeList children = element.getChildNodes();
+        for (int i = 0; i < children.getLength(); i++) {
+            Node node = children.item(i);
+            if (node.getNodeType() == Node.TEXT_NODE || node.getNodeType() == Node.CDATA_SECTION_NODE) out.append(node.getNodeValue());
+            else if (node instanceof Element && !"x-bg".equalsIgnoreCase(attr((Element) node, "role"))) out.append(plainText((Element) node));
+        }
+        return out.toString().replaceAll("\\s+", " ");
+    }
+
+    private static boolean isInside(Node node, Node ancestor) {
+        for (Node parent = node.getParentNode(); parent != null; parent = parent.getParentNode()) if (parent == ancestor) return true;
+        return false;
     }
 
     private static boolean hasElementChildren(Element element) {
@@ -286,6 +331,7 @@ public final class TtmlLyrics {
         JSONArray lines = new JSONArray();
         if (synced) {
             ordered.sort((a, b) -> Long.compare(a.optLong("start"), b.optLong("start")));
+            ordered = pairTranslations(ordered);
             for (int i = 0; i < ordered.size(); i++) {
                 JSONObject line = ordered.get(i);
                 if (i + 1 < ordered.size()) line.put("end", Math.max(line.optLong("start"), ordered.get(i + 1).optLong("start")));
@@ -296,6 +342,34 @@ public final class TtmlLyrics {
         }
         if (lines.length() == 0) return null;
         return new JSONObject().put("mode", synced ? "Line" : "Static").put("source", source).put("provider", source).put("lines", lines);
+    }
+
+    /**
+     * Bilingual LRC files repeat each timestamp with the translated line right after the
+     * original. When most timestamps come in such pairs, the second line of each pair is kept as
+     * the translation of the first instead of a separate lyric line.
+     */
+    static List<JSONObject> pairTranslations(List<JSONObject> ordered) throws Exception {
+        int pairs = 0, stamps = 0;
+        for (int i = 0; i < ordered.size(); i++) {
+            if (i == 0 || ordered.get(i).optLong("start") != ordered.get(i - 1).optLong("start")) stamps++;
+            else if (i > 0 && (i < 2 || ordered.get(i - 2).optLong("start") != ordered.get(i).optLong("start"))) pairs++;
+        }
+        if (pairs < 3 || pairs * 10 < stamps * 6) return ordered;
+        List<JSONObject> out = new ArrayList<>();
+        for (int i = 0; i < ordered.size(); i++) {
+            JSONObject line = ordered.get(i);
+            if (i + 1 < ordered.size() && ordered.get(i + 1).optLong("start") == line.optLong("start")) {
+                String translation = ordered.get(i + 1).optString("text").trim();
+                if (!translation.isEmpty() && !translation.equals("//")) line.put("translation", translation);
+                out.add(line);
+                i++;
+                while (i + 1 < ordered.size() && ordered.get(i + 1).optLong("start") == line.optLong("start")) i++;
+                continue;
+            }
+            out.add(line);
+        }
+        return out;
     }
 
     public static long lastEnd(JSONObject data) {

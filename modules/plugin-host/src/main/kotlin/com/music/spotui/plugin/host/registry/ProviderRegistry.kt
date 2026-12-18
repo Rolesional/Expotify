@@ -74,6 +74,12 @@ class ProviderRegistry(
 ) {
     private val cooldownLock = Any()
     private val rateLimitUntilMs = linkedMapOf<String, Long>()
+
+    /** Consecutive rate-limit reports per provider without a named wait; see [recordRateLimitCooldown]. */
+    private val rateLimitStrikes = HashMap<String, Int>()
+
+    /** When each provider last reported a rate limit, on [clockMs]. */
+    private val lastRateLimitAtMs = HashMap<String, Long>()
     @Volatile
     private var cooldownsLoaded = cooldownFile == null
     private val extraBuiltIns = linkedMapOf<String, BuiltInProvider>()
@@ -110,29 +116,54 @@ class ProviderRegistry(
      * Marks [providerId] as rate-limited until `now + cooldownMs`. The wait the provider asked
      * for is kept as given, up to [MAX_RATE_LIMIT_COOLDOWN_MS]; a shorter later report never
      * shortens a longer wait that is still running.
+     *
+     * When the provider names no wait, the host chooses one with [escalatedCooldownMs]: it starts
+     * at [DEFAULT_RATE_LIMIT_COOLDOWN_MS] and doubles each time the provider reports a rate limit
+     * again soon after its previous wait ended, so a service that keeps refusing every request
+     * (for example one that refuses the device's current network address) is asked less and less
+     * often instead of delaying every lookup. Reports that arrive while a wait is still running,
+     * such as several requests that were already in flight, count once.
      */
     fun recordRateLimitCooldown(providerId: String, cooldownMs: Long) {
-        val duration = (if (cooldownMs > 0L) cooldownMs else DEFAULT_RATE_LIMIT_COOLDOWN_MS)
-            .coerceAtMost(MAX_RATE_LIMIT_COOLDOWN_MS)
         synchronized(cooldownLock) {
             loadCooldownsLocked()
             val now = clockMs()
+            val stillWaiting = (rateLimitUntilMs[providerId] ?: Long.MIN_VALUE) > now
+            val previousAt = lastRateLimitAtMs[providerId]
+            val repeated = previousAt != null && now - previousAt in 0..RATE_LIMIT_STRIKE_WINDOW_MS
+            val strikes = when {
+                !repeated -> 1
+                stillWaiting -> rateLimitStrikes[providerId] ?: 1
+                else -> (rateLimitStrikes[providerId] ?: 0) + 1
+            }
+            rateLimitStrikes[providerId] = strikes
+            lastRateLimitAtMs[providerId] = now
+            val duration = (if (cooldownMs > 0L) cooldownMs else escalatedCooldownMs(strikes))
+                .coerceAtMost(MAX_RATE_LIMIT_COOLDOWN_MS)
             val until = if (now > Long.MAX_VALUE - duration) Long.MAX_VALUE else now + duration
             rateLimitUntilMs[providerId] = maxOf(rateLimitUntilMs[providerId] ?: now, until)
             saveCooldownsLocked()
         }
     }
 
-    /** Clears any active cooldown for [providerId]. */
+    /** Clears any active cooldown for [providerId] and starts its chosen waits again from the shortest. */
     fun clearCooldown(providerId: String) {
         synchronized(cooldownLock) {
             loadCooldownsLocked()
+            rateLimitStrikes.remove(providerId)
+            lastRateLimitAtMs.remove(providerId)
             if (rateLimitUntilMs.remove(providerId) != null) saveCooldownsLocked()
         }
     }
 
     /** Returns `true` if [providerId] is currently in a rate-limit cooldown window. */
     fun isCoolingDown(providerId: String): Boolean = rateLimitRemainingMs(providerId) > 0L
+
+    /** True when [providerId] reported a rate limit within the last [windowMs]. */
+    fun reportedRateLimitWithin(providerId: String, windowMs: Long): Boolean = synchronized(cooldownLock) {
+        val at = lastRateLimitAtMs[providerId] ?: return false
+        clockMs() - at in 0..windowMs
+    }
 
     /** Milliseconds left in the rate-limit cooldown of [providerId], or 0 when none is active. */
     fun rateLimitRemainingMs(providerId: String): Long = synchronized(cooldownLock) {
@@ -189,13 +220,15 @@ class ProviderRegistry(
     }
 
     /**
-     * Returns all eligible providers for [capability], ordered by:
-     * 1. User ordering for `(capability, qualityTier)` or `(capability, null)` if configured.
-     * 2. Remaining eligible providers sorted by descending [ProviderCandidate.defaultPriority],
-     *    then ascending [ProviderCandidate.id] for deterministic tie-breaking.
+     * Returns the providers asked for [capability] at [qualityTier], in the order they are asked:
+     * the sources of the tier's [lineup] (in the listener's order), less the ones that cannot be asked right now (network type, rate-limit cooldown) and
+     * [excludedProviderIds]. Installed sources that are not part of the lineup are not asked.
      *
      * When [pinnedProviderId] is non-null, returns only that provider (if registered/enabled),
-     * suppressing network and cooldown filters per pinned-track semantics.
+     * suppressing network and cooldown filters per pinned-track semantics, whether or not the
+     * provider is part of the lineup. With [includeCoolingDown], sources in a rate-limit cooldown
+     * keep their place too; a tap that follows the order exactly asks them, and one that is still
+     * refusing answers at once.
      */
     fun getOrderedProviders(
         capability: ProviderCapability,
@@ -203,34 +236,75 @@ class ProviderRegistry(
         networkType: Int = PluginContract.NetworkType.UNKNOWN,
         pinnedProviderId: String? = null,
         excludedProviderIds: Set<String> = emptySet(),
+        includeCoolingDown: Boolean = false,
     ): List<ProviderCandidate> {
         val allCandidates = collectEligibleCandidates(
             capability = capability,
             qualityTier = qualityTier,
             networkType = networkType,
             pinnedProviderId = pinnedProviderId,
+            ignoreTransient = includeCoolingDown,
         ).filter { it.id !in excludedProviderIds }
         if (pinnedProviderId != null) {
             return allCandidates.filter { it.id == pinnedProviderId }
         }
 
-        val preferredIds = orderingStore.getPreferredOrder(capability, qualityTier).orEmpty()
-        val indexById = preferredIds.withIndex().associate { it.value to it.index }
-
-        return allCandidates.sortedWith { a, b ->
-            val aIdx = indexById[a.id]
-            val bIdx = indexById[b.id]
-            when {
-                aIdx != null && bIdx != null -> aIdx.compareTo(bIdx)
-                aIdx != null -> -1
-                bIdx != null -> 1
-                else -> {
-                    val prioCmp = b.defaultPriority.compareTo(a.defaultPriority)
-                    if (prioCmp != 0) prioCmp else a.id.compareTo(b.id)
-                }
-            }
-        }
+        val active = lineup(capability, qualityTier).active
+        val indexById = active.withIndex().associate { it.value to it.index }
+        val ordered = allCandidates.filter { it.id in indexById }.sortedBy { indexById.getValue(it.id) }
+        // At a lossless tier the sources that return lossless audio are asked first, in the
+        // listener's order, and the others follow as a fallback in their order.
+        if (!losslessFirst || !ProviderDefaults.isLosslessTier(qualityTier)) return ordered
+        val (lossless, compressed) = ordered.partition { returnsLossless(it) }
+        return lossless + compressed
     }
+
+    /**
+     * The sources of [capability] at [qualityTier] that take part in its order and the installed
+     * ones that do not, by the rule of [ProviderLineup]. Every installed, enabled and approved
+     * source that can serve the tier counts, whatever the network or a rate-limit cooldown allows
+     * at the moment, so the lineup does not change while a source waits.
+     */
+    fun lineup(capability: ProviderCapability, qualityTier: String? = null): ProviderLineup.Lineup {
+        val available = lineupCandidates(capability, qualityTier).map { it.id }
+        return ProviderLineup.arrange(
+            saved = orderingStore.getSavedOrder(capability, qualityTier),
+            seed = ProviderDefaults.seedFor(capability, qualityTier),
+            available = available,
+            leftOut = orderingStore.getLeftOut(capability, qualityTier),
+        )
+    }
+
+    /**
+     * Every installed source that can serve [capability] at [qualityTier], in the default order
+     * (descending [ProviderCandidate.defaultPriority], then ID), ignoring network type and
+     * rate-limit cooldowns. The order screen names the sources of a lineup from this list.
+     */
+    fun lineupCandidates(capability: ProviderCapability, qualityTier: String? = null): List<ProviderCandidate> =
+        collectEligibleCandidates(
+            capability = capability,
+            qualityTier = qualityTier,
+            networkType = PluginContract.NetworkType.UNKNOWN,
+            pinnedProviderId = null,
+            ignoreTransient = true,
+        ).sortedWith(compareByDescending<ProviderCandidate> { it.defaultPriority }.thenBy { it.id })
+
+    /**
+     * When true (the default), [getOrderedProviders] puts the sources that return lossless audio
+     * ahead of the others at the lossless tiers, so choosing Lossless changes which source plays.
+     */
+    @Volatile
+    var losslessFirst: Boolean = true
+
+    /** Whether [candidate] returns lossless audio, from its manifest or the known list. */
+    fun returnsLossless(candidate: ProviderCandidate): Boolean = when (candidate) {
+        is ProviderCandidate.External -> ProviderDefaults.returnsLossless(candidate.id, candidate.plugin.declaresLossless)
+        else -> ProviderDefaults.returnsLossless(candidate.id)
+    }
+
+    /** Whether the provider [providerId] returns lossless audio, from its manifest or the known list. */
+    fun returnsLossless(providerId: String): Boolean =
+        ProviderDefaults.returnsLossless(providerId, catalog.findById(providerId)?.declaresLossless)
 
     /** Looks up a specific eligible candidate by [providerId], regardless of ordering. */
     fun findCandidate(providerId: String): ProviderCandidate? {
@@ -276,6 +350,7 @@ class ProviderRegistry(
         qualityTier: String?,
         networkType: Int,
         pinnedProviderId: String?,
+        ignoreTransient: Boolean = false,
     ): List<ProviderCandidate> {
         val isPinnedMode = pinnedProviderId != null
         val out = mutableListOf<ProviderCandidate>()
@@ -291,7 +366,7 @@ class ProviderRegistry(
             if (!isPinnedMode) {
                 if (qualityTier != null && !builtIn.supportsQuality(qualityTier)) continue
                 if (networkType != PluginContract.NetworkType.UNKNOWN && !builtIn.supportsNetwork(networkType)) continue
-                if (isCoolingDown(builtIn.providerId)) continue
+                if (!ignoreTransient && isCoolingDown(builtIn.providerId)) continue
             }
             out += ProviderCandidate.BuiltIn(builtIn)
         }
@@ -317,7 +392,7 @@ class ProviderRegistry(
                     !ProviderDefaults.supportsPlaybackTier(plugin.pluginId, qualityTier)
                 ) continue
                 if (qualityTier != null && qualities.isNotEmpty() && qualities.none { it.equals(qualityTier, true) }) continue
-                if (isCoolingDown(plugin.pluginId)) continue
+                if (!ignoreTransient && isCoolingDown(plugin.pluginId)) continue
             }
 
             out += ProviderCandidate.External(
@@ -331,6 +406,25 @@ class ProviderRegistry(
 
     companion object {
         const val DEFAULT_RATE_LIMIT_COOLDOWN_MS: Long = 30_000L
+
+        /** Longest wait the host chooses itself for a provider that names none: 30 minutes. */
+        const val MAX_ESCALATED_RATE_LIMIT_COOLDOWN_MS: Long = 30L * 60L * 1000L
+
+        /**
+         * A rate-limit report counts as a repeat of the previous one when it arrives within this
+         * time of it: twice the longest chosen wait, so a provider asked again right after a
+         * 30-minute wait is still treated as refusing.
+         */
+        const val RATE_LIMIT_STRIKE_WINDOW_MS: Long = 2L * MAX_ESCALATED_RATE_LIMIT_COOLDOWN_MS
+
+        /**
+         * The wait chosen for the [strikes]-th consecutive rate-limit report without a named
+         * wait: 30 s, 1, 2, 4, 8 and 16 minutes, then [MAX_ESCALATED_RATE_LIMIT_COOLDOWN_MS].
+         */
+        fun escalatedCooldownMs(strikes: Int): Long {
+            val doublings = (strikes - 1).coerceIn(0, 16)
+            return (DEFAULT_RATE_LIMIT_COOLDOWN_MS shl doublings).coerceAtMost(MAX_ESCALATED_RATE_LIMIT_COOLDOWN_MS)
+        }
 
         /** Longest cooldown the host keeps for one report: 24 hours. */
         const val MAX_RATE_LIMIT_COOLDOWN_MS: Long = 24L * 60L * 60L * 1000L

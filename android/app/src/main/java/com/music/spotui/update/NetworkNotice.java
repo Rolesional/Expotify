@@ -135,14 +135,26 @@ public final class NetworkNotice {
 
     /**
      * Returns true when the device is offline, on an unvalidated connection, or currently
-     * classified as [NetworkState.LIMITED] or [NetworkState.OFFLINE] due to poor/stalled transfer.
+     * classified as [NetworkState.LIMITED] because of the connection. A limited state caused only
+     * by slow playback sources does not count: the connection itself is working, so caching,
+     * artwork and other network work continue.
      */
     public static boolean isPoorOrOffline(Context context) {
         if (isUnvalidatedOrOffline(context)) {
             return true;
         }
         NetworkBannerState banner = NetworkNoticeStore.INSTANCE.getState().getValue();
-        return banner != null && banner.getState() == NetworkState.LIMITED;
+        return banner != null && banner.getState() == NetworkState.LIMITED && !banner.getSlowSourceOnly();
+    }
+
+    /**
+     * Labels of requests that go to the app's own services rather than to a playback source. A
+     * timeout or slow response from one of these is evidence about the connection; any other label
+     * (extension streams, addresses returned by a source, playback starts) is evidence about the
+     * source that served it.
+     */
+    static boolean isSourceSide(String source) {
+        return !("library".equals(source) || "web-player".equals(source));
     }
 
     /** Monotonically increasing counter incremented whenever validated connectivity returns. */
@@ -210,7 +222,7 @@ public final class NetworkNotice {
     public static void recordTimeout(String source) {
         long now = SystemClock.elapsedRealtime();
         Log.w(TAG, "timeout source=" + safeLabel(source));
-        ENGINE.recordTimeout(now);
+        ENGINE.recordTimeout(now, isSourceSide(source));
         scheduleEvaluation(0L);
     }
 
@@ -219,7 +231,7 @@ public final class NetworkNotice {
         if (elapsedMs >= NetworkQualityEngine.DEFAULT_SLOW_FIRST_BYTE_MS) {
             Log.i(TAG, "slow_first_byte source=" + safeLabel(source) + " ms=" + elapsedMs);
         }
-        ENGINE.recordSlowFirstBytes(elapsedMs, now);
+        ENGINE.recordSlowFirstBytes(elapsedMs, now, isSourceSide(source));
         scheduleEvaluation(0L);
     }
 
@@ -353,15 +365,18 @@ public final class NetworkNotice {
         NetworkState state = eval.getState();
         String reason = eval.getReason();
         boolean stuck = eval.getStuckStartActive();
+        boolean slowSourceOnly = eval.getSlowSourceOnly();
 
         if (forced >= 0) {
             state = forced == OFFLINE ? NetworkState.OFFLINE : forced == LIMITED ? NetworkState.LIMITED : NetworkState.ONLINE;
             reason = "forced_test";
             stuck = false;
+            slowSourceOnly = false;
         }
 
         if (state != lastLoggedState || !reason.equals(lastLoggedReason)) {
-            Log.i(TAG, "state=" + lastLoggedState + "->" + state + " reason=" + reason + " stuck=" + stuck);
+            Log.i(TAG, "state=" + lastLoggedState + "->" + state + " reason=" + reason + " stuck=" + stuck
+                    + " slowSourceOnly=" + slowSourceOnly);
             lastLoggedState = state;
             lastLoggedReason = reason;
         }
@@ -376,7 +391,8 @@ public final class NetworkNotice {
                 reason,
                 snapshot != null && snapshot.getOffline(),
                 connectivityGeneration(),
-                savedSongsAvailable
+                savedSongsAvailable,
+                slowSourceOnly
         ));
 
         Long retryMs = eval.getRetryAfterMs();

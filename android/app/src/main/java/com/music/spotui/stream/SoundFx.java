@@ -47,7 +47,7 @@ public final class SoundFx {
     static final String[] PRESETS = {"Flat", "Bass boost", "Bass reducer", "Treble boost", "Treble reducer", "Vocal", "Rock", "Pop", "Hip-hop", "Electronic", "Acoustic", "Classical", "Jazz", "Loudness", "Late night", "Small speakers"};
     static final float[][] PRESET_BANDS = {
         {0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
-        {6, 5, 4, 2, 0.5f, 0, 0, 0, 0, 0},
+        {2.5f, 5.5f, 4.5f, 1, -1, -0.5f, 0, 0, 0.5f, 0.5f},
         {-6, -5, -4, -2, -0.5f, 0, 0, 0, 0, 0},
         {0, 0, 0, 0, 0, 0.5f, 2, 3.5f, 5, 6},
         {0, 0, 0, 0, 0, -0.5f, -2, -3.5f, -5, -6},
@@ -63,11 +63,34 @@ public final class SoundFx {
         {-3, -2, -1, 0, 1, 1.5f, 1, 0, -1.5f, -2.5f},
         {-4, -2, 1.5f, 3, 2.5f, 1.5f, 1, 1.5f, 2, 1}
     };
+    /** The built-in preset that also turns on {@link BassBoost} through the Bass boost slider. */
+    static final String BASS_PRESET = "Bass boost";
+    /** The Bass boost slider value the {@link #BASS_PRESET} preset sets, in dB. */
+    static final float PRESET_BASS_DB = 12f;
+    /** Values the preset set in earlier versions; leaving the preset at one of them also turns the slider off. */
+    static final float[] OLD_PRESET_BASS_DB = {6f, 8f};
+
+    /**
+     * The Bass boost slider value after the preset changes from [from] to [to], when the slider was
+     * at [bass]. The Bass boost preset raises the slider to {@link #PRESET_BASS_DB}; leaving that
+     * preset puts the slider back to off only when it is still at the value the preset set, so a
+     * boost the listener chose stays.
+     */
+    static float bassForPreset(String from, String to, float bass) {
+        if (BASS_PRESET.equals(to)) return Math.max(bass, PRESET_BASS_DB);
+        if (BASS_PRESET.equals(from)) {
+            if (Math.abs(bass - PRESET_BASS_DB) < 0.01f) return 0f;
+            for (float old : OLD_PRESET_BASS_DB) if (Math.abs(bass - old) < 0.01f) return 0f;
+        }
+        return bass;
+    }
     static final String[] PRESET_HINTS = {"Untouched sound", "More low end", "Less boom", "More sparkle", "Softer highs", "Clearer voices", "Punchy and bright", "Bright mids", "Deep bass, crisp hats", "Big lows and highs", "Warm and natural", "Wide and airy", "Smooth and round", "Full sound at low volume", "Gentle, no harsh peaks", "Fuller on phone speakers"};
     static final String[] LOUDNESS = {"Quiet", "Normal", "Loud"};
     static final float[] TARGETS = {-19f, -14f, -11f};
     static final int SPEAKER = 0, WIRED = 1, BLUETOOTH = 2, USB = 3, CAR = 4, OTHER = 5;
-    static final int REVERB = 0, ROOM = 1, COMPRESS = 2, WIDTH = 3, CROSSFEED = 4, PAN = 5, LOWPASS = 6, HIGHPASS = 7, VOCAL = 8, BASS = 9, DRIVE = 10, SPEED = 11, SEMITONES = 12, LINKED = 13, FX_SIZE = 14;
+    static final int REVERB = 0, ROOM = 1, COMPRESS = 2, WIDTH = 3, CROSSFEED = 4, PAN = 5, LOWPASS = 6, HIGHPASS = 7, VOCAL = 8, BASS = 9, DRIVE = 10, SPEED = 11, SEMITONES = 12, LINKED = 13,
+            /** Reverb pre-delay in milliseconds, damping and width (0 = automatic); see {@link Reverb}. */
+            PREDELAY = 14, DAMPING = 15, REVERB_WIDTH = 16, FX_SIZE = 17;
     static final String[] SCENES = {"Slowed + reverb", "Nightcore", "Night mode", "8D audio", "Sped up", "Concert hall", "Bass boosted", "Wide stereo", "Karaoke", "Lo-fi", "Vaporwave", "Daycore", "Studio room", "Speakers in a room", "Underwater", "Old radio", "Next room", "Cinema", "Clear voice", "Chipmunk", "Deep voice", "Cathedral", "Warm tape", "Mono AM"};
     static final String[] SCENE_HINTS = {"Slower, deeper and dreamy", "Faster and higher", "Quiet parts louder, loud parts softer", "Music circles around your head", "A little faster and brighter", "Big live space", "Heavy low end with punch", "Opens up the left and right", "Turns down centred vocals", "Soft, warm and relaxed", "Slow, hazy and nostalgic", "Slow and deep, no echo", "A small, tight room", "Headphones sound like speakers", "Muffled, like under water", "Thin and crunchy", "Like a party through the wall", "Wide with deep bass", "Tighter speech and vocals", "High, squeaky voices", "Low, heavy voices", "Huge, long echo", "Soft highs, gentle crunch", "Narrow, vintage sound"};
     static final float[][] SCENE_VALUES = {
@@ -77,7 +100,7 @@ public final class SoundFx {
         {0.16f, 0.5f, 0, 0, 0, 0.11f, 0, 0, 0, 0, 0, 0, 0, 0},
         {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1.15f, 0, 1},
         {0.4f, 0.9f, 0, 0.3f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
-        {0, 0, 0.2f, 0, 0, 0, 0, 0, 0, 8f, 0.15f, 0, 0, 0},
+        {0, 0, 0, 0, 0, 0, 0, 0, 0, 18f, 0, 0, 0, 0},
         {0, 0, 0, 0.7f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
         {0, 0, 0, 0, 0, 0, 0, 0, 0.9f, 0, 0, 0, 0, 0},
         {0.1f, 0.4f, 0.3f, -0.2f, 0, 0, 3800, 120, 0, 2f, 0.3f, 0.95f, 0, 1},
@@ -96,6 +119,11 @@ public final class SoundFx {
         {0, 0, 0.25f, 0, 0, 0, 7500, 40, 0, 2f, 0.22f, 0, 0, 0},
         {0, 0, 0.4f, -1f, 0, 0, 4500, 250, 0, 0, 0.15f, 0, 0, 0}
     };
+
+    static {
+        // Scenes are written with the first fourteen values; the reverb values after them are 0 (automatic).
+        for (int i = 0; i < SCENE_VALUES.length; i++) SCENE_VALUES[i] = java.util.Arrays.copyOf(SCENE_VALUES[i], FX_SIZE);
+    }
 
     static final class Fx {
         static final Fx OFF = new Fx(new float[FX_SIZE]);
@@ -201,6 +229,14 @@ public final class SoundFx {
         main().post(() -> { ensure(); start(); });
     }
 
+    /** The sound processor attached to [player], or null; typed as Object outside this package. */
+    public static Object processorFor(Object player) {
+        synchronized (PLAYERS) { return PLAYERS.get(player); }
+    }
+
+    /** The application context SoundFx was started with, or null before playback set it up. */
+    public static Context appContext() { return context(); }
+
     static Context context() {
         Context c = app;
         if (c != null) return c;
@@ -276,16 +312,22 @@ public final class SoundFx {
     /** Applies a track's speed and pitch before its audio starts on this player. */
     public static void prepareTrack(Context context, ExoPlayer player, Object song) {
         Tag tag = tagOf(song);
+        Object state = com.music.spotui.di.SongPlayer.INSTANCE.currentState();
+        String ctxKey = contextKey(state);
+        Fx trackFx = fxFor(context, tag == null ? null : tag.track, ctxKey);
         synchronized (PLAYERS) {
             PLAYER_TAGS.put(player, tag);
             SoundProcessor processor = PLAYERS.get(player);
             if (processor != null && tag != null) processor.tag(tag);
+            // This player's processor uses its own song's effect, so preparing a crossfade
+            // standby does not change the effect of the song that is still playing.
+            if (processor != null) processor.fx(trackFx);
         }
-        Object state = com.music.spotui.di.SongPlayer.INSTANCE.currentState();
-        String ctxKey = contextKey(state);
-        fx = fxFor(context, tag == null ? null : tag.track, ctxKey);
+        fx = trackFx;
         float[] speed = speedFor(context, tag == null ? null : tag.track, ctxKey);
         apply(player, speed[0], speed[1], trim);
+        // A new track on this player is evaluated for hardware offload again.
+        com.music.spotui.di.SongPlayer.releaseSeekOffloadHold(player);
         com.music.spotui.di.SongPlayer.applyAudioOffloadForPlayer(context, player);
         poke();
     }
@@ -295,6 +337,8 @@ public final class SoundFx {
      * silence skipping requires decoded PCM samples for [player].
      */
     public static boolean isProcessingActive(Context c, ExoPlayer player) {
+        // Karaoke changes the decoded samples of the player it is on.
+        if (com.music.spotui.karaoke.Karaoke.active()) return true;
         Config cfg = config;
         if (cfg != null) {
             if (cfg.mono || Math.abs(cfg.balance) > 0.001f || cfg.level != 0) return true;
@@ -305,16 +349,23 @@ public final class SoundFx {
                 }
             }
         }
-        Fx activeFx = fx;
-        if (activeFx != null && (activeFx.sound() || activeFx.speed())) return true;
-        if (master < 0.999) return true;
-        if (trim) return true;
         Tag tag = null;
         if (player != null) {
             synchronized (PLAYERS) {
                 tag = PLAYER_TAGS.get(player);
             }
         }
+        // The effect is resolved for the song this player plays. The shared value follows the
+        // queue's current song, which during and right after a crossfade can still be the
+        // outgoing one, so a song with its own saved effect could otherwise be given offload.
+        Fx activeFx = tag != null && c != null
+                ? fxFor(c, tag.track, contextKey(com.music.spotui.di.SongPlayer.INSTANCE.currentState()))
+                : fx;
+        if (activeFx != null && (activeFx.sound() || activeFx.speed())) return true;
+        if (master < 0.999) return true;
+        if (trim) return true;
+        // Automix measures each song from its decoded samples.
+        if (com.music.spotui.automix.Automix.needsPcm()) return true;
         if (tag != null && Math.abs(trackGainDb(tag.track)) >= 0.05f) return true;
         return false;
     }
@@ -426,10 +477,28 @@ public final class SoundFx {
         return album.trim().toLowerCase(Locale.ROOT) + "|" + lead(singer).toLowerCase(Locale.ROOT);
     }
 
+    /** Key under which Automix keeps what it learns about [song]; the same key the sound processor confirms. */
+    public static String automixKey(Object song) {
+        Tag tag = tagOf(song);
+        return tag == null ? null : tag.track;
+    }
+
+    /** The Automix meter of [player]'s sound processor, or null when the player has none. */
+    public static com.music.spotui.automix.AutomixMeter meterOf(ExoPlayer player) {
+        synchronized (PLAYERS) {
+            SoundProcessor processor = PLAYERS.get(player);
+            return processor == null ? null : processor.meter;
+        }
+    }
+
     static Tag tagOf(Object song) {
         if (song == null) return null;
         String singer = text(song, "getSinger");
-        String track = trackKey(text(song, "getSpotifyTrackId"), text(song, "getTitle"), singer);
+        // Podcast episodes are keyed by their episode id, which keeps their speed apart from music.
+        // A free audiobook is keyed by its recording, so one speed holds for the whole book.
+        String url = text(song, "getUrl");
+        String book = com.music.spotui.audiobook.FreeAudiobooks.bookKey(url);
+        String track = book != null ? book : url.startsWith(EPISODE) ? url : trackKey(text(song, "getSpotifyTrackId"), text(song, "getTitle"), singer);
         return track == null ? null : new Tag(track, albumKey(text(song, "getAlbum"), singer));
     }
 
@@ -492,6 +561,7 @@ public final class SoundFx {
                     Tag tag;
                     synchronized (PLAYERS) { tag = PLAYER_TAGS.getOrDefault(player, isSecond ? upcoming : now); }
                     if (tag != null) processors.get(i).tag(tag);
+                    processors.get(i).fx(fxFor(c, tag == null ? null : tag.track, context));
                     float[] speed = speedFor(c, tag == null ? null : tag.track, context);
                     apply((ExoPlayer) player, speed[0], speed[1], trim);
                 }
@@ -686,9 +756,12 @@ public final class SoundFx {
         return "Custom";
     }
 
+    /** Whether two value lists match; a missing value at the end of the shorter list counts as 0. */
     static boolean same(float[] a, float[] b) {
-        if (a.length != b.length) return false;
-        for (int i = 0; i < a.length; i++) if (Math.abs(a[i] - b[i]) > 0.01f) return false;
+        for (int i = 0; i < Math.max(a.length, b.length); i++) {
+            float x = i < a.length ? a[i] : 0f, y = i < b.length ? b[i] : 0f;
+            if (Math.abs(x - y) > 0.01f) return false;
+        }
         return true;
     }
 
@@ -714,6 +787,7 @@ public final class SoundFx {
         config = build(c, profile(c));
         curveMode = Math.max(0, Math.min(2, p.getInt("xf_curve", 0)));
         trim = p.getBoolean("trim", false);
+        com.music.spotui.automix.Automix.refresh(c);
         float[] values = p.getBoolean("fx_on", false) ? parseFx(p.getString("fx_values", null)) : null;
         globalFx = values == null ? Fx.OFF : new Fx(values);
         migrateScope(c);
@@ -736,12 +810,24 @@ public final class SoundFx {
         float[] out = new float[FX_SIZE];
         if (text == null) return null;
         try { String[] parts = text.split(","); for (int i = 0; i < Math.min(parts.length, FX_SIZE); i++) out[i] = Float.parseFloat(parts[i]); } catch (Exception e) { return null; }
+        // Bass boosted used to add a full-mix compressor and drive, and later used a 9 dB and then
+        // a 12 dB boost; saved copies of any of them take the current values.
+        if (same(OLD_BASS_BOOSTED, out) || same(NINE_DB_BASS_BOOSTED, out) || same(TWELVE_DB_BASS_BOOSTED, out)) return SCENE_VALUES[sceneIndex("Bass boosted")].clone();
         return out;
     }
 
+    /** The Bass boosted values from the first {@link BassBoost} until the stronger tuning (bass 9 dB). */
+    private static final float[] NINE_DB_BASS_BOOSTED = {0, 0, 0, 0, 0, 0, 0, 0, 0, 9f, 0, 0, 0, 0};
+
+    /** The Bass boosted values from the 12 dB tuning until the 18 dB range. */
+    private static final float[] TWELVE_DB_BASS_BOOSTED = {0, 0, 0, 0, 0, 0, 0, 0, 0, 12f, 0, 0, 0, 0};
+
+    /** The Bass boosted values before {@link BassBoost} (compressor 0.2, bass 8 dB, drive 0.15). */
+    private static final float[] OLD_BASS_BOOSTED = {0, 0, 0.2f, 0, 0, 0, 0, 0, 0, 8f, 0.15f, 0, 0, 0};
+
     static String formatFx(float[] v) {
         StringBuilder b = new StringBuilder();
-        for (int i = 0; i < FX_SIZE; i++) { if (i > 0) b.append(','); b.append(String.format(Locale.ROOT, "%.3f", v[i])); }
+        for (int i = 0; i < FX_SIZE; i++) { if (i > 0) b.append(','); b.append(String.format(Locale.ROOT, "%.3f", i < v.length ? v[i] : 0f)); }
         return b.toString();
     }
 
@@ -790,6 +876,8 @@ public final class SoundFx {
     public static int fade(Context c, int ms, Object state) {
         if (ms <= 0 || state == null || c == null) return ms;
         try {
+            // Spoken word (podcast episodes and audiobook chapters) never overlaps the next item.
+            if (spoken(song(state, 0)) || spoken(song(state, 1))) return 0;
             SharedPreferences p = prefs(c);
             if (p.getBoolean("xf_shuffle_only", false) && !Boolean.TRUE.equals(value(call(state, "getShuffle")))) return 0;
             if (p.getBoolean("xf_album", false)) {
@@ -798,6 +886,12 @@ public final class SoundFx {
             }
         } catch (Throwable ignored) { }
         return ms;
+    }
+
+    private static boolean spoken(Object song) {
+        if (song == null) return false;
+        String url = text(song, "getUrl");
+        return url.startsWith(EPISODE) || url.startsWith(AUDIOBOOK);
     }
 
     public static float curve(float progress, boolean incoming) { return curve(curveMode, progress, incoming); }
@@ -923,11 +1017,44 @@ public final class SoundFx {
         Now now = now();
         fx = fxFor(c, now.track, now.context);
         poke();
+        // Effects run on decoded audio only, so the playing song leaves hardware offload when it
+        // gets an effect of its own and may return to it when the effect is removed.
+        com.music.spotui.di.SongPlayer.refreshAudioOffload();
         for (Runnable r : LISTENERS) { try { r.run(); } catch (Throwable ignored) { } }
+    }
+
+    /** The track key prefix of podcast episodes. */
+    static final String EPISODE = "episode:";
+    /** Where the speed for every podcast episode is stored. */
+    static final String PODCAST_SPEED = "speed_podcast";
+
+    /** The track key prefix of free audiobooks, which follow the podcast speed rules. */
+    static final String AUDIOBOOK = "audiobook:";
+
+    static boolean episode(String track) { return track != null && (track.startsWith(EPISODE) || track.startsWith(AUDIOBOOK)); }
+
+    /**
+     * The speed and pitch for podcast episodes, used by every episode that has no speed of its
+     * own. Music speeds, playlist speeds and sound-effect speeds never apply to episodes.
+     */
+    public static float[] podcastSpeed(Context c) {
+        float[] v = parseSpeed(prefs(c).getString(PODCAST_SPEED, null));
+        return v == null ? new float[] {1f, 1f} : v;
+    }
+
+    /** Saves the podcast speed (pitch unchanged) and applies it to an episode that is playing. */
+    public static void setPodcastSpeed(Context c, float speed) {
+        float pitch = podcastSpeed(c)[1];
+        prefs(c).edit().putString(PODCAST_SPEED, String.format(Locale.ROOT, "%.3f,%.4f", clampSpeed(speed), clampPitch(pitch))).apply();
+        poke();
     }
 
     static float[] speedFor(Context c, String track, String context) {
         SharedPreferences p = prefs(c);
+        if (episode(track)) {
+            float[] own = parseSpeed(p.getString("speed_t:" + track, null));
+            return own != null ? own : podcastSpeed(c);
+        }
         Fx scene = fxFor(c, track, context);
         if (scene.speed()) {
             float speed = scene.v[SPEED] > 0 ? clampSpeed(scene.v[SPEED]) : 1f;
@@ -945,6 +1072,7 @@ public final class SoundFx {
 
     /** Which saved choice applies to [track]: 2 its own, 1 its playlist's, 0 none or all songs. */
     static int speedScope(Context c, String track, String context) {
+        if (episode(track)) return prefs(c).contains("speed_t:" + track) ? 2 : 0;
         if (allSongs(c)) return 0;
         SharedPreferences p = prefs(c);
         if (track != null && (p.contains("speed_t:" + track) || p.contains("fx_t:" + track))) return 2;
@@ -953,6 +1081,13 @@ public final class SoundFx {
     }
 
     static void setSpeed(Context c, int scope, String track, String context, float speed, float pitch) {
+        // An episode's speed is saved for that episode or for all podcasts, never for music.
+        if (episode(track)) {
+            String key = scope == 2 ? "speed_t:" + track : PODCAST_SPEED;
+            prefs(c).edit().putString(key, String.format(Locale.ROOT, "%.3f,%.4f", clampSpeed(speed), clampPitch(pitch))).apply();
+            poke();
+            return;
+        }
         // A speed set by hand replaces the speed part of the effect saved at the same place.
         String key = fxKey(scope, track, context);
         Fx at = key == null ? globalFx : prefs(c).contains(key) ? parseScoped(prefs(c).getString(key, null)) : Fx.OFF;
@@ -968,6 +1103,11 @@ public final class SoundFx {
     }
 
     static void clearSpeed(Context c, int scope, String track, String context) {
+        if (episode(track)) {
+            prefs(c).edit().remove(scope == 2 ? "speed_t:" + track : PODCAST_SPEED).apply();
+            poke();
+            return;
+        }
         SharedPreferences.Editor edit = prefs(c).edit().remove(speedKey(scope, track, context));
         String key = fxKey(scope, track, context);
         if (key != null) edit.remove(key);

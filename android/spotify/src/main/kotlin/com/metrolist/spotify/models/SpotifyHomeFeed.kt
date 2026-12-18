@@ -19,6 +19,17 @@ package com.metrolist.spotify.models
 data class SpotifyHomeFeed(
     val greeting: String?,
     val sections: List<SpotifyHomeFeedSection>,
+    /** The filter chips the service offers above the feed (for example Music or Podcasts). */
+    val chips: List<SpotifyHomeChip> = emptyList(),
+)
+
+/**
+ * One filter chip of the home feed. [id] is the value the `home` operation takes as its facet
+ * to return only that kind of content; [label] is the chip's display text.
+ */
+data class SpotifyHomeChip(
+    val id: String,
+    val label: String,
 )
 
 data class SpotifyHomeFeedSection(
@@ -59,5 +70,21 @@ sealed class SpotifyHomeFeedItem {
         val id: String,
         val name: String,
         val imageUrl: String?,
+    ) : SpotifyHomeFeedItem()
+
+    /** A podcast show, or an audiobook when [audiobook] is true. */
+    data class Show(
+        override val uri: String,
+        val id: String,
+        val name: String,
+        val publisher: String,
+        val imageUrl: String?,
+        val audiobook: Boolean,
+    ) : SpotifyHomeFeedItem()
+
+    /** A podcast episode or an audiobook chapter. */
+    data class Episode(
+        override val uri: String,
+        val details: SpotifyEpisodeDetails,
     ) : SpotifyHomeFeedItem()
 }

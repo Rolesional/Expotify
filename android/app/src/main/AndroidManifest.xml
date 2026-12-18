@@ -18,6 +18,8 @@
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE"/>
     <uses-permission android:name="android.permission.WAKE_LOCK"/>
+    <!-- Keeps the new-release check scheduled after the phone restarts (JobInfo.setPersisted). -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
     <!-- Optional camera permission used by the mobile QR scanner when pairing a TV. -->
     <uses-permission android:name="android.permission.CAMERA"/>
@@ -32,6 +34,9 @@
          the user picks the picture instead. -->
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" tools:ignore="ScopedStorage"/>
 
+    <!-- Android Auto: lets the car app service show the templated media player (see
+         com.music.spotui.auto.SpotishitCarAppService). -->
+    <uses-permission android:name="androidx.car.app.MEDIA_TEMPLATES"/>
     <uses-feature android:name="android.hardware.touchscreen" android:required="false"/>
     <uses-feature android:name="android.hardware.camera" android:required="false"/>
     <uses-feature android:name="android.hardware.audio.low_latency" android:required="false"/>
@@ -52,6 +57,8 @@
         <intent>
             <action android:name="android.intent.action.TTS_SERVICE"/>
         </intent>
+        <!-- Lets the playback service read whether Android Auto is projecting (CarConnection). -->
+        <provider android:authorities="androidx.car.app.connection"/>
     </queries>
 
     <application
@@ -79,6 +86,11 @@
             android:resizeableActivity="true"
             android:theme="@style/splashScreenTheme">
             <!-- The launcher entry is one of the icon aliases below (Settings > Appearance > App icon). -->
+            <!-- Opens the app when the Quick Settings tile is pressed and held. -->
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE_PREFERENCES" />
+            </intent-filter>
+
             <!-- Opens spotishit://extension/<id> links on the themed extension install sheet. -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
@@ -156,18 +168,6 @@
                 <action android:name="com.novalauncher.THEME" />
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
-            <meta-data
-                android:name="WindowManagerPreference:FreeformWindowSize"
-                android:value="maximize" />
-            <meta-data
-                android:name="WindowManagerPreference:FreeformWindowOrientation"
-                android:value="landscape" />
-            <layout
-                android:defaultHeight="800.0dp"
-                android:defaultWidth="1280.0dp"
-                android:gravity="center"
-                android:minHeight="480.0dp"
-                android:minWidth="360.0dp" />
         </activity>
 
         <!-- Launcher icon choices. Exactly one is enabled; AppIcons switches between them. -->
@@ -284,18 +284,17 @@
             android:exported="false"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
+        <activity
+            android:name="com.music.spotui.stream.ThemeFiles"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
         <!-- Extensions: installed plugins, approval, Dangerous Mode and provider order. -->
         <activity
             android:name="com.music.spotui.ui.plugins.PluginsActivity"
             android:exported="false"
             android:label="Extensions"
-            android:theme="@android:style/Theme.Material.NoActionBar" />
-
-        <!-- Isolated WebView sign-in/verification sheet for Orpheon JavaScript extensions. -->
-        <activity
-            android:name="com.music.spotui.orpheon.OrpheonAuthActivity"
-            android:exported="false"
-            android:label="Extension verification"
             android:theme="@android:style/Theme.Material.NoActionBar" />
 
         <!-- Additional Spotify accounts for extensions: the screen and provider run in the main
@@ -304,7 +303,22 @@
             android:name="com.music.spotui.accounts.SpotifyAccountsActivity"
             android:exported="false"
             android:label="Spotify accounts"
-            android:theme="@android:style/Theme.Material.NoActionBar" />
+            android:theme="@style/Theme.SettingsActivity" />
+        <!-- Customize editor: themes, colours, bars, decorations and player buttons on a live preview. -->
+        <!-- The music video on the whole screen, in landscape (see MusicVideoMode). -->
+        <activity
+            android:name="com.music.spotui.video.MusicVideoActivity"
+            android:exported="false"
+            android:label="Music video"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen" />
+
+        <activity
+            android:name="com.music.spotui.vibes.VibeStudioActivity"
+            android:exported="false"
+            android:label="Customize"
+            android:theme="@style/Theme.SettingsActivity" />
 
         <activity
             android:name="com.music.spotui.accounts.AccountSignInActivity"
@@ -328,6 +342,28 @@
             android:exported="false"
             android:grantUriPermissions="false" />
 
+        <!-- Lyric image cards and Replay pictures: the share sheet reads the most recent
+             card from the cache folders lyric-cards and replay-cards through a one-time
+             read grant. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.lyricshare"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/lyric_share_paths" />
+        </provider>
+
+        <!-- Covers for Android Auto, which shows browse and queue artwork only from content
+             addresses. Exported so the car's media app can read it; it serves only addresses
+             that carry a tag made with this installation's key (see CarArtwork). -->
+        <provider
+            android:name="com.music.spotui.auto.CarArtworkProvider"
+            android:authorities="${applicationId}.carart"
+            android:exported="true"
+            android:grantUriPermissions="false" />
+
         <activity
             android:name="com.music.spotui.stream.PlaybackAccountActivity"
             android:exported="false"
@@ -344,6 +380,45 @@
         <meta-data
             android:name="com.google.android.gms.car.application"
             android:resource="@xml/automotive_app_desc" />
+        <!-- Android Auto colours: the media library screens use the accent of this style, and
+             the templated screens use the car colours of the second one. -->
+        <meta-data
+            android:name="com.google.android.gms.car.application.theme"
+            android:resource="@style/SpotishitCarMediaTheme" />
+        <meta-data
+            android:name="androidx.car.app.theme"
+            android:resource="@style/SpotishitCarAppTheme" />
+        <!-- The templated screens need the media player template, which hosts offer from
+             car API level 8; older hosts use the media library service below instead. -->
+        <meta-data
+            android:name="androidx.car.app.minCarApiLevel"
+            android:value="8" />
+
+        <!-- Android Auto screens drawn with the car's templates: tabs, lists, the player, the
+             queue and lyrics. Playback and browsing go through PlaybackService. -->
+        <service
+            android:name="com.music.spotui.auto.SpotishitCarAppService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="androidx.car.app.CarAppService" />
+                <category android:name="androidx.car.app.category.MEDIA" />
+            </intent-filter>
+            <!-- Android Auto opens the player page through these actions (the mini player and the
+                 media card); it only uses them for apps whose car service declares them. -->
+            <intent-filter>
+                <action android:name="androidx.car.app.media.action.SHOW_MEDIA_PLAYBACK" />
+                <action android:name="androidx.car.app.media.MEDIA_SHOW_PLAYBACK_VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="androidx.car.app.category.MEDIA" />
+            </intent-filter>
+        </service>
+
+
+        <!-- Image loader module, read when the image loader first starts: installs a disk cache
+             whose index can be closed while the app is hidden (ImageDiskCache). -->
+        <meta-data
+            android:name="com.music.spotui.ui.ImageLoaderModule"
+            android:value="GlideModule" />
 
         <service
             android:name="com.music.spotui.ui.notification.PlaybackService"
@@ -380,8 +455,8 @@
             android:exported="false"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
-        <!-- Home screen widgets. Both providers redraw from stored state when PlaybackService or the
-             Library reports a change; they are not refreshed on a timer. -->
+        <!-- Home screen widgets. The providers redraw from stored state when PlaybackService, the
+             Library or the Home feed reports a change, and at the greeting changes of the day. -->
         <receiver
             android:name="com.music.spotui.ui.widget.CompactWidget"
             android:exported="true"
@@ -406,20 +481,87 @@
                 android:resource="@xml/library_widget_info" />
         </receiver>
 
-        <!-- Carries out the widget's play, previous and next taps without showing a screen. Not
-             exported: only the widget's own pending intents reach it. -->
+        <receiver
+            android:name="com.music.spotui.ui.widget.CoverWidget"
+            android:exported="true"
+            android:label="@string/widget_cover_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/cover_widget_info" />
+        </receiver>
+
+        <!-- Carries out widget taps while PlaybackService runs, and the greeting refresh alarm.
+             Not exported: only the widget's own pending intents reach it. -->
+        <receiver
+            android:name="com.music.spotui.ui.widget.WidgetActionReceiver"
+            android:exported="false" />
+
+        <!-- Carries out widget taps while PlaybackService is not running, without showing a
+             screen. It runs in its own task so the app does not come to the front. Not exported:
+             only the widget's own pending intents reach it. -->
         <activity
             android:name="com.music.spotui.ui.widget.WidgetControl"
             android:exported="false"
             android:excludeFromRecents="true"
             android:noHistory="true"
+            android:taskAffinity=""
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
+        <!-- The widget studio: the launcher's Customize action for a placed widget, also opened from Settings. -->
+        <activity
+            android:name="com.music.spotui.ui.widget.WidgetConfigureActivity"
+            android:exported="true"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity="com.music.spotishit.widgetstudio"
+            android:theme="@android:style/Theme.DeviceDefault.Wallpaper.NoTitleBar">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_CONFIGURE" />
+            </intent-filter>
+        </activity>
 
         <!-- Local-network companion service that syncs configuration and streams downloaded tracks to paired TVs. -->
         <service
             android:name="com.music.spotui.tvsync.TvCompanionService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
+
+        <!-- Periodic check for new releases from followed artists, run by the system job scheduler. -->
+        <service
+            android:name="com.music.spotui.releases.NewReleaseJob"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+
+        <!-- Downloads new songs in playlists the listener keeps downloaded. -->
+        <service
+            android:name="com.music.spotui.downloads.KeptDownloadJob"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+
+        <!-- Writes the settings backup to the file the listener chose for automatic backups. -->
+        <service
+            android:name="com.music.spotui.stream.AutoBackupJob"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+
+        <!-- The Quick Settings tile: shows the current song and plays or pauses it. Only the
+             system user interface can bind it. -->
+        <service
+            android:name="com.music.spotui.qs.PlaybackTileService"
+            android:exported="true"
+            android:icon="@drawable/wgt_ic_play"
+            android:label="@string/app_name"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.service.quicksettings.TOGGLEABLE_TILE"
+                android:value="true" />
+        </service>
 
         <!-- Authentication service from the frozen Direct dex. -->
         <service
@@ -437,6 +579,13 @@
             android:name="com.music.spotui.extensions.ExtensionSignInActivity"
             android:exported="false"
             android:label="Sign in"
+            android:theme="@android:style/Theme.Material.NoActionBar" />
+
+        <!-- An Orpheon extension's own page (webview.page), shown in a locked WebView. -->
+        <activity
+            android:name="com.music.spotui.orpheon.OrpheonPageActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
             android:theme="@android:style/Theme.Material.NoActionBar" />
 
         <!-- Eight isolated process slots for sandboxed .sxt extensions (no network, no storage). -->

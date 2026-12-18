@@ -20,12 +20,16 @@
 }
 
 # Plugin contracts, sandboxed extension slots, Orpheon JS runtime, and Firefox plugin shims.
--keep class com.music.spotui.plugin.** { *; }
-# Sandboxed extensions run their code in a separate process whose Kotlin runtime is this APK's,
-# so the standard library and the coroutines runtime must survive shrinking intact: an extension
-# dex links against them by symbol and cannot fall back to its own copy.
--keep class kotlin.** { *; }
--keep class kotlinx.coroutines.** { *; }
+# Extensions link against the plugin API by symbol. The plugin host's own classes are called
+# only from app code, so R8 keeps what that code uses.
+-keep class com.music.spotui.plugin.api.** { *; }
+# Sandboxed extensions run their code in a separate process whose Kotlin standard library is
+# this APK's (ExtensionSlotService.ApiParentClassLoader resolves every kotlin.* class from the
+# host), so the standard library must survive shrinking intact: an extension dex links against it
+# by symbol and cannot fall back to its own copy. kotlinx.* is not shared with extensions; each
+# bundle carries its own coroutines. Kotlin metadata annotations are not read at run time (no
+# kotlin-reflect), so kotlin.Metadata is left out and R8 drops those annotations.
+-keep class !kotlin.Metadata,kotlin.** { *; }
 -keep class com.music.spotui.extensions.ExtensionSlot* { *; }
 -keep class com.music.spotui.orpheon.** { *; }
 -keep class com.music.spotui.webengine.** { *; }
@@ -37,11 +41,19 @@
 -keep class org.mozilla.javascript.Native** { *; }
 -keep class org.mozilla.javascript.Undefined { *; }
 -keep class org.mozilla.javascript.RhinoException** { *; }
+# Rhino loads part of its runtime by class name: VMBridge picks jdk18.VMBridge_jdk18, Context loads
+# regexp.RegExpImpl, and ScriptRuntime creates the typed arrays, ImporterTopLevel, JavaAdapter and
+# NativeContinuation through LazilyLoadedCtor, which calls each class's static init method by
+# reflection. With only the classes above kept, R8 removed VMBridge_jdk18 and Context.enter() failed
+# with "Failed to create VMBridge instance", so every Orpheon extension had no hooks. The whole
+# interpreted runtime is kept; the bytecode compiler, E4X, CommonJS and the debugger, which the
+# engine never uses (it runs at optimization level -1 without E4X), are left to R8.
+-keep class !org.mozilla.javascript.optimizer.**,!org.mozilla.javascript.xml.**,!org.mozilla.javascript.xmlimpl.**,!org.mozilla.javascript.commonjs.**,!org.mozilla.javascript.tools.**,org.mozilla.javascript.** { *; }
 
 # Direct playback boundary: keep every app class, reflective target and library surface that the
 # Direct classes in com.music.spotui.stream look up by name at runtime.
 -keep class com.music.spotui.stream.** { *; }
--keep class com.music.spotui.desk.DeskVolume { *; }
+-keep class com.music.spotui.audio.PlayerVolume { *; }
 -keep class com.music.spotui.lyrics.ResourceWeb { *; }
 -keep class com.music.spotui.lyrics.SpicyData { *; }
 -keep class com.music.spotui.recording.nb.NbDownload { *; }
@@ -56,8 +68,8 @@
 -keep class com.music.spotui.data.preferences.** { *; }
 -keep class com.music.spotui.ui.viewmodel.** { *; }
 -keep class com.metrolist.spotify.models.** { *; }
-# App classes that other app code reaches by member name (PlaybackReflect, DeskKit, DjReflect,
-# Refl and plain getMethod lookups). R8 inlines and removes members that only those lookups use,
+# App classes that other app code reaches by member name (PlaybackReflect, DjReflect, Refl
+# and plain getMethod lookups). R8 inlines and removes members that only those lookups use,
 # so without these keeps the lookups fail at run time. A 2026-12-08 audit of the release dex found
 # the offline Home and Library snapshot loader, smart shuffle, the Like action, the crossfade
 # filter, shuffle adoption after queue edits, the Direct handoff guard and the search artist sheet
@@ -74,7 +86,6 @@
 -keep class com.music.spotui.connect.ConnectSheet** { *; }
 -keep class com.music.spotui.connect.ConnectState** { *; }
 -keep class com.music.spotui.connect.auth.SpotifyToken** { *; }
--keep class com.music.spotui.desk.** { *; }
 -keep class com.music.spotui.di.** { *; }
 -keep class com.music.spotui.dj.** { *; }
 -keep class com.music.spotui.lyrics.Spicy** { *; }
@@ -99,7 +110,10 @@
 -keep class com.music.spotui.audio.BiquadFilter** { *; }
 -keep class com.metrolist.spotify.Spotify** { *; }
 
-# Media3 and WebKit classes referenced by the frozen Direct dex and PlaybackButtons reflection.
+# Media3 and WebKit classes whose members the Direct classes, the Canvas video player
+# (ResourceMedia), PlaybackSourceLabel and PlaybackButtons read by name on runtime objects. A
+# 2026-12-11 trial without these rules removed some of those members (for example
+# ExoPlayer.getAudioFormat and the DefaultLoadControl.Builder setters) and saved only 180 KB.
 -keep class androidx.media3.common.AudioAttributes** { *; }
 -keep class androidx.media3.common.C { *; }
 -keep class androidx.media3.common.Format { *; }
@@ -134,12 +148,18 @@
 -keep class androidx.media3.extractor.TrackOutput** { *; }
 -keep class androidx.media3.session.SessionCommand { *; }
 -keep class androidx.media3.session.CommandButton** { *; }
+# SpicyNotification keeps the media notification during a player swap by reading these
+# session service fields and methods by name.
+-keep class androidx.media3.session.MediaSessionService { *; }
+-keep class androidx.media3.session.MediaNotificationManager** { *; }
+-keep class androidx.media3.session.MediaNotification { *; }
+-keep class androidx.media3.session.MediaSession { public *; }
 -keep class androidx.webkit.Profile { *; }
 -keep class androidx.webkit.ProfileStore { *; }
 -keep class androidx.webkit.WebViewCompat { *; }
 -keep class androidx.webkit.WebViewFeature { *; }
 
-# Reflection targets used by Desk, Controls, Play, Dj, and LibraryHooks.
+# Reflection targets used by Controls, Play, Dj, and LibraryHooks.
 -keep class com.music.spotui.ui.navigation.MainBottomNavigationKt { *; }
 -keep class com.music.spotui.ui.navigation.Routes** { *; }
 -keep class com.music.spotui.ui.theme.ColorKt { *; }
@@ -192,7 +212,7 @@
 -keep class androidx.compose.ui.text.style.TextAlign { *; }
 -keep class androidx.compose.ui.text.style.TextDecoration { *; }
 -keep class androidx.compose.ui.viewinterop.AndroidView_androidKt { *; }
-# Further Compose entry points that Desk, LookUi and the library hooks call by name. Without
+# Further Compose entry points that LookUi and the library hooks call by name. Without
 # these keeps R8 renames them and the lookups return null, which crashed the Library screen.
 -keep class androidx.compose.animation.AnimationModifierKt { *; }
 -keep class androidx.compose.animation.core.AnimationSpecKt { *; }
@@ -205,7 +225,7 @@
 -keep class androidx.compose.foundation.layout.OffsetKt { *; }
 -keep class androidx.compose.foundation.layout.RowScopeInstance { *; }
 -keep class androidx.compose.foundation.layout.WindowInsetsPadding_androidKt { *; }
-# SeekStyle reads SliderState.isDragging for imported seek bar skins; DeskRows calls ColumnScope.weight.
+# SeekStyle reads SliderState.isDragging for imported seek bar skins.
 -keep class androidx.compose.material3.SliderState { *; }
 -keep class androidx.compose.foundation.layout.ColumnScope** { *; }
 -keep class androidx.compose.foundation.lazy.LazyDslKt { *; }
@@ -222,7 +242,7 @@
 -keep class androidx.lifecycle.ViewModelStoreOwner { *; }
 -keep class androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner { *; }
 -keep class androidx.navigation.NavController** { *; }
-# The search overlay and the desktop shell read destination routes and register Back callbacks.
+# The search overlay reads destination routes and registers Back callbacks.
 -keep class androidx.navigation.NavDestination** { *; }
 -keep class androidx.navigation.compose.ComposeNavigator** { *; }
 -keep class androidx.activity.OnBackPressedDispatcher { *; }
@@ -236,6 +256,10 @@
 -keep class kotlin.coroutines.intrinsics.IntrinsicsKt { *; }
 -keep class kotlin.jvm.functions.Function* { *; }
 -keep class kotlinx.coroutines.flow.FlowCollector { *; }
+# DjReflect and PlaybackReflect call collect, getValue and setValue on flows by name.
+-keepclassmembers interface kotlinx.coroutines.flow.Flow { *** collect(...); }
+-keepclassmembers interface kotlinx.coroutines.flow.StateFlow { *** getValue(); }
+-keepclassmembers interface kotlinx.coroutines.flow.MutableStateFlow { *** getValue(); *** setValue(...); }
 
 # Compile-only frozen Direct stubs and optional dependencies.
 -dontwarn com.music.spotui.stream.DirectCdm**
@@ -262,3 +286,7 @@
 -dontwarn okio.**
 -dontwarn com.google.re2j.**
 -dontwarn javax.script.**
+
+# The image loader creates this module by name from its manifest meta-data entry
+# (ImageDiskCache.kt), so its class name and no-argument constructor must stay.
+-keep class com.music.spotui.ui.ImageLoaderModule { <init>(); }

@@ -134,6 +134,15 @@ public final class LookGlass {
     private static final RectF tmp = new RectF();
     static { stroke.setStyle(Paint.Style.STROKE); }
 
+    /**
+     * The colour stops of the gradient behind the bottom bar and mini player, as alphas of the
+     * background colour at evenly spaced positions from top to bottom, for strip strength [k].
+     * It starts fully transparent, so the strip has no visible top edge.
+     */
+    public static float[] stripAlphas(float k) {
+        return new float[]{0f, 0.55f * k, 0.72f * k, 0.88f * k};
+    }
+
     public static int alpha(int c, float a) { return (Math.round(Math.max(0, Math.min(1, a)) * 255) << 24) | (c & 0xffffff); }
     public static int mix(int a, int b, float t) {
         t = Math.max(0, Math.min(1, t));
@@ -145,22 +154,69 @@ public final class LookGlass {
 
     static boolean lens() { return Build.VERSION.SDK_INT >= 33; }
 
+    /** No drop shadow. */
+    public static final int SHADOW_NONE = 0;
+    /** A drop shadow that spreads around every side of the surface. */
+    public static final int SHADOW_ALL = 1;
+    /**
+     * A drop shadow that stays below the surface's top edge, so it never darkens what sits
+     * directly above it. The bottom bar uses it because the mini player sits just above.
+     */
+    public static final int SHADOW_BELOW = 2;
+
+    /** The mask blur radius in pixels for a shadow of [amount] (0 to 1). */
+    static float shadowBlur(float density, float amount) { return (5f + 15f * amount) * density; }
+
+    /**
+     * How far past its rectangle a mask blur of [blur] pixels stays visible: Skia turns the
+     * radius into a standard deviation of about 0.58 times the radius, and three of those reach
+     * about 1.75 times the radius.
+     */
+    static float blurReach(float blur) { return blur * 1.75f + 2f; }
+
+    /**
+     * Places the shadow rectangle for surface [r] in [out]. With [SHADOW_BELOW] the rectangle
+     * starts low enough that the blur fades out before it reaches [r]'s top edge. Returns false
+     * when no shadow should be drawn, including a surface too short to keep its shadow below.
+     */
+    static boolean shadowRect(RectF r, float density, float amount, int mode, RectF out) {
+        if (mode == SHADOW_NONE || amount <= 0.01f) return false;
+        float d = density;
+        out.set(r.left + 2 * d, r.top + (2f + 4f * amount) * d, r.right - 2 * d, r.bottom + (2f + 5f * amount) * d);
+        if (mode == SHADOW_BELOW) {
+            float top = r.top + blurReach(shadowBlur(d, amount));
+            if (top > out.bottom - d) return false;
+            out.top = Math.max(out.top, top);
+        }
+        return true;
+    }
+
     public static void shadow(Canvas c, Scene s, RectF r, float radius, float amount) {
-        if (amount <= 0.01f) return;
+        shadow(c, s, r, radius, amount, SHADOW_ALL);
+    }
+
+    public static void shadow(Canvas c, Scene s, RectF r, float radius, float amount, int mode) {
         float d = s.density;
-        float blur = (5f + 15f * amount) * d;
+        if (!shadowRect(r, d, amount, mode, tmp)) return;
         shade.setColor(alpha(0xff000000, 0.18f + 0.4f * amount));
-        shade.setMaskFilter(new BlurMaskFilter(blur, BlurMaskFilter.Blur.NORMAL));
-        tmp.set(r.left + 2 * d, r.top + (2f + 4f * amount) * d, r.right - 2 * d, r.bottom + (2f + 5f * amount) * d);
+        shade.setMaskFilter(new BlurMaskFilter(shadowBlur(d, amount), BlurMaskFilter.Blur.NORMAL));
         c.drawRoundRect(tmp, radius, radius, shade);
         shade.setMaskFilter(null);
     }
 
     public static void material(Canvas c, Scene s, Slot slot, RectF r, float radius, int material, boolean nav, boolean docked) {
+        material(c, s, slot, r, radius, material, nav, docked, SHADOW_ALL);
+    }
+
+    /**
+     * Draws a surface in [material]. [shadow] is one of [SHADOW_NONE], [SHADOW_ALL] or
+     * [SHADOW_BELOW]; docked and outlined surfaces never get a shadow.
+     */
+    public static void material(Canvas c, Scene s, Slot slot, RectF r, float radius, int material, boolean nav, boolean docked, int shadow) {
         if (material == Looks.CLEAR || r.width() < 1 || r.height() < 1) return;
         Looks.Look l = s.look; float d = s.density; int[] p = s.colors;
         radius = Math.max(0, Math.min(radius, Math.min(r.width(), r.height()) / 2f));
-        if (!docked && material != Looks.OUTLINE) shadow(c, s, r, radius, l.f(Looks.GLASS_SHADOW));
+        if (!docked && material != Looks.OUTLINE) shadow(c, s, r, radius, l.f(Looks.GLASS_SHADOW), shadow);
         switch (material) {
             case Looks.SOLID: {
                 int base = cover(s, nav ? p[1] : p[2], 0.22f);

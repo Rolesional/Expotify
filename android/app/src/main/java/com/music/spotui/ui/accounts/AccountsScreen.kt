@@ -29,7 +29,6 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.ui.draw.scale
-import com.music.spotui.desk.Desk
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -59,6 +58,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -176,7 +176,15 @@ fun AccountsScreen(
 
     Box(Modifier.fillMaxSize().background(BrandNight)) {
         SignatureBackdrop(intensity = if (hasAccounts) 0.55f else 0.9f)
-        Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()) {
+        // Wide windows keep the page at a readable width.
+        Column(
+            Modifier
+                .align(Alignment.TopCenter)
+                .widthIn(max = 640.dp)
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding(),
+        ) {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 modifier = Modifier
@@ -378,7 +386,6 @@ fun AccountsScreen(
  */
 @Composable
 private fun OrbitHero(modifier: Modifier = Modifier) {
-    val still = Desk.staticAmbience()
     val transition = rememberInfiniteTransition(label = "orbit")
     val turn by transition.animateFloat(
         initialValue = 0f,
@@ -392,7 +399,7 @@ private fun OrbitHero(modifier: Modifier = Modifier) {
         animationSpec = infiniteRepeatable(tween(2_400, easing = FastOutSlowInEasing), RepeatMode.Reverse),
         label = "orbit-bob",
     )
-    val angle = if (still) 30f else turn
+    val angle = turn
     Box(modifier = modifier.size(220.dp), contentAlignment = Alignment.Center) {
         // The ring the bubbles travel on.
         Canvas(Modifier.size(176.dp)) {
@@ -411,7 +418,7 @@ private fun OrbitHero(modifier: Modifier = Modifier) {
                 modifier = Modifier
                     .offset(
                         x = radius * kotlin.math.cos(radians).toFloat(),
-                        y = radius * kotlin.math.sin(radians).toFloat() * 0.92f + (if (still) 0f else bob * 3f).dp,
+                        y = radius * kotlin.math.sin(radians).toFloat() * 0.92f + (bob * 3f).dp,
                     )
                     .scale(0.82f + 0.22f * depth),
             ) {
@@ -1020,7 +1027,6 @@ private fun PrefetchCard(
     val needed = SpotifyAccountPool.SPREAD_MIN_ADDED
     val locked = added < needed
     val shape = RoundedCornerShape(26.dp)
-    val still = Desk.staticAmbience()
     val transition = rememberInfiniteTransition(label = "prefetch")
     val shimmer by transition.animateFloat(
         initialValue = 0f,
@@ -1052,7 +1058,7 @@ private fun PrefetchCard(
             )
             .drawBehind {
                 // A light travels around the border while the card is lit.
-                val sweep = if (still) 0.3f else shimmer
+                val sweep = shimmer
                 val head = (sweep + 0.14f).coerceAtMost(1f)
                 drawRoundRect(
                     brush = Brush.sweepGradient(
@@ -1075,7 +1081,7 @@ private fun PrefetchCard(
                 Box(
                     Modifier
                         .size(56.dp)
-                        .scale(if (still) 1f else 0.8f + 0.2f * pulse)
+                        .scale(0.8f + 0.2f * pulse)
                         .clip(CircleShape)
                         .background(Brush.radialGradient(listOf(BrandRedHot.copy(alpha = 0.6f * lit), Color.Transparent))),
                 )
@@ -1152,7 +1158,7 @@ private fun PrefetchCard(
                                     filled -> Brush.horizontalGradient(listOf(BrandRed, BrandRedHot))
                                     next -> Brush.horizontalGradient(
                                         listOf(
-                                            BrandRedHot.copy(alpha = 0.18f + 0.22f * (if (still) 0.5f else pulse)),
+                                            BrandRedHot.copy(alpha = 0.18f + 0.22f * pulse),
                                             Color.White.copy(alpha = 0.1f),
                                         ),
                                     )

@@ -37,6 +37,30 @@ object OrpheonTracks {
         "ahead" to ahead,
     )
 
+    /**
+     * Maps a queued [song] to the track object of `track`, `playback` and `queue` events, with its
+     * cover address.
+     */
+    fun forSong(context: android.content.Context, song: com.music.spotui.data.entity.SongsModel): Map<String, Any?> {
+        val descriptor = com.music.spotui.stream.PluginRoutes.descriptor(
+            song,
+            com.music.spotui.stream.PluginRoutes.playbackTier(context),
+            pinned = false,
+        )
+        val cover = song.coverUri.takeIf { it.startsWith("https://") }
+        return map(descriptor, quality(descriptor.preferredQuality)) + mapOf("cover" to cover)
+    }
+
+    /**
+     * True for the quality tiers whose listeners asked for lossless audio. An Orpheon answer for
+     * these tiers counts only when it is lossless, so a lossy answer does not take the place of a
+     * lossless source later in the order.
+     */
+    fun wantsLossless(tier: String): Boolean = when (tier.lowercase()) {
+        PluginContract.Quality.LOSSLESS, PluginContract.Quality.HIRES, PluginContract.Quality.ATMOS -> true
+        else -> false
+    }
+
     /** Maps a Spotishit quality tier to the Orpheon quality word. */
     fun quality(tier: String): String = when (tier.lowercase()) {
         PluginContract.Quality.HIRES, PluginContract.Quality.ATMOS -> "hi-res"

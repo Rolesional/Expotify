@@ -192,11 +192,58 @@ object PredictiveCache {
      */
     fun onContextOpened(context: Context, contextId: String, songs: List<SongsModel>) {
         if (songs.isEmpty()) return
+        // A list that loads page by page reports each longer version. The first report is
+        // handled at once; later ones within CONTEXT_COALESCE_MS are combined into a single pass
+        // over the newest list, so earlier rows are not offered again for every page.
+        val now = android.os.SystemClock.elapsedRealtime()
+        val last = contextOffers[contextId]
+        if (last != null && now - last < CONTEXT_COALESCE_MS) {
+            contextTrailing.remove(contextId)?.cancel(false)
+            val app = context.applicationContext
+            // The delayed pass belongs to the cache state it was scheduled in: when [cancelAll]
+            // runs before it, the visit is still recorded but nothing is cached ahead. When the
+            // listening history was cleared before it, the visit is not recorded either.
+            val generation = clearGeneration.get()
+            val history = ListeningSignals.historyEpoch()
+            contextTrailing[contextId] = timer.schedule({
+                contextTrailing.remove(contextId)
+                contextOffers[contextId] = android.os.SystemClock.elapsedRealtime()
+                runCatching { handleContextOpened(app, contextId, songs, generation, history) }
+            }, CONTEXT_TRAILING_MS, TimeUnit.MILLISECONDS)
+            contextOffers[contextId] = now
+            return
+        }
+        if (contextOffers.size > 64) contextOffers.clear()
+        contextOffers[contextId] = now
+        handleContextOpened(context, contextId, songs)
+    }
+
+    private const val CONTEXT_COALESCE_MS = 2_000L
+    private const val CONTEXT_TRAILING_MS = 900L
+    private val contextOffers = ConcurrentHashMap<String, Long>()
+    private val contextTrailing = ConcurrentHashMap<String, java.util.concurrent.ScheduledFuture<*>>()
+
+    private fun handleContextOpened(
+        context: Context,
+        contextId: String,
+        songs: List<SongsModel>,
+        observed: Long = clearGeneration.get(),
+        history: Long = ListeningSignals.historyEpoch(),
+    ) {
+        // Scheduled before the listening history was cleared: the visit belongs to the history
+        // that was removed, so it is not recorded again.
+        if (history != ListeningSignals.historyEpoch()) return
+        if (observed != clearGeneration.get()) {
+            // Scheduled before the cache was cleared: record the visit only.
+            ListeningSignals.initialize(context.applicationContext)
+            ListeningSignals.rememberContextOpened(contextId, songs)
+            return
+        }
         if (com.music.spotui.BuildConfig.IS_TV) com.music.spotui.tvsync.PhoneStreamClient.hint(context, "context", songs.take(30), contextId)
         ListeningSignals.initialize(context.applicationContext)
-        ListeningSignals.remember(songs)
-        val visited = ListeningSignals.contextVisits(contextId) >= 0.5
-        ListeningSignals.noteContextOpened(contextId, songs.mapNotNull { it.spotifyTrackId.takeIf { id -> id.length == 22 } })
+        // The songs and the visit are recorded together, so the history is trimmed only after
+        // the visit counts towards the songs it showed.
+        val visited = ListeningSignals.rememberContextOpened(contextId, songs) >= 0.5
         if (!enabled(context)) return
         val conditions = BackgroundBudget.conditions(context)
         if (!BackgroundBudget.allows(conditions, BackgroundBudget.Work.CONTEXT)) return
@@ -207,7 +254,8 @@ object PredictiveCache {
             BackgroundBudget.visibleRows(conditions, if (ListeningSignals.contextVisits(contextId) >= 2.5) 30 else 8)
         }
         val batch = batchSeq.incrementAndGet()
-        val generation = clearGeneration.get()
+        val generation = observed
+        if (generation != clearGeneration.get()) return
         timer.execute {
             val candidates = songs.asSequence()
                 .filter { it.spotifyTrackId.length == 22 && it.url.isNotBlank() }
@@ -249,7 +297,8 @@ object PredictiveCache {
             PlaybackCache.retainLikedIntros(emptyList())
             return
         }
-        val liked = api.feedCache.likedSongs(account).orEmpty()
+        // The list in memory is used when present, so the saved copy is not read a second time.
+        val liked = (Api.likedSongs ?: api.feedCache.likedSongs(account)).orEmpty()
         PlaybackCache.retainLikedIntros(liked)
         val conditions = BackgroundBudget.conditions(context)
         if (!allowsLibraryPass(conditions) || NetworkNotice.isPoorOrOffline(context)) return
@@ -378,9 +427,41 @@ object PredictiveCache {
             val song = laneSongs.pollFirst() ?: return
             if (isDownloaded(context, song) || downloadedPathForQuery(context, song.url) != null) continue
             if (findSpotifyCachedPath(context, song, 32L * 1024L) != null) continue
+            if (readyInPlaybackCache(context, song)) continue
             val route = laneRoute(context, song) ?: continue
             warm(context, Job(song, Tier.LIBRARY, wholeSong = true, batch = 0L, index = 0), route, C.LENGTH_UNSET.toLong())
         }
+    }
+
+    /**
+     * True when the playback cache already holds a copy of [song] that a tap starts from at once:
+     * enough of it from an extension ahead of Sidify in the order, or the whole song from Sidify.
+     * Such a song needs no licence from the library lane; before this check the lane spent its
+     * hourly allowance on the same leading songs again after every library pass.
+     */
+    private fun readyInPlaybackCache(context: Context, song: SongsModel): Boolean {
+        val trackId = song.spotifyTrackId
+        if (trackId.length != 22) return false
+        val tier = PluginRoutes.playbackTier(context)
+        val canonical = "spotify:track:$trackId"
+        val keys = runCatching { PlaybackCache.cache(context).keys }.getOrDefault(emptySet())
+        if (keys.isEmpty()) return false
+        for (row in PluginRoutes.sourceRows(context, tier)) {
+            val providerId = row.providerId
+            if (providerId == ProviderDefaults.DIRECT_ID || providerId.startsWith(OrpheonRuntime.PROVIDER_PREFIX)) continue
+            val sidify = providerId == SpotifyAccountPool.SIDIFY_ID
+            val ready = PlaybackCache.cachedExtensionAsset(
+                keys = keys,
+                keyPrefix = PlaybackCache.extensionKey(providerId, tier, canonical, ""),
+                preferredAsset = PlaybackCache.externalAssetKey(providerId, tier, trackId),
+            ) { key ->
+                if (sidify) PlaybackCache.isFullyCached(context, key)
+                else PlaybackCache.hasInstantStart(context, key)
+            } != null
+            if (ready) return true
+            if (sidify) return false
+        }
+        return false
     }
 
     /** Sidify's route for [song] in the library lane, or null when another source serves it. */
@@ -829,6 +910,13 @@ object PredictiveCache {
                 lastRouteReason.set("${row.providerId} rate limited for ${(waitMs + 999L) / 1000L} s")
                 continue
             }
+            // A provider whose server failed several requests in a row is left alone by
+            // background work for a while; the next source is cached instead.
+            val heldMs = host.dispatcher.backgroundHoldRemainingMs(row.providerId)
+            if (heldMs > 0L) {
+                lastRouteReason.set("${row.providerId} failing, held for ${(heldMs + 999L) / 1000L} s")
+                continue
+            }
             if (!BackgroundBudget.mayStartExternalForPrefetch(context) &&
                 !host.bindingManager.isBound(external.pluginId)
             ) {
@@ -1004,10 +1092,15 @@ object PredictiveCache {
             val tried = HashSet<String>()
             var attempts = 0
             while (!warmOnce(context, job, current, targetBytes) && current is Route.External && attempts < 2) {
-                if (isStaleVisible(job) || pending[job.key] !== job) break
                 tried += current.providerId
                 val alternate = routeFor(context, job.song, job.tier, skip = tried) ?: break
                 if (alternate.providerId in tried) break
+                // A row that left the screen, or a job a newer offer of the same song replaced,
+                // gets no further extension lookups. A Direct offer is still made: it only joins
+                // the paced DirectPrefetch list, where newer and higher-priority offers go
+                // first, and it is the only way a song the extensions ahead cannot serve gets a
+                // copy before it is tapped.
+                if ((isStaleVisible(job) || pending[job.key] !== job) && alternate !is Route.Direct) break
                 current = alternate
                 attempts++
             }
@@ -1028,7 +1121,7 @@ object PredictiveCache {
                 val priority = directPriority(job.tier)
                 val queued = priority != null &&
                     DirectPrefetch.offer(context, job.song, priority, workOf(job.tier))
-                count(if (queued) "direct-queued" else "direct-only")
+                count(if (queued) "direct-queued" else "direct-only", job)
                 true
             }
         }
@@ -1058,10 +1151,19 @@ object PredictiveCache {
         }
         val url = stream.streamUrl?.takeIf { it.isNotBlank() && stream.transportType == PluginContract.TransportType.URL }
             ?: return
+        // Playlists and manifests are read as many files and are not cached ahead as one file.
+        if (com.music.spotui.plugin.host.media.PluginStreamBridge.isSegmentedStream(url, stream.audio?.mimeType)) {
+            count("segmented stream", job)
+            return
+        }
         val asset = stream.extras.getString(PluginContract.ExtraKeys.MEDIA_CACHE_KEY)?.takeIf { it.isNotBlank() } ?: url
         val key = PlaybackCache.extensionKey(route.providerId, route.tier, canonical, asset)
         val length = stream.audio?.contentLengthBytes ?: -1L
-        PlaybackCache.dropIfDifferentFile(context, key, length)
+        // A different copy that a player reads now stays, and this stream is not cached ahead.
+        if (!PlaybackCache.admitStream(context, key, length)) {
+            count("copy in use", job)
+            return
+        }
         PlaybackCache.recordStreamMetadata(
             context = context,
             key = key,
@@ -1197,7 +1299,10 @@ object PredictiveCache {
             count("mismatched stream", job)
             return false
         }
-        if (!stream.seekable) {
+        if (!stream.seekable ||
+            (stream.transportType == PluginContract.TransportType.URL &&
+                com.music.spotui.plugin.host.media.PluginStreamBridge.isSegmentedStream(stream.streamUrl, stream.audio?.mimeType))
+        ) {
             runCatching { stream.streamFd?.close() }
             runCatching { stream.introPrefixFd?.close() }
             return true
@@ -1228,7 +1333,13 @@ object PredictiveCache {
                 runCatching { stream.streamFd?.statSize ?: -1L }.getOrDefault(-1L)
             } else -1L
         }
-        PlaybackCache.dropIfDifferentFile(context, key, length)
+        // A different copy that a player reads now stays, and this stream is not cached ahead.
+        if (!PlaybackCache.admitStream(context, key, length)) {
+            runCatching { stream.streamFd?.close() }
+            runCatching { stream.introPrefixFd?.close() }
+            count("copy in use", job)
+            return true
+        }
         PlaybackCache.recordStreamMetadata(
             context = context,
             key = key,

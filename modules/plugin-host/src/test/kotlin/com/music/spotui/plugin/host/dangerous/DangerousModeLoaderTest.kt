@@ -30,6 +30,7 @@ import com.music.spotui.plugin.host.trust.PluginTrustStore
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -61,13 +62,13 @@ class FakeDangerousEntry : DangerousPluginEntry {
 class DangerousModeLoaderTest {
 
     @Test
-    fun dangerousLoaderUsesTheWholeAppClassLoaderAsParent() {
+    fun dangerousLoaderResolvesHostClassesThroughTheWholeAppClassLoader() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val appClassLoader = javaClass.classLoader!!
         val loader = AndroidDangerousClassLoaderFactory(context, appClassLoader)
             .createPathClassLoader("", null)
 
-        assertSame(appClassLoader, loader.parent)
+        assertSame(appClassLoader, loader.parent?.parent)
         assertSame(
             PluginContract::class.java,
             Class.forName(PluginContract::class.java.name, false, loader),
@@ -77,6 +78,11 @@ class DangerousModeLoaderTest {
             com.music.spotui.plugin.host.registry.ProviderRegistry::class.java,
         )) {
             assertSame(hostClass, Class.forName(hostClass.name, false, loader))
+        }
+        // The host's reduced copy of kotlinx.coroutines is not handed to plugins; a plugin that
+        // uses the library loads the copy bundled in its own APK.
+        assertThrows(ClassNotFoundException::class.java) {
+            Class.forName("kotlinx.coroutines.Dispatchers", false, loader)
         }
     }
 

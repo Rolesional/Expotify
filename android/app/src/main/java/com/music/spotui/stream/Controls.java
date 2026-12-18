@@ -136,7 +136,14 @@ public final class Controls {
         int count = Math.min(3, presses);
         presses = 0;
         Context c = SoundFx.context();
-        if (c != null && count > 0) run(c, action(c, "head_" + count));
+        if (c == null || count <= 0) return;
+        String action = action(c, "head_" + count);
+        // While a podcast episode plays, presses set to next or previous skip within it.
+        if ((action.equals("next") || action.equals("previous")) && com.music.spotui.podcast.PodcastExtras.skipsInstead(c)) {
+            com.music.spotui.podcast.PodcastExtras.skip(c, action.equals("next"));
+            return;
+        }
+        run(c, action);
     }
 
     public static boolean mediaButton(Intent intent) {
@@ -151,6 +158,18 @@ public final class Controls {
                     presses++;
                     main().removeCallbacks(FIRE);
                     main().postDelayed(FIRE, presses >= 3 ? 0 : 420);
+                }
+                return true;
+            }
+            // Headset, Bluetooth and car buttons skip within a podcast episode when that option is on.
+            boolean skipKey = code == KeyEvent.KEYCODE_MEDIA_NEXT || code == KeyEvent.KEYCODE_MEDIA_PREVIOUS
+                    || code == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD || code == KeyEvent.KEYCODE_MEDIA_REWIND
+                    || code == KeyEvent.KEYCODE_MEDIA_SKIP_FORWARD || code == KeyEvent.KEYCODE_MEDIA_SKIP_BACKWARD;
+            if (skipKey && com.music.spotui.podcast.PodcastExtras.skipsInstead(c)) {
+                boolean forward = code == KeyEvent.KEYCODE_MEDIA_NEXT || code == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD
+                        || code == KeyEvent.KEYCODE_MEDIA_SKIP_FORWARD;
+                if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+                    com.music.spotui.podcast.PodcastExtras.skip(c, forward);
                 }
                 return true;
             }

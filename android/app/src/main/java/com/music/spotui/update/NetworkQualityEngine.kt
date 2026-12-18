@@ -38,6 +38,12 @@ data class NetworkEvaluation(
     val stuckStartActive: Boolean,
     val stuckSongTitle: String,
     val retryAfterMs: Long?,
+    /**
+     * True when [state] is [NetworkState.LIMITED] only because playback sources were slow to
+     * start or answer, while the device's connection showed no sign of trouble: no low link
+     * bandwidth and no slow or timed-out request to the app's own services.
+     */
+    val slowSourceOnly: Boolean = false,
 )
 
 /**
@@ -85,6 +91,11 @@ class NetworkQualityEngine(
     private var appLimitedUntilMs: Long = 0L
     private var appLimitedReason: String = ""
 
+    // Time of the last timeout or slow response from a request that does not depend on a playback
+    // source (the app's own services). While it is recent, a limited state is attributed to the
+    // connection; otherwise slow starts and source timeouts are attributed to the sources.
+    private var networkEvidenceAtMs: Long = 0L
+
     private var shownState: NetworkState = NetworkState.ONLINE
     private var shownReason: String = "init"
     private var shownAtMs: Long = 0L
@@ -98,6 +109,7 @@ class NetworkQualityEngine(
             timeoutTimestamps.clear()
             slowByteTimestamps.clear()
             appLimitedUntilMs = nowMs
+            networkEvidenceAtMs = 0L
         }
         snapshot = next
     }
@@ -178,8 +190,15 @@ class NetworkQualityEngine(
         }
     }
 
+    /**
+     * Records a timed-out request. [sourceSide] is true when the request went to a playback source
+     * (an extension or an address it returned), so the timeout says more about that source than
+     * about the device's connection.
+     */
+    @JvmOverloads
     @Synchronized
-    fun recordTimeout(nowMs: Long) {
+    fun recordTimeout(nowMs: Long, sourceSide: Boolean = false) {
+        if (!sourceSide) networkEvidenceAtMs = nowMs
         recordTimeoutLocked(nowMs)
     }
 
@@ -194,9 +213,12 @@ class NetworkQualityEngine(
         }
     }
 
+    /** Records a slow first response; [sourceSide] has the meaning described at [recordTimeout]. */
+    @JvmOverloads
     @Synchronized
-    fun recordSlowFirstBytes(elapsedMs: Long, nowMs: Long) {
+    fun recordSlowFirstBytes(elapsedMs: Long, nowMs: Long, sourceSide: Boolean = false) {
         if (elapsedMs < slowFirstByteThresholdMs) return
+        if (!sourceSide) networkEvidenceAtMs = nowMs
         slowByteTimestamps.addLast(nowMs)
         pruneOlderThan(slowByteTimestamps, nowMs - slowByteWindowMs)
         if (elapsedMs >= severeFirstByteThresholdMs || slowByteTimestamps.size >= repeatedSlowByteThreshold) {
@@ -216,6 +238,7 @@ class NetworkQualityEngine(
         if (rawNet != NetworkState.ONLINE || isStartStuckLocked(nowMs)) return
         timeoutTimestamps.clear()
         slowByteTimestamps.clear()
+        networkEvidenceAtMs = 0L
         if (appLimitedUntilMs > nowMs) {
             appLimitedUntilMs = minOf(appLimitedUntilMs, nowMs + 500L)
         }
@@ -233,6 +256,7 @@ class NetworkQualityEngine(
         slowByteTimestamps.clear()
         appLimitedUntilMs = 0L
         appLimitedReason = ""
+        networkEvidenceAtMs = 0L
         shownState = NetworkState.ONLINE
         shownReason = "init"
         shownAtMs = 0L
@@ -317,12 +341,15 @@ class NetworkQualityEngine(
             retryAfterMs = minOfNullable(retryAfterMs, untilAppExpires)
         }
 
+        val networkEvidence = rawNet == NetworkState.LIMITED ||
+            (networkEvidenceAtMs > 0L && nowMs - networkEvidenceAtMs <= timeoutWindowMs)
         return NetworkEvaluation(
             state = shownState,
             reason = shownReason,
             stuckStartActive = stuckActive && shownState == NetworkState.LIMITED,
             stuckSongTitle = if (stuckActive && shownState == NetworkState.LIMITED) stuckTitle else "",
             retryAfterMs = retryAfterMs,
+            slowSourceOnly = shownState == NetworkState.LIMITED && !networkEvidence,
         )
     }
 

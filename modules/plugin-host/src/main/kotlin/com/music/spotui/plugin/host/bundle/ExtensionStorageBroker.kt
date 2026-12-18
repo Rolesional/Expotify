@@ -23,7 +23,9 @@ import java.nio.charset.StandardCharsets
  * Key-value settings are persisted in `kv.json` using atomic temp-file replacement. Files
  * opened through [openFile] are placed under `files/` or `cache/` (for names starting with
  * `"cache/"`). When writes approach [quotaBytes], the oldest files under `cache/` are evicted
- * first; writes that still exceed the quota are refused.
+ * first; writes that still exceed the quota are refused. Opening an existing file for reading
+ * is never refused for quota reasons, so an extension that has reached its quota can still
+ * serve the files it already stored and trim them itself.
  */
 class ExtensionStorageBroker(
     private val dataDir: File,
@@ -141,7 +143,10 @@ class ExtensionStorageBroker(
     override fun openFile(name: String?, mode: String?): ParcelFileDescriptor? = synchronized(lock) {
         val target = resolveSafeFile(name) ?: return null
         val parsedMode = parseMode(mode) ?: return null
-        val isWrite = (parsedMode and (ParcelFileDescriptor.MODE_WRITE_ONLY or ParcelFileDescriptor.MODE_READ_WRITE)) != 0
+        // MODE_READ_WRITE is MODE_READ_ONLY | MODE_WRITE_ONLY, so the write bit alone tells a
+        // write from a read. Testing against MODE_READ_WRITE would also match MODE_READ_ONLY and
+        // apply the write quota to plain reads.
+        val isWrite = (parsedMode and ParcelFileDescriptor.MODE_WRITE_ONLY) != 0
 
         if (isWrite) {
             evictCacheToQuotaLocked()
@@ -305,7 +310,13 @@ class ExtensionStorageBroker(
     }
 
     companion object {
-        const val DEFAULT_QUOTA_BYTES: Long = 200L * 1024L * 1024L
+        /**
+         * Per-extension storage limit. Extensions that keep whole audio files for instant
+         * starts manage their own least-recently-used limit (the Sidify extension defaults to
+         * 512 MB); this limit sits above those so the extension's own trimming runs first and
+         * the host limit only stops runaway growth.
+         */
+        const val DEFAULT_QUOTA_BYTES: Long = 1024L * 1024L * 1024L
         private const val KV_FILE_NAME = "kv.json"
         private const val FILES_DIR_NAME = "files"
         private const val CACHE_DIR_NAME = "cache"

@@ -34,6 +34,9 @@ public final class SpicyNativeMotion {
     private static final double SLEEP_VELOCITY_SQ_LIMIT = 1e-2 * 1e-2;
     private static final double EPS = 1e-5;
     private static final double TWO_PI = 2.0 * Math.PI;
+    public static final long INSTRUMENTAL_BREAK_MS = 3_000L;
+    public static final long PAUSE_DOTS_HIDE_BEFORE_VOCALS_MS = 500L;
+    public static final long PAUSE_DOTS_SETTLE_BEFORE_VOCALS_MS = 550L;
     private static final Pattern RTL_PATTERN =
             Pattern.compile("[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufeff]");
 
@@ -57,6 +60,21 @@ public final class SpicyNativeMotion {
             new CubicSpline(new double[] {0, 0.6, 1}, new double[] {0, 1, 1});
     private static final CubicSpline DOT_OPACITY =
             new CubicSpline(new double[] {0, 0.6, 1}, new double[] {0.35, 1, 1});
+
+    /** A reusable sample of the original Spotishit instrumental dot animation. */
+    public static final class PauseDot {
+        public double scale;
+        public double y;
+        public double glow;
+        public float opacity;
+
+        public void update(double fraction) {
+            scale = DOT_SCALE.at(fraction);
+            y = DOT_Y.at(fraction);
+            glow = DOT_GLOW.at(fraction);
+            opacity = (float) clamp(DOT_OPACITY.at(fraction), 0.25, 1.0);
+        }
+    }
 
     /** Natural cubic spline interpolation matching the web renderer curves. */
     public static final class CubicSpline {
@@ -377,6 +395,8 @@ public final class SpicyNativeMotion {
         public final boolean opposite;
         public final List<WordTiming> words;
         public final List<LineData> background;
+        /** The line in the listener's translation language, or an empty string. */
+        public String translation = "";
 
         public LineData(
                 String text,
@@ -535,6 +555,10 @@ public final class SpicyNativeMotion {
         public float height;
         public float bottomMargin;
         public Object staticLayout;
+        /** The laid-out translation under the line, or null. */
+        public Object translationLayout;
+        /** Height of the lyric text itself, without the translation under it. */
+        public float textHeight;
 
         public RowState(LineData line, int group, RowKind kind, long groupEndMs, boolean gapHidden) {
             this.line = line;
@@ -634,7 +658,9 @@ public final class SpicyNativeMotion {
                 if (b != null) bg.add(parseLine(b));
             }
         }
-        return new LineData(text, roman, start, end, opposite, words, bg);
+        LineData parsed = new LineData(text, roman, start, end, opposite, words, bg);
+        parsed.translation = obj.optString("translation", "").trim();
+        return parsed;
     }
 
     private static String providerDisplayName(String value) {
@@ -827,8 +853,10 @@ public final class SpicyNativeMotion {
             bgs.add(displayLine(bg, romanized));
         }
         if (!romanized || line.roman == null || line.roman.isEmpty() || line.roman.equals(line.text)) {
-            return new LineData(
+            LineData same = new LineData(
                     line.text, line.roman, line.startMs, line.endMs, line.opposite, line.words, bgs);
+            same.translation = line.translation;
+            return same;
         }
         boolean timed = !line.words.isEmpty();
         if (timed) {
@@ -846,8 +874,10 @@ public final class SpicyNativeMotion {
                         w.romanFrom, w.romanTo, w.romanFrom, w.romanTo, w.startMs, w.endMs));
             }
         }
-        return new LineData(
+        LineData romanLine = new LineData(
                 line.roman, line.roman, line.startMs, line.endMs, line.opposite, mappedWords, bgs);
+        romanLine.translation = line.translation;
+        return romanLine;
     }
 
     private static RowState createRow(
@@ -855,7 +885,7 @@ public final class SpicyNativeMotion {
         boolean gap = kind == RowKind.GAP;
         RowState row = new RowState(line, group, kind, groupEndMs, gap);
         if (gap) {
-            long paddedEnd = Math.max(line.startMs, line.endMs - 550L);
+            long paddedEnd = Math.max(line.startMs, line.endMs - PAUSE_DOTS_SETTLE_BEFORE_VOCALS_MS);
             double duration = (paddedEnd - line.startMs) / 3.0;
             for (int i = 0; i < 3; i++) {
                 long dStart = line.startMs + Math.round(duration * i);
@@ -926,6 +956,7 @@ public final class SpicyNativeMotion {
         private final Config config = new Config();
         private final List<RowState> rows = new ArrayList<>();
         private final Spring scrollSpring = new Spring(0.0, 2.4, 1.0);
+        private final PauseDot pauseDot = new PauseDot();
 
         private String mode = "Static";
         private boolean inline;
@@ -1019,7 +1050,7 @@ public final class SpicyNativeMotion {
             endMs = 0L;
             hasDuet = false;
             List<RowState> built = buildTimeline(
-                    lines, mode, 3000L, config.romanized, config.reducedMotion);
+                    lines, mode, INSTRUMENTAL_BREAK_MS, config.romanized, config.reducedMotion);
             rows.addAll(built);
             for (RowState row : rows) {
                 if (row.line.opposite) hasDuet = true;
@@ -1202,7 +1233,7 @@ public final class SpicyNativeMotion {
                 row.opacity = (float) opacity;
 
                 if (row.kind == RowKind.GAP) {
-                    boolean hidden = !active || positionMs >= row.line.endMs - 500L;
+                    boolean hidden = !active || positionMs >= row.line.endMs - PAUSE_DOTS_HIDE_BEFORE_VOCALS_MS;
                     if (row.gapHidden != hidden) {
                         row.gapHidden = hidden;
                         result.layoutDirty = true;
@@ -1306,10 +1337,11 @@ public final class SpicyNativeMotion {
             boolean active = positionMs >= word.startMs && positionMs < word.endMs;
             boolean sung = positionMs >= word.endMs;
             if (word.isDot) {
+                pauseDot.update(fraction);
                 boolean m = paintGlyph(
                         word, positionMs, dt, snap,
-                        DOT_SCALE.at(fraction), DOT_Y.at(fraction), DOT_GLOW.at(fraction), 1.0, true);
-                word.dotOpacity = (float) clamp(DOT_OPACITY.at(fraction), 0.25, 1.0);
+                        pauseDot.scale, pauseDot.y, pauseDot.glow, 1.0, true);
+                word.dotOpacity = pauseDot.opacity;
                 return m;
             }
             boolean moving = paintGlyph(

@@ -18,7 +18,9 @@ import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
@@ -31,6 +33,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.function.IntConsumer;
 
 /** Order and visibility of the cards and parts shown on the Now Playing screen. */
 public final class NowLayout {
@@ -40,10 +43,14 @@ public final class NowLayout {
     static final String[] CARD_NAMES = {"Lyrics", "Speed and pitch", "This song", "Artist and credits"};
     static final String[] CARD_HINTS = {"Synced lyrics for the song", "Playback speed, pitch and sound effects", "Volume, start, end and source for one song", "About the artist and who made the song"};
     static final int[] CARD_ICONS = {SoundIcons.LYRICS, SoundIcons.SPEED, SoundIcons.SONG, SoundIcons.MIC};
-    static final String[] PARTS = {"canvas", "share", "about", "credits"};
-    static final String[] PART_NAMES = {"Moving cover video", "Share and devices buttons", "About the artist", "Credits"};
-    static final String[] PART_HINTS = {"The looping video some songs show behind the player", "The row under the playback buttons", "Photo, monthly listeners and biography", "Writers, producers and performers"};
-    static final int[] PART_ICONS = {SoundIcons.VIDEO, SoundIcons.SHARE, SoundIcons.MIC, SoundIcons.PLAYLIST};
+    // Parts are shown until the listener switches them off, except the opt-in parts in OPT_IN,
+    // which stay off until switched on (stored in the "shown" list instead of "hidden").
+    static final String[] PARTS = {"canvas", "lyricline", "share", "meaning", "about", "credits"};
+    static final String[] PART_NAMES = {"Moving cover video", "Lyrics under the cover", "Share and devices buttons", "Song meaning button", "About the artist", "Credits"};
+    static final String[] PART_HINTS = {"The looping video some songs show behind the player", "The line being sung, under the cover", "The row under the playback buttons", "The light bulb that shows what the lyrics mean, from Genius", "Photo, monthly listeners and biography", "Writers, producers and performers"};
+    static final int[] PART_ICONS = {SoundIcons.VIDEO, SoundIcons.LYRICS, SoundIcons.SHARE, SoundIcons.SPARK, SoundIcons.MIC, SoundIcons.PLAYLIST};
+    /** Parts that are off until the listener switches them on. */
+    static final Set<String> OPT_IN = new HashSet<>(java.util.Arrays.asList("lyricline"));
     static final int[] SCENE_ICONS = {SoundIcons.SNAIL, SoundIcons.ROCKET, SoundIcons.MOON, SoundIcons.SPIN, SoundIcons.ROCKET, SoundIcons.HALL, SoundIcons.BASS, SoundIcons.BALANCE,
             SoundIcons.MIC, SoundIcons.WAVE, SoundIcons.SPARK, SoundIcons.SNAIL, SoundIcons.DEVICE, SoundIcons.SPEAKER, SoundIcons.WATER, SoundIcons.RADIO, SoundIcons.HOLD, SoundIcons.VIDEO,
             SoundIcons.MIC, SoundIcons.UP, SoundIcons.DOWN, SoundIcons.HALL, SoundIcons.ALBUM, SoundIcons.RADIO};
@@ -51,6 +58,12 @@ public final class NowLayout {
     static final int WHITE = 0xffffffff, DIM = 0xb3ffffff, GLASS = 0x33000000, CHIP = 0x24ffffff, INK = 0xff101418;
     static volatile int version;
     private static final WeakHashMap<View, State> STATES = new WeakHashMap<>();
+    /** Card headers made by [fold], so [tapHeaderAt] can find the one under a finger. */
+    private static final Set<View> HEADERS = java.util.Collections.newSetFromMap(new WeakHashMap<>());
+    /** Scrolls the Now Playing list down by a number of pixels; set by the player screen while it is shown. */
+    private static volatile IntConsumer revealer;
+    /** Space kept free under an opened card and above its header when the list scrolls to show it. */
+    private static final float REVEAL_MARGIN_DP = 24f, REVEAL_TOP_DP = 96f;
 
     private NowLayout() { }
 
@@ -83,6 +96,21 @@ public final class NowLayout {
         SharedPreferences.Editor e = prefs(c).edit(); HomeLayout.write(e, "hidden", new ArrayList<>(set)); e.apply(); version++;
     }
 
+    static Set<String> shownSet(Context c) { return new HashSet<>(HomeLayout.read(prefs(c), "shown")); }
+
+    /** Whether part [id] is on: opt-in parts when switched on, the others unless switched off. */
+    static boolean partOn(Context c, String id) {
+        return OPT_IN.contains(id) ? shownSet(c).contains(id) : !hidden(c, id);
+    }
+
+    /** Switches part [id] on or off, in the list that matches its default. */
+    static void setPartOn(Context c, String id, boolean on) {
+        if (!OPT_IN.contains(id)) { setHidden(c, id, !on); return; }
+        Set<String> set = shownSet(c);
+        if (on) set.add(id); else set.remove(id);
+        SharedPreferences.Editor e = prefs(c).edit(); HomeLayout.write(e, "shown", new ArrayList<>(set)); e.apply(); version++;
+    }
+
     static void setOrder(Context c, List<String> order) {
         SharedPreferences.Editor e = prefs(c).edit(); HomeLayout.write(e, "order", order); e.apply(); version++;
     }
@@ -93,12 +121,29 @@ public final class NowLayout {
 
     static boolean custom(Context c) { return !prefs(c).getAll().isEmpty() && (!hiddenSet(c).isEmpty() || !HomeLayout.read(prefs(c), "order").isEmpty()); }
 
+    /** The Canvas address to show, or null when Canvas is hidden or the phone is hot (see ThermalGuard). */
     public static String canvas(String url) {
-        try { Context c = SoundFx.context(); return url != null && c != null && hidden(c, "canvas") ? null : url; } catch (Throwable e) { return url; }
+        try { Context c = SoundFx.context(); return url != null && c != null && (hidden(c, "canvas") || com.music.spotui.cache.ThermalGuard.coverOnly(c)) ? null : url; } catch (Throwable e) { return url; }
     }
 
     public static boolean hideShare() {
         try { Context c = SoundFx.context(); return c != null && hidden(c, "share"); } catch (Throwable e) { return false; }
+    }
+
+    /**
+     * Whether Now Playing shows the line being sung under the cover. Off until the listener
+     * switches it on, from the Now Playing menu or Settings > Appearance > Now Playing layout.
+     */
+    public static boolean showsLyricLine() {
+        try { Context c = SoundFx.context(); return c != null && partOn(c, "lyricline"); } catch (Throwable e) { return false; }
+    }
+
+    /** Switches the line under the cover on or off (the Now Playing menu row). */
+    public static void setLyricLine(Context c, boolean on) { setPartOn(c, "lyricline", on); }
+
+    /** Whether the song meaning light bulb is hidden from the Now Playing button row. */
+    public static boolean hideMeaning() {
+        try { Context c = SoundFx.context(); return c != null && hidden(c, "meaning"); } catch (Throwable e) { return false; }
     }
 
     static int dp(Context c, float v) { return Math.round(v * c.getResources().getDisplayMetrics().density); }
@@ -174,10 +219,152 @@ public final class NowLayout {
         androidx.core.view.ViewCompat.setStateDescription(head, Lang.view("Collapsed"));
         head.setOnClickListener(v -> {
             boolean expanded = body.getVisibility() != View.VISIBLE;
+            v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+            if (expanded) revealOnNextLayout(card);
             body.setVisibility(expanded ? View.VISIBLE : View.GONE);
             arrow.setRotation(expanded ? -90 : 90);
             androidx.core.view.ViewCompat.setStateDescription(head, Lang.view(expanded ? "Expanded" : "Collapsed"));
+            relayout(card);
         });
+        head.setOnTouchListener(new HeaderTap(ViewConfiguration.get(c).getScaledTouchSlop()));
+        HEADERS.add(head);
+    }
+
+    /**
+     * Opens or closes the card whose header lies under the point ([x], [y]) of [root], in pixels
+     * from its top left corner, and returns whether there was one.
+     *
+     * The Now Playing list gives a touch to itself while it is still moving after a scroll, so the
+     * list stops and the card under the finger never receives the touch. The player screen reports
+     * such a touch here when the finger lifts without moving (see InlineLyrics), so a tap on a card
+     * header opens the card in that case as well. Touches elsewhere only stop the list, as before.
+     */
+    public static boolean tapHeaderAt(View root, float x, float y) {
+        if (root == null || !root.isAttachedToWindow()) return false;
+        int[] at = new int[2];
+        root.getLocationOnScreen(at);
+        float screenX = at[0] + x, screenY = at[1] + y;
+        for (View head : new ArrayList<>(HEADERS)) {
+            if (head == null || !head.isShown() || !isInside(head, root)) continue;
+            head.getLocationOnScreen(at);
+            if (screenX >= at[0] && screenX < at[0] + head.getWidth() && screenY >= at[1] && screenY < at[1] + head.getHeight()) {
+                head.performClick();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Whether [view] is [root] or one of its descendants. */
+    private static boolean isInside(View view, View root) {
+        for (Object at = view; at instanceof View; at = ((View) at).getParent()) {
+            if (at == root) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Recognises a tap on a card header by where the finger is on the screen.
+     *
+     * The platform's click handling measures the finger against the header's current position, so
+     * the tap is dropped when the header moves while the finger rests on it: the Now Playing list
+     * still settling after a scroll, the reveal scroll of another card, or a card above changing
+     * size. This listener compares screen positions instead, so a tap counts whenever the finger
+     * itself stayed within the touch slop. A finger that travels further is a scroll and is left to
+     * the list, which then sends a cancel. The click itself still goes through performClick, so
+     * accessibility services, keyboard activation and the click sound behave as before.
+     */
+    static final class HeaderTap implements View.OnTouchListener {
+        private final float slop;
+        private float downX, downY;
+        private boolean tracking;
+
+        HeaderTap(int slop) { this.slop = slop; }
+
+        @Override
+        public boolean onTouch(View v, MotionEvent e) {
+            switch (e.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    downX = e.getRawX(); downY = e.getRawY(); tracking = true;
+                    v.setPressed(true);
+                    return true;
+                case MotionEvent.ACTION_MOVE:
+                    if (tracking && movedBeyond(downX, downY, e.getRawX(), e.getRawY(), slop)) { tracking = false; v.setPressed(false); }
+                    return true;
+                case MotionEvent.ACTION_UP:
+                    v.setPressed(false);
+                    if (tracking && !movedBeyond(downX, downY, e.getRawX(), e.getRawY(), slop)) v.performClick();
+                    tracking = false;
+                    return true;
+                case MotionEvent.ACTION_CANCEL:
+                    tracking = false; v.setPressed(false);
+                    return true;
+                default:
+                    return true;
+            }
+        }
+
+        /** Whether a finger that went down at (x0, y0) and is now at (x1, y1) has moved further than [slop]. */
+        static boolean movedBeyond(float x0, float y0, float x1, float y1, float slop) {
+            float dx = x1 - x0, dy = y1 - y0;
+            return dx * dx + dy * dy > slop * slop;
+        }
+    }
+
+    /**
+     * Asks every view from [view] up to the window for a new layout.
+     *
+     * The Now Playing cards live in a Compose AndroidView. Compose measures that view again only
+     * when a layout request reaches its host, and a request from a child travels upward only
+     * while each parent is not already marked as needing layout. A parent left marked by an
+     * earlier request that Compose had not yet acted on would stop the request, and an opened
+     * card would keep its closed size until something else changed. Calling requestLayout on each
+     * ancestor delivers the request to the host in every case.
+     */
+    static void relayout(View view) {
+        for (Object at = view; at instanceof View; at = ((View) at).getParent()) {
+            ((View) at).requestLayout();
+        }
+    }
+
+    /** Sets the function that scrolls the Now Playing list; the player screen sets it while it is shown. */
+    public static void setRevealer(IntConsumer scroll) { revealer = scroll; }
+
+    /** Removes [scroll] if it is still the current scroll function. */
+    public static void clearRevealer(IntConsumer scroll) { if (revealer == scroll) revealer = null; }
+
+    /**
+     * After [card] next changes size, scrolls the Now Playing list so that the part that opened is
+     * on screen. A card opened near the bottom of the screen would otherwise open out of sight and
+     * look as if the tap did nothing. The list moves only as far as needed and never so far that
+     * the card's header leaves the top of the screen.
+     */
+    static void revealOnNextLayout(View card) {
+        if (revealer == null) return;
+        View.OnLayoutChangeListener once = new View.OnLayoutChangeListener() {
+            public void onLayoutChange(View v, int l, int t, int r, int b, int ol, int ot, int or, int ob) {
+                if (b - t == ob - ot) return;
+                v.removeOnLayoutChangeListener(this);
+                v.post(() -> reveal(v));
+            }
+        };
+        card.addOnLayoutChangeListener(once);
+        // A card that cannot grow (for example one that is already open) leaves no listener behind.
+        card.postDelayed(() -> card.removeOnLayoutChangeListener(once), 1_000L);
+    }
+
+    private static void reveal(View card) {
+        IntConsumer scroll = revealer;
+        if (scroll == null || !card.isAttachedToWindow()) return;
+        Context c = card.getContext();
+        android.graphics.Rect frame = new android.graphics.Rect();
+        card.getWindowVisibleDisplayFrame(frame);
+        int[] at = new int[2];
+        card.getLocationInWindow(at);
+        int hiddenBelow = at[1] + card.getHeight() + dp(c, REVEAL_MARGIN_DP) - frame.bottom;
+        int roomAbove = at[1] - (frame.top + dp(c, REVEAL_TOP_DP));
+        int by = Math.min(hiddenBelow, roomAbove);
+        if (by > 0) scroll.accept(by);
     }
 
     static TextView chip(Context c, int icon, String label, boolean on, Runnable action) {
@@ -256,7 +443,7 @@ public final class NowLayout {
     static final class FxCard extends Glass {
         private final FxTarget target;
         private final LinearLayout chips;
-        private final LookStudio.FlowRow all;
+        private final FlowRow all;
         private final TextView expand;
         private boolean expanded;
         private String shown;
@@ -273,10 +460,11 @@ public final class NowLayout {
                 expandLabel(label);
                 shown = null;
                 sync();
+                relayout(this);
             });
             head.addView(expand);
             chips = row(8);
-            all = new LookStudio.FlowRow(c, dp(c, 8));
+            all = new FlowRow(c, dp(c, 8));
             LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2); p.topMargin = dp(c, 8); addView(all, p);
             all.setVisibility(GONE);
             sync();
@@ -312,6 +500,9 @@ public final class NowLayout {
                 final int pick = i;
                 effect(chip(c, SCENE_ICONS[i], SoundFx.SCENES[i], on && at == i, () -> { target.set(true, SoundFx.SCENE_VALUES[pick]); shown = null; sync(); }));
             }
+            // Each effect's own slider (echo, room size, vocal remover and the rest) is on the Sound effects page,
+            // which opens from here rather than from Settings.
+            effect(chip(c, SoundIcons.GEAR, "Fine-tune", false, () -> SettingsHome.openAt(TuneUi.EFFECTS)));
         }
     }
 

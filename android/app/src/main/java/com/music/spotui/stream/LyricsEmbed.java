@@ -37,6 +37,9 @@ public final class LyricsEmbed {
         return thread;
     });
 
+    /** True on a thread that is re-saving files with new lyrics, so those saves queue no further lookups. */
+    private static final ThreadLocal<Boolean> REFRESHING = new ThreadLocal<>();
+
     private LyricsEmbed() { }
 
     static final class Payload {
@@ -50,9 +53,36 @@ public final class LyricsEmbed {
      * only the content, not whether the tags were written.
      */
     static DownloadMetadata.Prepared prepare(Context context, Object song, File source, File fallback) {
+        return prepare(context, song, source, fallback, true);
+    }
+
+    /**
+     * As {@link #prepare(Context, Object, File, File)}. With {@code network} false only lyrics
+     * already stored on the phone are written, so a save never waits for a lyrics lookup; the
+     * caller then queues {@link #later} to look the lyrics up and add them to the saved file.
+     */
+    static DownloadMetadata.Prepared prepare(Context context, Object song, File source, File fallback, boolean network) {
         DownloadMetadata.Prepared tagged = DownloadMetadata.prepare(context, song, source, fallback);
-        File withLyrics = attach(context, song, source, tagged.file, fallback, true);
+        File withLyrics = attach(context, song, source, tagged.file, fallback, network);
         return withLyrics == tagged.file ? tagged : new DownloadMetadata.Prepared(withLyrics, tagged.status);
+    }
+
+    /**
+     * Looks up the lyrics of a song that was just saved, on the lyrics thread, and writes them
+     * into the saved file when they differ from what it holds. Saves made by that rewrite queue
+     * nothing further.
+     */
+    static void later(Context context, Object song) {
+        if (Boolean.TRUE.equals(REFRESHING.get())) return;
+        final String id = trackId(song);
+        if (id.isEmpty()) return;
+        final Context application = context.getApplicationContext();
+        try {
+            WORK.execute(() -> {
+                try { SpicyData.awaitDownload(application, song); } catch (Throwable ignored) { }
+                run(application, id);
+            });
+        } catch (Throwable ignored) { }
     }
 
     static Object call(Object target, String name) {
@@ -102,6 +132,7 @@ public final class LyricsEmbed {
             File file = new File(new File(context.getFilesDir(), "spicy-lyrics"), id + ".json");
             if (!file.isFile()) return null;
             JSONObject data = new JSONObject(new String(new AtomicFile(file).readFully(), StandardCharsets.UTF_8));
+            if (data.optBoolean("catalog")) return null;
             String saved = data.optString("trackId");
             if (!saved.isEmpty() && !saved.equals(id)) return null;
             return TtmlLyrics.usable(data) ? data : null;
@@ -123,11 +154,14 @@ public final class LyricsEmbed {
         } catch (Throwable error) {
             Log.w(TAG, "imported TTML skipped " + error.getClass().getSimpleName());
         }
-        JSONObject data = cached(context, id);
-        if (data == null && network && Looper.myLooper() != Looper.getMainLooper()) {
+        // The lookup decides whether the saved lyrics can be used as they are. It answers at once
+        // from complete saved lyrics, and looks up again lyrics that are missing, due, or were
+        // found while a lyrics extension was left out, so that extension is asked before the
+        // lyrics are written into the file.
+        if (network && Looper.myLooper() != Looper.getMainLooper()) {
             try { SpicyData.awaitDownload(context, song); } catch (Throwable ignored) { }
-            data = cached(context, id);
         }
+        JSONObject data = cached(context, id);
         if (data == null) return null;
         try {
             String ttml = TtmlLyrics.toTtml(data, id, title, artist, length);
@@ -198,6 +232,16 @@ public final class LyricsEmbed {
     }
 
     static void run(Context context, String only) {
+        Boolean outer = REFRESHING.get();
+        REFRESHING.set(Boolean.TRUE);
+        try {
+            runChecked(context, only);
+        } finally {
+            REFRESHING.set(outer);
+        }
+    }
+
+    private static void runChecked(Context context, String only) {
         int updated = 0, checked = 0;
         for (Object[] entry : entries(context)) {
             try {

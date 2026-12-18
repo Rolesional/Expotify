@@ -160,6 +160,8 @@ fun TvCompanionScreen(
     initialPairUri: String? = null,
     onInitialPairUriConsumed: () -> Unit = {},
 ) {
+    // A pairing link in the restored navigation arguments would run again in a new activity.
+    com.music.spotui.ui.HiddenUiRelease.KeepWhile(true, "TV pairing")
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 

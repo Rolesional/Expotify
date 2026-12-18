@@ -29,11 +29,11 @@ This log records how v1.1 addresses each of the 21 requests. See the architectur
 7. **Remote command execution on the host.** `IPlaybackHostControl` needs typed support for play (with context and offset), transfer, shuffle, repeat and queue alignment. Today the commands are parsed and forwarded, but the host side is not defined. **Done.** Appended typed play, transfer, shuffle, repeat and queue alignment calls.
 8. **Pause reason on `PlaybackSnapshot`.** A typed field (user, audio focus loss, end of queue, error) instead of the placeholder extra `spotishit.playback.pause_reason`, and a standard `CONTEXT_URI`. **Done.** Added typed pause reasons and the shared context URI.
 
-## From the Octave plugin
+## From an earlier lossless source plugin (since removed)
 
 9. **Live priority updates.** A way for a plugin to change its default priority after a settings change (for example Atmos-first ordering), instead of relying on `PluginInfo.defaultPriority` being re-read. **Done.** Live priority changes update provider ordering without rebinding.
 10. **Device condition hints** (same request as item 2): preload enabled, metered network, power save mode, and the user's allowances for prefetching on metered networks and in battery saver. **Done.** Included preload and metered-network and Battery Saver permissions in host hints.
-11. **Host media cache warming.** An optional contract for plugins to place the first bytes of a stream into the host's playback cache (byte-range prefetch hint or a cache write channel), which item 1 also needs. **Done.** Added a bounded cache-prefix write contract and Octave prefix writes.
+11. **Host media cache warming.** An optional contract for plugins to place the first bytes of a stream into the host's playback cache (byte-range prefetch hint or a cache write channel), which item 1 also needs. **Done.** Added a bounded cache-prefix write contract.
 
 ## From the YouTube plugin
 

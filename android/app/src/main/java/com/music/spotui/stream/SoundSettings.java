@@ -66,13 +66,14 @@ public final class SoundSettings {
     private SoundSettings() { }
 
     static int dp(Context c, float v) { return Math.round(v * c.getResources().getDisplayMetrics().density); }
-    static int text() { return ThemeStore.map(PlaybackSetupUi.TEXT); }
-    static int muted() { return ThemeStore.map(PlaybackSetupUi.MUTED); }
-    static int brand() { return ThemeStore.map(PlaybackSettingsUi.BRAND); }
-    static int surface() { return ThemeStore.map(PlaybackSetupUi.SURFACE); }
-    static int raised() { return ThemeStore.map(0xff2b363a); }
-    static int outline() { return ThemeStore.map(PlaybackSetupUi.OUTLINE); }
-    static int background() { return ThemeStore.map(PlaybackSetupUi.BACKGROUND); }
+    // Settings uses its own fixed black palette ([SettingsKit]); it does not follow the app theme.
+    static int text() { return SettingsKit.TEXT; }
+    static int muted() { return SettingsKit.MUTED; }
+    static int brand() { return SettingsKit.ACCENT; }
+    static int surface() { return SettingsKit.GROUP; }
+    static int raised() { return SettingsKit.PRESSED; }
+    static int outline() { return 0xff3a3a3c; }
+    static int background() { return SettingsKit.BACKGROUND; }
 
     static int ink(int color) {
         double l = 0.2126 * channel((color >> 16) & 255) + 0.7152 * channel((color >> 8) & 255) + 0.0722 * channel(color & 255);
@@ -80,140 +81,115 @@ public final class SoundSettings {
     }
     private static double channel(int v) { double c = v / 255.0; return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4); }
 
-    static Drawable ripple() { return new RippleDrawable(ColorStateList.valueOf(0x16ffffff), null, new ColorDrawable(-1)); }
+    /** The pressed look of a row: a lighter shade while touched, with no ripple ([SettingsKit#press]). */
+    static Drawable ripple() { return SettingsKit.press(); }
     static GradientDrawable shape(Context c, int color, float radius) { GradientDrawable d = new GradientDrawable(); d.setColor(color); d.setCornerRadius(dp(c, radius)); return d; }
 
     static ImageView icon(Context c, int kind, int color, int size) {
         ImageView image = new ImageView(c); image.setScaleType(ImageView.ScaleType.CENTER);
-        image.setImageDrawable(new SoundIcons(kind, color, dp(c, size)));
+        // Settings rows use the line icons of [SettingsGlyphs]; kinds it has no drawing for keep theirs.
+        image.setImageDrawable(SettingsGlyphs.sound(kind, color, dp(c, size)));
         image.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         return image;
     }
 
+    /** The row icon for a [SoundIcons] kind, or null for -1. */
+    static Drawable glyph(Context c, int kind) { return kind < 0 ? null : SettingsGlyphs.sound(kind, SettingsKit.TEXT, dp(c, SettingsKit.ICON)); }
+
     static TextView label(Context c, String s, int size, int weight, int color) { return PlaybackSettingsUi.text(c, s, size, weight, color); }
 
-    static void group(Context c, LinearLayout parent, String label) { PlaybackSettingsUi.section(c, parent, label); }
+    static void group(Context c, LinearLayout parent, String label) { SettingsKit.header(parent, label); }
 
     static LinearLayout labels(Context c, String heading, String detail, TextView[] out) {
-        LinearLayout labels = new LinearLayout(c); labels.setOrientation(LinearLayout.VERTICAL);
-        TextView head = label(c, heading, 16, 0, text()); labels.addView(head);
-        TextView sub = label(c, detail == null ? "" : detail, 12, 0, muted());
-        LinearLayout.LayoutParams gap = new LinearLayout.LayoutParams(-1, -2); gap.topMargin = dp(c, 4);
-        labels.addView(sub, gap);
-        if (detail == null || detail.isEmpty()) sub.setVisibility(View.GONE);
-        if (out != null) { out[0] = head; out[1] = sub; }
-        return labels;
+        LinearLayout row = new LinearLayout(c);
+        TextView[] made = SettingsKit.labels(row, heading, detail);
+        LinearLayout column = (LinearLayout) made[0].getParent();
+        row.removeView(column);
+        Lang.setText(made[1], detail == null ? "" : detail);
+        if (out != null) { out[0] = made[0]; out[1] = made[1]; }
+        return column;
     }
 
-    static LinearLayout baseRow(Context c, int kind) {
-        LinearLayout row = new LinearLayout(c); row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(c, 20), dp(c, 11), dp(c, 16), dp(c, 11)); row.setMinimumHeight(dp(c, 58));
-        if (kind >= 0) {
-            LinearLayout.LayoutParams mark = new LinearLayout.LayoutParams(dp(c, 28), dp(c, 32)); mark.rightMargin = dp(c, 16);
-            row.addView(icon(c, kind, text(), 25), mark);
-        }
-        return row;
-    }
+    /**
+     * The frame of a custom row: padding, height and the icon for [kind] (-1 for none). Callers add
+     * their own views and then the row with {@link SettingsKit#block}, so it joins the page's group.
+     */
+    static LinearLayout baseRow(Context c, int kind) { return SettingsKit.frame(c, glyph(c, kind)); }
 
+    /**
+     * A row that opens a page: icon, title, the current value on the right and a chevron. A long
+     * [detail] is shortened to its first part or kept for the tooltip ([SettingsKit.Value]).
+     * Returns the value view.
+     */
     static TextView navRow(Context c, LinearLayout parent, int kind, String heading, String detail, Runnable action) {
-        LinearLayout row = baseRow(c, kind);
-        TextView[] out = new TextView[2];
-        row.addView(labels(c, heading, detail, out), new LinearLayout.LayoutParams(0, -2, 1));
-        row.addView(icon(c, SoundIcons.CHEVRON, text(), 18), new LinearLayout.LayoutParams(dp(c, 24), dp(c, 24)));
-        row.setBackground(ripple()); row.setFocusable(true); row.setClickable(true);
-        Lang.describe(row, heading + (detail == null || detail.isEmpty() ? "" : ", " + detail));
-        row.setOnClickListener(v -> action.run());
-        parent.addView(row, new LinearLayout.LayoutParams(-1, -2));
-        return out[1];
+        return SettingsKit.row(parent, glyph(c, kind), heading, detail, action);
     }
 
     static Switch switchRow(Context c, LinearLayout parent, int kind, String heading, String detail, boolean checked, android.widget.CompoundButton.OnCheckedChangeListener listener) {
-        LinearLayout row = baseRow(c, kind);
-        row.addView(labels(c, heading, detail, null), new LinearLayout.LayoutParams(0, -2, 1));
-        Switch control = new Switch(c);
-        control.setChecked(checked);
-        int[][] states = {{-android.R.attr.state_enabled, android.R.attr.state_checked}, {-android.R.attr.state_enabled}, {android.R.attr.state_checked}, {}};
-        int b = brand();
-        control.setThumbTintList(new ColorStateList(states, new int[] {0xffc9d2d6, 0xff4a5a61, 0xffffffff, ThemeStore.map(0xff829aa5)}));
-        control.setTrackTintList(new ColorStateList(states, new int[] {(b & 0xffffff) | 0x88000000, 0xff1b2427, (b & 0xffffff) | 0xcc000000, 0xff2c393e}));
-        Lang.describe(control, heading);
-        control.setOnCheckedChangeListener(listener);
-        LinearLayout.LayoutParams gap = new LinearLayout.LayoutParams(-2, -2); gap.leftMargin = dp(c, 12);
-        row.addView(control, gap);
-        row.setBackground(ripple());
-        row.setOnClickListener(v -> { if (control.isEnabled()) control.toggle(); });
-        parent.addView(row, new LinearLayout.LayoutParams(-1, -2));
-        return control;
+        return SettingsKit.switchRow(parent, glyph(c, kind), heading, detail, checked, listener);
     }
 
     static View radioRow(Context c, LinearLayout parent, int kind, String heading, String detail, boolean selected, boolean enabled, Runnable action) {
-        LinearLayout row = baseRow(c, kind);
-        row.addView(labels(c, heading, detail, null), new LinearLayout.LayoutParams(0, -2, 1));
-        ImageView mark = new ImageView(c); mark.setScaleType(ImageView.ScaleType.CENTER);
-        if (selected) {
-            GradientDrawable dot = new GradientDrawable(); dot.setShape(GradientDrawable.OVAL); dot.setColor(brand()); dot.setSize(dp(c, 24), dp(c, 24));
-            mark.setImageDrawable(new android.graphics.drawable.LayerDrawable(new Drawable[] {dot, new SoundIcons(SoundIcons.CHECK, ink(brand()), dp(c, 24))}));
-        } else {
-            GradientDrawable ring = new GradientDrawable(); ring.setShape(GradientDrawable.OVAL); ring.setSize(dp(c, 22), dp(c, 22)); ring.setStroke(dp(c, 2), outline());
-            mark.setImageDrawable(ring);
-        }
-        mark.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        row.addView(mark, new LinearLayout.LayoutParams(dp(c, 32), dp(c, 32)));
-        row.setBackground(ripple()); row.setFocusable(true); row.setClickable(true);
-        row.setAlpha(enabled ? 1f : 0.45f);
-        Lang.describe(row, heading + ", " + detail + (selected ? ", selected" : ""));
-        row.setAccessibilityDelegate(new View.AccessibilityDelegate() {
-            public void onInitializeAccessibilityNodeInfo(View host, AccessibilityNodeInfo info) {
-                super.onInitializeAccessibilityNodeInfo(host, info); info.setClassName("android.widget.RadioButton"); info.setCheckable(true); info.setChecked(selected);
-            }
-        });
-        row.setOnClickListener(v -> action.run());
-        parent.addView(row, new LinearLayout.LayoutParams(-1, -2));
-        return row;
+        return SettingsKit.choice(parent, glyph(c, kind), heading, detail, selected, enabled, action);
     }
 
+    /**
+     * A note under a group. Settings keeps notes short: a long note is cut to its first sentence,
+     * and left out when even that is long.
+     */
     static TextView hint(Context c, LinearLayout parent, String message) {
-        LinearLayout row = new LinearLayout(c); row.setGravity(Gravity.TOP);
-        row.setPadding(dp(c, 20), dp(c, 12), dp(c, 20), dp(c, 12));
-        LinearLayout.LayoutParams mark = new LinearLayout.LayoutParams(dp(c, 18), dp(c, 18)); mark.rightMargin = dp(c, 12); mark.topMargin = dp(c, 1);
-        row.addView(icon(c, SoundIcons.INFO, muted(), 16), mark);
-        TextView view = label(c, message, 13, 0, muted());
-        row.addView(view, new LinearLayout.LayoutParams(0, -2, 1));
-        parent.addView(row, new LinearLayout.LayoutParams(-1, -2));
+        String shown = Lang.view(message == null ? "" : message).trim();
+        if (shown.length() > 110) {
+            int end = shown.indexOf(". ");
+            shown = end > 0 && end < 110 ? shown.substring(0, end + 1) : "";
+        }
+        TextView view = SettingsKit.footer(parent, shown);
+        if (shown.isEmpty()) view.setVisibility(View.GONE);
         return view;
     }
 
+    /** A plain block in the group colour, for content that is not rows (a graph, a preview). */
     static LinearLayout card(Context c, LinearLayout parent) {
         LinearLayout card = new LinearLayout(c); card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackground(shape(c, surface(), 20)); card.setPadding(dp(c, 16), dp(c, 16), dp(c, 16), dp(c, 16));
-        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2); p.setMargins(dp(c, 16), dp(c, 12), dp(c, 16), dp(c, 4));
-        parent.addView(card, p);
+        card.setBackground(shape(c, SettingsKit.GROUP, 14)); card.setPadding(dp(c, 16), dp(c, 16), dp(c, 16), dp(c, 16));
+        int count = parent.getChildCount();
+        parent.addView(card, SettingsKit.groupSpacing(c, count == 0 ? null : parent.getChildAt(count - 1)));
         return card;
     }
 
+    /**
+     * The old introduction card of a page. Settings pages no longer show one: the card is built
+     * hidden, so callers that keep its views keep working. Pages that need to show a state use
+     * {@link #status} instead.
+     */
     static TextView[] hero(Context c, LinearLayout parent, int kind, String title, String subtitle) {
-        LinearLayout card = card(c, parent);
-        LinearLayout row = new LinearLayout(c); row.setGravity(Gravity.CENTER_VERTICAL);
-        FrameLayout badge = new FrameLayout(c);
-        GradientDrawable circle = new GradientDrawable(); circle.setShape(GradientDrawable.OVAL); circle.setColor((brand() & 0xffffff) | 0x2e000000);
-        badge.setBackground(circle);
-        ImageView image = icon(c, kind, brand(), 28);
-        badge.addView(image, new FrameLayout.LayoutParams(-1, -1));
-        LinearLayout.LayoutParams b = new LinearLayout.LayoutParams(dp(c, 52), dp(c, 52)); b.rightMargin = dp(c, 16);
-        row.addView(badge, b);
-        LinearLayout col = new LinearLayout(c); col.setOrientation(LinearLayout.VERTICAL);
-        TextView head = label(c, title, 17, 1, text()); col.addView(head);
-        TextView sub = label(c, subtitle, 13, 0, muted());
-        LinearLayout.LayoutParams gap = new LinearLayout.LayoutParams(-1, -2); gap.topMargin = dp(c, 5); col.addView(sub, gap);
-        row.addView(col, new LinearLayout.LayoutParams(0, -2, 1));
-        card.addView(row);
-        card.setTag(image);
-        return new TextView[] {head, sub};
+        TextView[] views = status(c, parent, kind, title, subtitle);
+        ((View) views[0].getParent().getParent().getParent()).setVisibility(View.GONE);
+        return views;
+    }
+
+    /**
+     * A one-row group that shows a state, such as the output device or a running timer: icon, title
+     * and a short line under it. Returns [title, line]; the group is title.getParent() three times,
+     * and its tag is the icon view.
+     */
+    static TextView[] status(Context c, LinearLayout parent, int kind, String title, String subtitle) {
+        SettingsKit.Group group = SettingsKit.group(parent);
+        LinearLayout row = baseRow(c, -1);
+        ImageView image = icon(c, kind, SettingsKit.TEXT, SettingsKit.ICON);
+        LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(dp(c, SettingsKit.ICON), dp(c, SettingsKit.ICON));
+        size.setMarginEnd(dp(c, 14));
+        row.addView(image, size);
+        TextView[] label = SettingsKit.labels(row, title, subtitle);
+        Lang.setText(label[1], subtitle == null ? "" : subtitle);
+        group.add(row, true);
+        group.setTag(image);
+        return label;
     }
 
     static LinearLayout chips(Context c, LinearLayout parent, String[] names, int selected, Pick pick, Pick hold) {
         HorizontalScrollView scroll = new HorizontalScrollView(c); scroll.setHorizontalScrollBarEnabled(false); scroll.setClipToPadding(false);
-        scroll.setPadding(dp(c, 16), dp(c, 4), dp(c, 16), dp(c, 8));
+        scroll.setPadding(dp(c, 16), dp(c, 10), dp(c, 16), dp(c, 4));
         LinearLayout row = new LinearLayout(c); row.setGravity(Gravity.CENTER_VERTICAL);
         fillChips(c, row, names, selected, pick, hold);
         scroll.addView(row);
@@ -227,11 +203,9 @@ public final class SoundSettings {
         for (int i = 0; i < names.length; i++) {
             final int index = i;
             boolean on = i == selected;
-            TextView chip = label(c, names[i], 14, on ? 1 : 0, on ? ink(brand()) : text());
-            chip.setGravity(Gravity.CENTER); chip.setMinHeight(dp(c, 40)); chip.setPadding(dp(c, 16), 0, dp(c, 16), 0);
-            GradientDrawable bg = shape(c, on ? brand() : surface(), 20);
-            if (!on) bg.setStroke(dp(c, 1), outline());
-            chip.setBackground(new RippleDrawable(ColorStateList.valueOf(0x30ffffff), bg, null));
+            TextView chip = label(c, names[i], 14, on ? 1 : 0, on ? 0xff000000 : SettingsKit.TEXT);
+            chip.setGravity(Gravity.CENTER); chip.setMinHeight(dp(c, 36)); chip.setPadding(dp(c, 14), 0, dp(c, 14), 0);
+            chip.setBackground(SettingsKit.pressShape(c, on ? 0xffffffff : SettingsKit.GROUP, 18));
             chip.setFocusable(true); chip.setClickable(true);
             Lang.describe(chip, names[i] + (on ? ", selected" : ""));
             chip.setOnClickListener(v -> { v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK); pick.pick(index); });
@@ -241,13 +215,14 @@ public final class SoundSettings {
         }
     }
 
+    /** A slider with its name and value above it, in the group that ends [parent]. */
     static SeekBar slider(Context c, LinearLayout parent, int kind, String heading, int max, int value, Label format, Move move, Runnable done) {
         LinearLayout block = new LinearLayout(c); block.setOrientation(LinearLayout.VERTICAL);
-        block.setPadding(dp(c, 20), dp(c, 12), dp(c, 16), dp(c, 4));
+        block.setPadding(dp(c, SettingsKit.INSET), dp(c, 12), dp(c, SettingsKit.INSET), dp(c, 2));
         LinearLayout top = new LinearLayout(c); top.setGravity(Gravity.CENTER_VERTICAL);
-        if (kind >= 0) { LinearLayout.LayoutParams mark = new LinearLayout.LayoutParams(dp(c, 28), dp(c, 28)); mark.rightMargin = dp(c, 16); top.addView(icon(c, kind, text(), 24), mark); }
+        if (kind >= 0) { LinearLayout.LayoutParams mark = new LinearLayout.LayoutParams(dp(c, SettingsKit.ICON), dp(c, SettingsKit.ICON)); mark.rightMargin = dp(c, 14); top.addView(icon(c, kind, text(), SettingsKit.ICON), mark); }
         top.addView(label(c, heading, 16, 0, text()), new LinearLayout.LayoutParams(0, -2, 1));
-        TextView readout = label(c, format.label(value), 14, 1, brand());
+        TextView readout = label(c, format.label(value), 15, 0, muted());
         top.addView(readout);
         block.addView(top);
         SeekBar bar = new SeekBar(c); bar.setMax(max); bar.setProgress(value);
@@ -259,16 +234,19 @@ public final class SoundSettings {
             public void onStartTrackingTouch(SeekBar s) { }
             public void onStopTrackingTouch(SeekBar s) { if (done != null) done.run(); }
         });
-        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, dp(c, 44)); p.leftMargin = kind >= 0 ? dp(c, 30) : 0;
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, dp(c, 40)); p.leftMargin = kind >= 0 ? dp(c, 22) : -dp(c, 8);
+        p.rightMargin = -dp(c, 8);
         block.addView(bar, p);
-        parent.addView(block, new LinearLayout.LayoutParams(-1, -2));
+        SettingsKit.block(parent, block);
         return bar;
     }
 
     static void style(SeekBar bar) {
-        bar.setProgressTintList(ColorStateList.valueOf(brand()));
-        bar.setThumbTintList(ColorStateList.valueOf(brand()));
-        bar.setProgressBackgroundTintList(ColorStateList.valueOf(outline()));
+        bar.setProgressTintList(ColorStateList.valueOf(0xffffffff));
+        bar.setThumbTintList(ColorStateList.valueOf(0xffffffff));
+        bar.setProgressBackgroundTintList(ColorStateList.valueOf(0xff48484a));
+        bar.setSplitTrack(false);
+        bar.setBackground(null);
     }
 
     static void confirm(Context c, String title, String message, String yes, Runnable action) {
@@ -288,7 +266,7 @@ public final class SoundSettings {
     }
 
     public static void playback(Context c, LinearLayout parent, Host host) {
-        navRow(c, parent, SoundIcons.CROSSFADE, "Crossfade and transitions", transitionSummary(c), () -> transitions(c, host, "Playback"));
+        navRow(c, parent, SoundIcons.CROSSFADE, "Crossfade and transitions", transitionShort(c), () -> transitions(c, host, "Playback"));
     }
 
     static void recreate(Context c) {
@@ -303,10 +281,8 @@ public final class SoundSettings {
         SoundFx.Profile p = SoundFx.profile(c);
         parts.add(p.on ? "EQ " + p.preset : "Equalizer");
         parts.add(k.level != 0 ? "Levelling on" : "Volume");
-        SoundFx.Now now = SoundFx.now();
-        float[] s = SoundFx.speedFor(c, now.track, now.context);
-        parts.add(Math.abs(s[0] - 1) > 0.001f || Math.abs(s[1] - 1) > 0.001f ? speedText(s[0]) : "Speed");
         parts.add(k.mono ? "Mono" : "Balance");
+        parts.add("Crossfade");
         return android.text.TextUtils.join(" · ", parts);
     }
 
@@ -314,6 +290,7 @@ public final class SoundSettings {
         int ms = c.getSharedPreferences("settings_prefs", 0).getInt("crossfade_duration_ms", 0);
         SharedPreferences p = SoundFx.prefs(c);
         String fade = ms <= 0 ? "Crossfade off" : "Crossfade " + ms / 1000 + " s · " + CURVE_NAMES[Math.max(0, Math.min(2, p.getInt("xf_curve", 0)))];
+        if (com.music.spotui.automix.Automix.enabled(c)) fade = "Automix · " + (ms <= 0 ? "Up to 8 s" : "Up to " + ms / 1000 + " s");
         return fade + (p.getBoolean("trim", false) ? " · Skip silence" : "");
     }
 
@@ -324,31 +301,48 @@ public final class SoundSettings {
             LinearLayout content = host.content();
             SoundFx.reroute();
             SoundFx.Route r = SoundFx.route();
-            TextView[] hero = hero(c, content, SoundIcons.forRoute(r.kind), "Playing on " + r.name, routeDetail(c));
-            View heroCard = (View) hero[0].getParent().getParent().getParent();
-            live(heroCard, () -> {
+            // The output in use and whether it has its own equalizer, kept up to date while shown.
+            TextView[] output = status(c, content, SoundIcons.forRoute(r.kind), r.name, routeDetail(c));
+            View outputGroup = (View) output[0].getParent().getParent().getParent();
+            live(outputGroup, () -> {
                 SoundFx.Route now = SoundFx.route();
-                Lang.setText(hero[0], "Playing on " + now.name); Lang.setText(hero[1], routeDetail(c));
-                Object image = heroCard.getTag();
-                if (image instanceof ImageView) ((ImageView) image).setImageDrawable(new SoundIcons(SoundIcons.forRoute(now.kind), brand(), dp(c, 28)));
+                Lang.setText(output[0], now.name); Lang.setText(output[1], routeDetail(c));
+                Object image = outputGroup.getTag();
+                if (image instanceof ImageView) ((ImageView) image).setImageDrawable(SettingsGlyphs.sound(SoundIcons.forRoute(now.kind), SettingsKit.TEXT, dp(c, SettingsKit.ICON)));
             });
-            group(c, content, "Shape your sound");
+            group(c, content, "Sound");
             SoundFx.Profile p = SoundFx.profile(c);
-            navRow(c, content, SoundIcons.EQ, "Equalizer", p.on ? "On · " + p.preset : "Off · Presets and your own curve", () -> equalizer(c, host));
+            navRow(c, content, SoundIcons.EQ, "Equalizer", p.on ? p.preset : "Off", () -> equalizer(c, host));
             SoundFx.Config k = SoundFx.config;
-            navRow(c, content, SoundIcons.LEVEL, "Volume levelling", k.level == 0 ? "Off · Keep every song at the same volume" : "On · " + (k.level == 2 ? "Whole albums" : "Each song") + " · " + SoundFx.LOUDNESS[SoundFx.prefs(c).getInt("loudness", 1)], () -> levelling(c, host));
-            SoundFx.Now now = SoundFx.now();
-            float[] s = SoundFx.speedFor(c, now.track, now.context);
-            navRow(c, content, SoundIcons.SPEED, "Speed and pitch", speedText(s[0]) + " · " + (Math.abs(s[1] - 1) < 0.001f ? "Natural pitch" : Math.abs(s[1] - s[0]) < 0.001f ? "Pitch follows speed" : "Custom pitch") + (SoundFx.speedScope(c, now.track, now.context) > 0 ? " · Saved for this music" : ""), () -> speed(c, host));
+            navRow(c, content, SoundIcons.LEVEL, "Volume levelling", k.level == 0 ? "Off" : k.level == 2 ? "Whole albums" : "Each song", () -> levelling(c, host));
             navRow(c, content, SoundIcons.BALANCE, "Balance and mono", (k.mono ? "Mono" : "Stereo") + " · " + balanceText(Math.round(k.balance * 100)), () -> balance(c, host));
-            navRow(c, content, SoundIcons.SPARK, "Sound effects", TuneUi.effectsSummary(c), () -> TuneUi.effects(c, host, SOUND));
-            group(c, content, "Between songs");
-            navRow(c, content, SoundIcons.CROSSFADE, "Crossfade and transitions", transitionSummary(c), () -> transitions(c, host, SOUND));
-            group(c, content, "Start fresh");
-            navRow(c, content, SoundIcons.RESET, "Reset sound settings", "Equalizer, levelling, speed, balance and transitions", () ->
+            navRow(c, content, SoundIcons.CROSSFADE, "Crossfade and transitions", transitionShort(c), () -> transitions(c, host, SOUND));
+            if (android.os.Build.VERSION.SDK_INT >= 34) {
+                // Bit-perfect output to a USB DAC through the platform's bit-perfect mixer.
+                group(c, content, "Output");
+                SettingsKit.switchRow(content, null, "Bit-perfect USB output", com.music.spotui.audio.BitPerfect.describe(c),
+                        com.music.spotui.audio.BitPerfect.isEnabled(c), (button, on) -> {
+                            com.music.spotui.audio.BitPerfect.setEnabled(c, on);
+                            sound(c, host, parent);
+                        });
+                String note = "For a USB DAC. Each song reaches the DAC at its own sample rate, without the phone's resampling, "
+                        + "and other sounds are muted while music plays. 16-bit music arrives bit for bit; higher bit depths are sent as 16-bit.";
+                if (SoundFx.isProcessingActive(c, null)) {
+                    note += " Your equalizer, levelling or effects are on and change the sound; turn them off for an unchanged signal.";
+                }
+                SettingsKit.footer(content, note);
+            }
+            SettingsKit.group(content);
+            SettingsKit.action(content, null, "Reset sound settings", SettingsKit.DANGER, () ->
                     confirm(c, "Reset sound settings?", "Every sound setting goes back to normal. Your saved equalizer presets are kept.", "Reset", () -> { SoundFx.resetAll(c); sound(c, host, parent); toast(c, "Sound settings reset"); }));
-            hint(c, content, "Works with native playback and downloads.");
         });
+    }
+
+    /** The crossfade setting in a word or two, for the value of its row. */
+    static String transitionShort(Context c) {
+        int ms = c.getSharedPreferences("settings_prefs", 0).getInt("crossfade_duration_ms", 0);
+        if (com.music.spotui.automix.Automix.enabled(c)) return "Automix";
+        return ms <= 0 ? "Off" : ms / 1000 + " s";
     }
 
     static String routeDetail(Context c) {
@@ -364,6 +358,7 @@ public final class SoundSettings {
             Switch[] master = new Switch[1];
             LinearLayout[] chipRow = new LinearLayout[1];
             SeekBar[] bandBars = new SeekBar[SoundFx.BANDS.length];
+            SeekBar[] bassBar = new SeekBar[1];
             boolean[] syncing = new boolean[1];
             Runnable[] refresh = new Runnable[1];
             Runnable save = () -> { SoundFx.saveProfile(c, p); };
@@ -390,10 +385,10 @@ public final class SoundSettings {
             refresh[0] = () -> {
                 String[] names = presetNames(c, p.preset);
                 int at = java.util.Arrays.asList(names).indexOf(p.preset);
-                fillChips(c, chipRow[0], names, at, i -> pickPreset(c, p, names[i], graph, bandBars, syncing, enable, save, refresh[0]), i -> holdPreset(c, names[i], refresh[0]));
+                fillChips(c, chipRow[0], names, at, i -> pickPreset(c, p, names[i], graph, bandBars, bassBar, syncing, enable, save, refresh[0]), i -> holdPreset(c, names[i], refresh[0]));
             };
             String[] names = presetNames(c, p.preset);
-            chipRow[0] = chips(c, content, names, java.util.Arrays.asList(names).indexOf(p.preset), i -> pickPreset(c, p, names[i], graph, bandBars, syncing, enable, save, refresh[0]), i -> holdPreset(c, names[i], refresh[0]));
+            chipRow[0] = chips(c, content, names, java.util.Arrays.asList(names).indexOf(p.preset), i -> pickPreset(c, p, names[i], graph, bandBars, bassBar, syncing, enable, save, refresh[0]), i -> holdPreset(c, names[i], refresh[0]));
             TextView presetHint = label(c, hintFor(p.preset), 12, 0, muted()); presetHint.setPadding(dp(c, 20), 0, dp(c, 20), dp(c, 4));
             content.addView(presetHint);
             Runnable chipsRefresh = refresh[0];
@@ -410,13 +405,12 @@ public final class SoundSettings {
                 }).show();
             });
             group(c, content, "Boost");
-            slider(c, content, SoundIcons.BASS, "Bass boost", 24, Math.round(p.bass * 2), v -> v == 0 ? "Off" : String.format(Locale.ROOT, "+%.1f dB", v / 2f), (v, user) -> {
+            bassBar[0] = slider(c, content, SoundIcons.BASS, "Bass boost", Math.round(BassBoost.MAX_DB * 2), Math.round(p.bass * 2), v -> v == 0 ? "Off" : String.format(Locale.ROOT, "+%.1f dB", v / 2f), (v, user) -> {
                 if (!user) return; enable.run(); p.bass = v / 2f; graph.set(p); SoundFx.preview(c, p);
             }, save);
             slider(c, content, SoundIcons.PREAMP, "Overall level", 36, Math.round((p.preamp + 12) * 2), v -> db(v / 2f - 12), (v, user) -> {
                 if (!user) return; enable.run(); p.preamp = v / 2f - 12; graph.set(p); SoundFx.preview(c, p);
             }, save);
-            hint(c, content, "Loud peaks are limited smoothly, so boosts never crackle. Lower Overall level if a strong curve feels too loud.");
             group(c, content, "Fine-tune");
             LinearLayout bands = new LinearLayout(c); bands.setOrientation(LinearLayout.VERTICAL); bands.setVisibility(View.GONE);
             TextView[] expandDetail = new TextView[1];
@@ -452,13 +446,16 @@ public final class SoundSettings {
         return out.toArray(new String[0]);
     }
 
-    static void pickPreset(Context c, SoundFx.Profile p, String name, Graph graph, SeekBar[] bars, boolean[] syncing, Runnable enable, Runnable save, Runnable refresh) {
+    static void pickPreset(Context c, SoundFx.Profile p, String name, Graph graph, SeekBar[] bars, SeekBar[] bassBar, boolean[] syncing, Runnable enable, Runnable save, Runnable refresh) {
         float[] bands = SoundFx.presetBands(c, name);
         if (bands == null) return;
         enable.run();
+        // The Bass boost preset also uses the bass band processing, which small speakers can play.
+        p.bass = SoundFx.bassForPreset(p.preset, name, p.bass);
         p.bands = bands; p.preset = name; graph.set(p);
         syncing[0] = true;
         for (int i = 0; i < bars.length; i++) if (bars[i] != null) bars[i].setProgress(Math.round((bands[i] + 12) * 2));
+        if (bassBar[0] != null) bassBar[0].setProgress(Math.round(p.bass * 2));
         syncing[0] = false;
         save.run(); refresh.run();
     }
@@ -641,7 +638,6 @@ public final class SoundSettings {
             int saved = SoundFx.savedSpeeds(c);
             if (saved > 0) navRow(c, content, SoundIcons.TRASH, "Clear saved speeds", saved + (saved == 1 ? " song or playlist has" : " songs and playlists have") + " their own speed", () ->
                     confirm(c, "Clear saved speeds?", "Songs and playlists go back to your All music speed.", "Clear", () -> { SoundFx.clearSavedSpeeds(c); speed(c, host); }));
-            hint(c, content, "Changes apply right away and lyrics stay in sync. The Web player always plays at normal speed.");
             render[0].run();
         });
     }
@@ -712,7 +708,6 @@ public final class SoundSettings {
             });
             l.setTextColor(start < 0 ? brand() : muted()); r.setTextColor(start > 0 ? brand() : muted());
             navRow(c, content, SoundIcons.RESET, "Center balance", "Same volume in both ears", () -> bar.setProgress(100));
-            hint(c, content, "These only change Spotishit. Your phone's own sound settings stay the same.");
         });
     }
 
@@ -726,7 +721,10 @@ public final class SoundSettings {
             slider(c, content, SoundIcons.CROSSFADE, "Crossfade", 12, settings.getInt("crossfade_duration_ms", 0) / 1000, v -> v == 0 ? "Off" : v + (v == 1 ? " second" : " seconds"), (v, user) -> {
                 if (!user) return; settings.edit().putInt("crossfade_duration_ms", v * 1000).apply(); dim[0].run();
             }, null);
-            hint(c, content, "Blend the end of one song into the start of the next.");
+            switchRow(c, content, SoundIcons.SPARK, "Automix", "Blend where each song winds down and skip silent intros", com.music.spotui.automix.Automix.enabled(c), (b, on) -> {
+                com.music.spotui.automix.Automix.setEnabled(c, on); SoundFx.changed(); dim[0].run();
+            });
+            hint(c, content, "Automix learns how each song starts and ends while it plays, so blends get better once a song has played. Crossfade sets the longest blend, or 8 seconds when it is off. Automix listens to the decoded audio, which uses a little more battery.");
             group(c, content, "When to crossfade");
             int before = content.getChildCount();
             switchRow(c, content, SoundIcons.SHUFFLE, "Only when shuffling", "Albums and playlists in order play back to back", prefs.getBoolean("xf_shuffle_only", false), (b, on) -> prefs.edit().putBoolean("xf_shuffle_only", on).apply());
@@ -759,7 +757,7 @@ public final class SoundSettings {
             drawStyles[0].run();
             for (int i = before; i < content.getChildCount(); i++) dependents.add(content.getChildAt(i));
             dim[0] = () -> {
-                boolean on = settings.getInt("crossfade_duration_ms", 0) > 0;
+                boolean on = settings.getInt("crossfade_duration_ms", 0) > 0 || com.music.spotui.automix.Automix.enabled(c);
                 for (View v : dependents) v.setAlpha(on ? 1f : 0.5f);
             };
             dim[0].run();
@@ -767,7 +765,6 @@ public final class SoundSettings {
             switchRow(c, content, SoundIcons.SILENCE, "Skip silence", "Trim long quiet gaps at the start and end of songs", prefs.getBoolean("trim", false), (b, on) -> {
                 prefs.edit().putBoolean("trim", on).apply(); SoundFx.changed();
             });
-            hint(c, content, "For the smoothest blends, keep Preload upcoming songs on in Playback.");
         });
     }
 
@@ -820,13 +817,13 @@ public final class SoundSettings {
             }
             int count = 0;
             for (int i = 0; i < SoundFx.BANDS.length; i++) SoundProcessor.peaking(SoundFx.BANDS[i], bands[i], 1.41, 48000, k[count++]);
-            SoundProcessor.shelf(105, bass, 48000, k[count++]);
             curve.reset(); area.reset();
             int steps = 120;
             for (int s = 0; s <= steps; s++) {
                 double f = 20 * Math.pow(1000, s / (double) steps);
                 double total = on ? preamp : 0;
                 for (int i = 0; i < count; i++) total += SoundProcessor.response(k[i], f, 48000);
+                total += BassBoost.responseDb(bass, f, 48000, SoundFx.route().kind == SoundFx.SPEAKER);
                 if (!on) total = 0;
                 float xx = x(f), yy = y(total);
                 if (s == 0) { curve.moveTo(xx, yy); area.moveTo(xx, y(0)); area.lineTo(xx, yy); } else { curve.lineTo(xx, yy); area.lineTo(xx, yy); }

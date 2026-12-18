@@ -68,7 +68,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.composed
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
@@ -98,8 +98,6 @@ import com.music.spotui.data.entity.ArtistsModel
 import com.music.spotui.data.entity.HomeFeedModel
 import com.music.spotui.data.entity.HomeItem
 import com.music.spotui.data.entity.HomeSection
-import com.music.spotui.desk.Desk
-import com.music.spotui.desk.DeskHover
 import com.music.spotui.local.LocalGroupRow
 import com.music.spotui.local.LocalGroupRowDivider
 import com.music.spotui.local.LocalGroupSectionHeader
@@ -169,16 +167,15 @@ private fun Modifier.glowSlice(stops: Array<Pair<Float, Color>>, frame: HomeGlow
     var top by remember { androidx.compose.runtime.mutableFloatStateOf(0f) }
     this
         .onGloballyPositioned { top = it.positionInRoot().y }
-        .drawBehind {
+        // The gradient is built again only when the element or the screen moves or resizes,
+        // not on every frame that redraws the header.
+        .drawWithCache {
             val height = if (frame.height > 0f) frame.height else size.height
             val start = frame.top - top
-            drawRect(Brush.verticalGradient(*stops, startY = start, endY = start + height))
+            val brush = Brush.verticalGradient(*stops, startY = start, endY = start + height)
+            onDrawBehind { drawRect(brush) }
         }
 }
-
-/** Vertical tint behind the feed: warm at the top, fading into the page background. */
-@Composable
-private fun homeAmbience(): Brush = Brush.verticalGradient(*homeAmbienceStops())
 
 /**
  * Color stops of the Home glow from the top of the screen down. Your Library draws the same glow,
@@ -196,12 +193,18 @@ internal fun homeAmbienceStops(): Array<Pair<Float, Color>> {
         prefs.registerOnSharedPreferenceChangeListener(listener)
         onDispose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
     }
-    // "Dark" turns the glow off: the page background runs from the top.
-    if (color == HomeGlow.DARK) return arrayOf(0f to AppBackground, 1f to AppBackground)
-    val top = Color(color)
-    val middle = if (color == HomeGlow.DEFAULT) Color(0xFF4A1A27)
-        else androidx.compose.ui.graphics.lerp(top, AppBackground, 0.48f)
-    return arrayOf(0f to top, 0.16f to middle, 0.38f to AppBackground, 1f to AppBackground)
+    // The same array is returned until the colour or the theme background changes, so the
+    // Home feed, which receives it through a static composition local, is not recomposed
+    // whenever the Home screen itself recomposes.
+    val background = AppBackground
+    return remember(color, background) {
+        // "Dark" turns the glow off: the page background runs from the top.
+        if (color == HomeGlow.DARK) return@remember arrayOf(0f to background, 1f to background)
+        val top = Color(color)
+        val middle = if (color == HomeGlow.DEFAULT) Color(0xFF4A1A27)
+            else androidx.compose.ui.graphics.lerp(top, background, 0.48f)
+        arrayOf(0f to top, 0.16f to middle, 0.38f to background, 1f to background)
+    }
 }
 
 /**
@@ -266,7 +269,8 @@ fun HomeScreen(
             when {
                 // Preferred: the real personalized Spotify home feed.
                 feedReady -> {
-                    CompositionLocalProvider(LocalHomeGlow provides (glowStops to glowFrame)) {
+                    val glow = remember(glowStops, glowFrame) { glowStops to glowFrame }
+                    CompositionLocalProvider(LocalHomeGlow provides glow) {
                         HomeFeedContent(navController, feed!!, openProfilePanel)
                     }
                 }
@@ -379,6 +383,12 @@ private fun HomeFeedList(
     carousels: List<HomeSection>,
     onOpenControlPanel: () -> Unit,
 ) {
+    // The chosen filter chip. Music falls back to the regular feed when the account has no
+    // Music chip of its own, since that feed holds only music rows.
+    var facet by androidx.compose.runtime.saveable.rememberSaveable { androidx.compose.runtime.mutableStateOf(HomeFacet.ALL) }
+    var musicFallback by androidx.compose.runtime.saveable.rememberSaveable { androidx.compose.runtime.mutableStateOf(false) }
+    val showFeed = facet == HomeFacet.ALL ||
+        (facet == HomeFacet.MUSIC && (musicFallback || !HomeFacets.hasChip(HomeFacet.MUSIC)))
     LazyColumn(
         state = listState,
         modifier = Modifier.fillMaxSize(),
@@ -395,7 +405,13 @@ private fun HomeFeedList(
         }
         stickyHeader(key = "home-filters") {
             HomeHeaderRow(
-                navController = navController,
+                selected = facet,
+                onSelect = { chosen ->
+                    if (chosen != facet) {
+                        facet = chosen
+                        if (chosen == HomeFacet.MUSIC) musicFallback = false
+                    }
+                },
                 onOpenControlPanel = onOpenControlPanel,
                 showAvatar = showHeaderAvatar,
                 modifier = headerBackground,
@@ -404,17 +420,26 @@ private fun HomeFeedList(
         item {
             UpdateNoticeCard()
         }
-        GithubNudge.item(this)
-        gridSection?.let { section ->
-            item {
-                HomeShortcutGrid(navController, section.items.take(8))
+        if (showFeed) {
+            GithubNudge.item(this)
+            gridSection?.let { section ->
+                item {
+                    HomeShortcutGrid(navController, section.items.take(8))
+                }
             }
-        }
-        items(carousels.size) { i ->
-            HomeFeedSection(navController, carousels[i])
-        }
-        item(key = "home-extension-blocks") {
-            ExtensionHomeBlocksSection(navController)
+            items(carousels.size) { i ->
+                HomeFeedSection(navController, carousels[i])
+            }
+            item(key = "home-extension-blocks") {
+                ExtensionHomeBlocksSection(navController)
+            }
+            item(key = "home-orpheon-sections") {
+                com.music.spotui.ui.extensions.OrpheonHomeSections(navController)
+            }
+        } else {
+            item(key = "home-facet-${facet.name}") {
+                HomeFacetFeed(navController, facet, onUnavailable = { musicFallback = true })
+            }
         }
     }
 }
@@ -439,7 +464,7 @@ private fun LocalHomeScreen(navController: NavController) {
     val headerBackground = Modifier.glowSlice(glowStops, glowFrame)
 
     val filters = listOf("All", "Songs", "Albums", "Artists")
-    var selectedFilter by remember { androidx.compose.runtime.mutableStateOf("All") }
+    var selectedFilter by androidx.compose.runtime.saveable.rememberSaveable { androidx.compose.runtime.mutableStateOf("All") }
     var sheetState by remember { androidx.compose.runtime.mutableStateOf<Triple<String, String, List<LocalSong>>?>(null) }
 
     sheetState?.let { (title, subtitle, songs) ->
@@ -678,6 +703,9 @@ private fun LocalHomeScreen(navController: NavController) {
                     item(key = "local-home-extension-blocks") {
                         ExtensionHomeBlocksSection(navController)
                     }
+                    item(key = "local-home-orpheon-sections") {
+                        com.music.spotui.ui.extensions.OrpheonHomeSections(navController)
+                    }
                 }
             }
         }
@@ -844,15 +872,13 @@ private fun LocalHomeCard(
 ) {
     Column(
         horizontalAlignment = if (circle) Alignment.CenterHorizontally else Alignment.Start,
-        modifier = DeskHover.modifier(
-            Modifier
-                .width(150.dp)
-                .padding(6.dp)
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                ) { onClick() },
-        ) as Modifier,
+        modifier = Modifier
+            .width(150.dp)
+            .padding(6.dp)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+            ) { onClick() },
     ) {
         // Files without embedded artwork show a themed tile with a library/artist icon; the
         // artwork, when present, is drawn over it.
@@ -885,7 +911,8 @@ private fun LocalHomeCard(
 @OptIn(ExperimentalGlideComposeApi::class)
 @Composable
 private fun HomeHeaderRow(
-    navController: NavController,
+    selected: HomeFacet,
+    onSelect: (HomeFacet) -> Unit,
     onOpenControlPanel: () -> Unit,
     showAvatar: Boolean,
     modifier: Modifier = Modifier,
@@ -902,17 +929,16 @@ private fun HomeHeaderRow(
                 modifier = Modifier.padding(start = 16.dp),
             )
         }
-        // Filter pills — Podcasts/Audiobooks jump to Search (where they're indexed).
-        val filters = listOf("All", "Music", "Podcasts", "Audiobooks")
-        var selected by remember { androidx.compose.runtime.mutableStateOf("All") }
+        // Filter pills. Each one switches the feed below to that kind of content (HomeFacets).
+        val filters = HomeFacet.values()
         LazyRow(
             contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier.weight(1f),
         ) {
             items(filters.size) { i ->
-                val label = filters[i]
-                val isSel = label == selected
+                val chip = filters[i]
+                val isSel = chip == selected
                 Box(
                     modifier = LookUi.bgd(
                         Modifier
@@ -923,15 +949,13 @@ private fun HomeHeaderRow(
                         null,
                     )
                         .clickable {
-                            selected = label
-                            if (label == "Podcasts" || label == "Audiobooks") {
-                                navController.navigate(Routes.Search.route)
-                            }
+                            // A second tap on the chosen filter returns to the whole feed.
+                            onSelect(if (isSel && chip != HomeFacet.ALL) HomeFacet.ALL else chip)
                         }
                         .padding(horizontal = 14.dp, vertical = 6.dp),
                 ) {
                     Text(
-                        text = label,
+                        text = Lang.t(chip.label),
                         color = if (isSel) ZiroBackground else ZiroTextPrimary,
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Medium,
@@ -951,7 +975,7 @@ private fun HomeProfileButton(onOpenControlPanel: () -> Unit, modifier: Modifier
     Box(
         contentAlignment = Alignment.Center,
         modifier = LookUi.bgd(
-            (Desk.hideModifier(modifier) as Modifier)
+            modifier
                 .size(34.dp)
                 .clip(CircleShape),
             Color(0xFFE8622C).value.toLong(),
@@ -1085,15 +1109,13 @@ private fun HomeFeedCard(item: HomeItem, onClick: () -> Unit) {
     }
     Column(
         horizontalAlignment = if (isArtist) Alignment.CenterHorizontally else Alignment.Start,
-        modifier = DeskHover.modifier(
-            Modifier
-                .width(150.dp)
-                .padding(6.dp)
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                ) { onClick() }
-        ) as Modifier,
+        modifier = Modifier
+            .width(150.dp)
+            .padding(6.dp)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+            ) { onClick() },
     ) {
         if (item.imageUrl.isNotBlank()) {
             com.music.spotui.ui.components.ResilientArtworkImage(

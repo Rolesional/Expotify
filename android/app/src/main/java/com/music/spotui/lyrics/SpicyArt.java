@@ -35,6 +35,8 @@ public final class SpicyArt {
         public final String address,url;
         public final Bitmap blurred;
         final byte[] jpeg;
+        /** The artwork as JPEG bytes. */
+        public byte[] bytes(){return jpeg;}
         Entry(String address,byte[] jpeg,Bitmap blurred){this.address=address;this.url="file:///android_asset/spicy/art/"+key(address)+".jpg";this.jpeg=jpeg;this.blurred=blurred;}
     }
     private static final Handler MAIN=new Handler(Looper.getMainLooper());

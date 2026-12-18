@@ -16,6 +16,27 @@ import com.music.spotui.update.message
 import com.music.spotui.update.playbackStatusAccent
 
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.spring
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.platform.LocalDensity
+import com.music.spotui.vibes.Art
+import com.music.spotui.vibes.ButtonStyle
+import com.music.spotui.vibes.Skip
+import com.music.spotui.vibes.VibeDecor
+import com.music.spotui.vibes.Vibes
+import com.music.spotui.vibes.drawFace
+import com.music.spotui.vibes.glyphColor
+import com.music.spotui.vibes.likeBurst
+import com.music.spotui.vibes.miniFace
+import com.music.spotui.vibes.rememberArtMotion
+import com.music.spotui.vibes.rememberFaceClock
+import com.music.spotui.vibes.rememberFaceColors
+import com.music.spotui.vibes.rememberLikeBurst
+import com.music.spotui.vibes.snowcap
+import com.music.spotui.vibes.vibePress
+import com.music.spotui.vibes.vinylGrooves
+import com.music.spotui.vibes.vinylSpin
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -49,6 +70,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableFloatState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -56,7 +78,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
@@ -67,6 +88,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.StrokeCap
@@ -176,7 +198,11 @@ internal fun rememberDelayedPlaybackLoading(
     return loading && visible
 }
 
-/** Renders the transport control's play, pause and cancellable loading states. */
+/**
+ * Renders the transport control's play, pause and cancellable loading states. [starting] shows
+ * pause as soon as a start is asked for, before the delayed [loading] ring appears; [waiting]
+ * selects the ring for a wait for a connection.
+ */
 @Composable
 internal fun PlaybackTransportGlyph(
     loading: Boolean,
@@ -184,31 +210,19 @@ internal fun PlaybackTransportGlyph(
     tint: Color,
     size: Dp,
     stroke: Dp,
+    starting: Boolean = false,
+    waiting: Boolean = false,
 ) {
-    val icon = when {
-        loading -> null
-        playing -> R.drawable.ic_playing
-        else -> R.drawable.play_svgrepo_com
-    }
-    AnimatedContent(
-        targetState = icon,
-        transitionSpec = { fadeIn(tween(170)) togetherWith fadeOut(tween(120)) },
-        label = "Playback control",
-    ) { image ->
-        Box(Modifier.size(size), contentAlignment = Alignment.Center) {
-            if (image == null) {
-                CircularProgressIndicator(
-                    modifier = Modifier.fillMaxSize(),
-                    color = tint,
-                    trackColor = tint.copy(alpha = 0.15f),
-                    strokeWidth = stroke,
-                )
-                Box(Modifier.size(size / 4).background(tint, RoundedCornerShape(1.dp)))
-            } else {
-                Icon(painterResource(image), contentDescription = null, modifier = Modifier.fillMaxSize(), tint = tint)
-            }
-        }
-    }
+    // The change between play and pause follows the animation chosen in Vibes.
+    com.music.spotui.vibes.VibeTransportGlyph(
+        loading = loading,
+        playing = playing,
+        tint = tint,
+        size = size,
+        stroke = stroke,
+        starting = starting,
+        waiting = waiting,
+    )
 }
 
 @OptIn(ExperimentalGlideComposeApi::class)
@@ -247,17 +261,17 @@ fun MiniPlayer(navController: NavHostController) {
         }
     }
 
-    var songProgress by remember { mutableFloatStateOf(0f) }
-
-    songProgress = if (SongPlayer.getDuration() > 0) {
-        SongPlayer.getCurrentPosition().toFloat() / SongPlayer.getDuration().toFloat()
-    } else {
-        0f
-    }
+    // The played fraction lives in its own state and is read only by [MiniProgress], so the
+    // updates below redraw the progress bar and not the whole mini player. It is never written
+    // during composition: a write there would schedule another composition on every frame.
+    val songProgressState = remember { mutableFloatStateOf(miniPlayedFraction()) }
+    var songProgress by songProgressState
 
     val currentRoute = navController.currentBackStackEntry?.destination?.route
 
-    LaunchedEffect(songPlayingState, rawSongPreparing, currentRoute, navController) {
+    LaunchedEffect(songPlayingState, rawSongPreparing, currentRoute, navController, songId) {
+        // A seek or a track change made while paused shows as soon as the mini player returns.
+        songProgress = miniPlayedFraction()
         while (songPlayingState || rawSongPreparing) {
             if (SpicyPerformance.analyze()) {
                 songProgress = SongPlayer.getDuration().toFloat().let { dur ->
@@ -283,17 +297,17 @@ fun MiniPlayer(navController: NavHostController) {
                 suspendCoroutine<Any?> { continuation -> MiniPlayerDelay.awaitShown(continuation) }
                 continue
             }
-            withFrameNanos { frameNanos ->
+            // The sweep takes several seconds per lap, so about 30 updates per second look the
+            // same as every display frame and let the screen drop to a lower refresh rate. It
+            // follows the shared Vibes clock, so it draws in the same frames as any effects.
+            com.music.spotui.vibes.awaitVibeFrame { frameNanos ->
                 if (previousFrameNanos != 0L) {
                     val delta = ((frameNanos - previousFrameNanos).toFloat() / 1_000_000_000f)
-                        .coerceIn(0f, 0.05f)
+                        .coerceIn(0f, 0.1f)
                     edgeProgress = (edgeProgress + delta * beatsPerSecond / 10f) % 1f
                 }
                 previousFrameNanos = frameNanos
             }
-            // The sweep takes several seconds per lap, so about 30 updates per second look the
-            // same as every display frame and let the screen drop to a lower refresh rate.
-            kotlinx.coroutines.delay(33L)
         }
     }
 
@@ -302,6 +316,21 @@ fun MiniPlayer(navController: NavHostController) {
     var darkVibrantColor by remember {
         mutableStateOf(Color(GridBackground.toArgb()))
     }
+    // Vibes: snow on the card, a bouncing or spinning cover, the play button face and the like burst.
+    val vibe = Vibes.current
+    val vibeFx = Vibes.effective
+    val miniDensity = LocalDensity.current
+    val snowDecor = remember(miniDensity) { VibeDecor(miniDensity.density) }
+    val coverPop = remember { Animatable(1f) }
+    val lastCoverSong = remember { arrayOf<Any?>(songId) }
+    LaunchedEffect(songId) {
+        if (lastCoverSong[0] == songId) return@LaunchedEffect
+        lastCoverSong[0] = songId
+        if (Vibes.current.skip == Skip.INSTANT) return@LaunchedEffect
+        coverPop.snapTo(0.72f)
+        coverPop.animateTo(1f, spring(dampingRatio = 0.42f, stiffness = 420f))
+    }
+    val miniSpin = if (vibe.art == Art.VINYL) rememberArtMotion(songPlayingState, frameMs = 33L) else null
     LaunchedEffect(songCoverUri) {
         Palette().extractFirstColorFromImageUrl(context = context, songCoverUri) { color ->
             darkVibrantColor = color
@@ -317,6 +346,12 @@ fun MiniPlayer(navController: NavHostController) {
     }
     val currentTrack = miniPlayerViewModel.queue.value.firstOrNull { it.id == songId }
     val miniConnectivityVersion = com.music.spotui.stream.PlaybackOfflineSignal.currentVersion()
+    // The cover model checks the artwork store on disk, so it is worked out once per cover and
+    // connection change instead of on every composition; an equal model also keeps Glide from
+    // restarting the request.
+    val miniArtModel = remember(songCoverUri, miniConnectivityVersion) {
+        com.music.spotui.stream.PlaybackArtwork.model(songCoverUri, null)
+    }
     LaunchedEffect(songId, songCoverUri, miniConnectivityVersion) {
         if (songCoverUri.isBlank() && songTitle.isNotBlank()) {
             val state = SongPlayer.currentState()
@@ -346,6 +381,10 @@ fun MiniPlayer(navController: NavHostController) {
         )
     }
 
+    // While a vibe effect is on, the AI DJ's border, tint and badge take the vibe's colours. They
+    // are set before the tint below is read, so the first frame already uses them.
+    val djVibe = remember(vibeFx) { com.music.spotui.vibes.VibeAccent.colours(vibeFx) }
+    DjUi.setMiniVibe(djVibe)
     val shape = LookUi.miniShape(LookUi.round(10f)) as Shape
     val fill = LookUi.miniFill(GridBackground.value.toLong())
     val overlay = LookUi.miniOverlay(
@@ -361,23 +400,29 @@ fun MiniPlayer(navController: NavHostController) {
     // is off, so it belongs on the drawn progress canvas, not on the player.
     val miniModifier = LookUi.mini(
         Controls.mini(
-            DjUi.miniOuter(
-                Modifier
-                    .padding(
-                        start = LookUi.miniSide(13f).dp,
-                        top = 0.dp,
-                        end = LookUi.miniSide(13f).dp,
-                        bottom = LookUi.miniBottom(8f).dp,
-                    )
-                    .fillMaxWidth()
-                    .height(LookUi.miniHeight(56f).dp),
-            ),
+            Modifier
+                .padding(
+                    start = LookUi.miniSide(13f).dp,
+                    top = 0.dp,
+                    end = LookUi.miniSide(13f).dp,
+                    bottom = LookUi.miniBottom(8f).dp,
+                )
+                .fillMaxWidth()
+                .height(LookUi.miniHeight(56f).dp),
         ),
     ) as Modifier
 
+    // Snow follows the mini player's own corners, so it fits round, pill and square players.
+    val cappedModifier = if (vibeFx.snowcap) {
+        miniModifier.snowcap(snowDecor, 3) { w, h -> LookUi.miniCornerPx(w, h, miniDensity.density) }
+    } else {
+        miniModifier
+    }
+    // The AI DJ's live border comes after the snow in the chain, so the snow is drawn over it.
+    val framedModifier = DjUi.miniOuter(cappedModifier) as Modifier
     Box(
         modifier = LookUi.bgd(
-            miniModifier.clipToBounds().clip(shape),
+            framedModifier.clipToBounds().clip(shape),
             fill,
             null,
             2,
@@ -392,8 +437,11 @@ fun MiniPlayer(navController: NavHostController) {
                         alpha = LookUi.miniArt(0.3f)
                         scaleX = 1.25f
                         scaleY = 1.25f
+                        // The layer holds one image, so its alpha is applied to that draw
+                        // directly; an offscreen pass would give the same pixels at extra cost.
+                        compositingStrategy = CompositingStrategy.ModulateAlpha
                     },
-                model = com.music.spotui.stream.PlaybackArtwork.model(songCoverUri, null),
+                model = miniArtModel,
                 requestBuilderTransform = MINI_AMBIENCE_TRANSFORM,
                 contentScale = ContentScale.Crop,
                 failure = placeholder(R.drawable.placeholder),
@@ -480,17 +528,40 @@ fun MiniPlayer(navController: NavHostController) {
                         .weight(1f)
                         .clipToBounds()
                 ) {
-                    ResilientArtworkImage(
-                        url = songCoverUri,
-                        modifier = DjUi.miniBadge(
-                            Modifier
-                                .size(40.dp)
-                                .clip(LookUi.round(6f)),
-                        ) as Modifier,
-                        highRes = false,
-                        compact = true,
-                        contentDescription = "",
-                    )
+                    // While the music video plays, its picture covers the artwork here too, as in BitChord's mini player.
+                    val miniVideo = com.music.spotui.video.MusicVideoMode.active
+                        ?.takeIf { it.showsPicture && it.query == SongPlayer.currentRequest }
+                    Box(contentAlignment = Alignment.Center) {
+                        ResilientArtworkImage(
+                            url = songCoverUri,
+                            modifier = DjUi.miniBadge(
+                                Modifier
+                                    .size(40.dp)
+                                    .graphicsLayer {
+                                        scaleX = coverPop.value
+                                        scaleY = coverPop.value
+                                    }
+                                    .let { cover ->
+                                        if (miniSpin != null) {
+                                            cover.vinylSpin(miniSpin).clip(CircleShape).vinylGrooves()
+                                        } else {
+                                            cover.clip(LookUi.round(6f))
+                                        }
+                                    },
+                            ) as Modifier,
+                            highRes = false,
+                            compact = true,
+                            contentDescription = "",
+                        )
+                        if (miniVideo != null) {
+                            com.music.spotui.ui.screens.MusicVideoSurface(
+                                priority = com.music.spotui.video.MusicVideoEngine.PRIORITY_MINI,
+                                modifier = Modifier.size(40.dp).clip(LookUi.round(6f)),
+                                crop = true,
+                                spinner = false,
+                            )
+                        }
+                    }
                     // The shipped mini player leaves 10 dp between the artwork and the title column.
                     Spacer(modifier = Modifier.width(10.dp))
                     // The title and artist are one accessibility node, as in the shipped mini player.
@@ -568,7 +639,7 @@ fun MiniPlayer(navController: NavHostController) {
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(5.dp),
                                     ) {
-                                        Box(Modifier.size(6.dp).background(statusTint, CircleShape))
+                                        com.music.spotui.vibes.PulsingStatusDot(statusTint, pulsing = songPreparing || (waiting && connectionWait.canCancel))
                                         Text(
                                             text = com.music.spotui.stream.Lang.t(message),
                                             color = statusTint,
@@ -618,6 +689,12 @@ fun MiniPlayer(navController: NavHostController) {
 
                     // Plus = save; accent check = already saved. A second tap opens the
                     // "Saved in" sheet (Liked Songs + playlists) instead of unliking.
+                    // A public-domain audiobook chapter and a song from the listener's own server are
+                    // not catalog tracks, so they have nothing to save.
+                    val savable = !com.music.spotui.audiobook.FreeAudiobooks.isChapter(currentTrack?.url) &&
+                        !com.music.spotui.library.ServerLibrary.isServer(currentTrack?.url)
+                    val miniBurst = rememberLikeBurst(isLiked, songId)
+                    if (savable) Box(Modifier.likeBurst(miniBurst, AppPalette, ZiroRed, spread = 0.55f), contentAlignment = Alignment.Center) {
                     if (isLiked) {
                         Icon(
                             imageVector = Icons.Default.CheckCircle,
@@ -652,6 +729,7 @@ fun MiniPlayer(navController: NavHostController) {
                             contentDescription = "Add",
                         )
                     }
+                    }
 
                     val transportLabel = com.music.spotui.stream.Lang.t(when {
                         waiting && connectionWait.canCancel -> "Cancel automatic resume"
@@ -660,10 +738,20 @@ fun MiniPlayer(navController: NavHostController) {
                         songPlayingState -> "Pause"
                         else -> "Play"
                     })
+                    val miniSource = remember { MutableInteractionSource() }
+                    val miniFace = vibe.button.miniFace()
+                    val faceColors = rememberFaceColors(darkVibrantColor)
+                    val faceClock = rememberFaceClock(miniFace && songPlayingState &&
+                        (vibe.button == ButtonStyle.DISCO || vibe.button == ButtonStyle.CANDY))
                     Box(
-                        modifier = Modifier.size(32.dp).semantics { contentDescription = transportLabel }
+                        modifier = Modifier.size(32.dp)
+                            .vibePress(miniSource, ring = if (vibe.button == ButtonStyle.NEON) faceColors.accent else ZiroTextPrimary)
+                            .drawBehind {
+                                if (miniFace) drawFace(vibe.button, faceColors, faceClock.value, if (songPlayingState) 1f else 0.35f, small = true)
+                            }
+                            .semantics { contentDescription = transportLabel }
                             .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
+                                interactionSource = miniSource,
                                 indication = null,
                                 role = Role.Button,
                             ) {
@@ -678,9 +766,11 @@ fun MiniPlayer(navController: NavHostController) {
                         PlaybackTransportGlyph(
                             loading = showSpinner,
                             playing = songPlayingState && !waiting,
-                            tint = ZiroTextPrimary,
-                            size = 24.dp,
+                            tint = if (miniFace) glyphColor(vibe.button, faceColors) else ZiroTextPrimary,
+                            size = if (miniFace) 16.dp else 24.dp,
                             stroke = 2.dp,
+                            starting = rawSongPreparing,
+                            waiting = waiting && !songPreparing,
                         )
                     }
                 }
@@ -688,22 +778,37 @@ fun MiniPlayer(navController: NavHostController) {
 
             }
 
-            CustomSlider(
-                value = songProgress,
-                onValueChange = { newValue -> songProgress = newValue },
-                onValueChangeFinished = {
-                    SongPlayer.seekTo((songProgress * SongPlayer.getDuration()).toLong())
-                },
-                valueRange = 0f..1f,
-                steps = 0,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp),
-                activeColor = AppPalette,
-                inactiveColor = ZiroOutline.copy(alpha = 0.58f),
-            )
+            MiniProgress(songProgressState)
         }
     }
+}
+
+/** The fraction of the current track that has played, from 0 to 1. */
+private fun miniPlayedFraction(): Float {
+    val duration = SongPlayer.getDuration().toFloat()
+    return if (duration > 0f) (SongPlayer.getCurrentPosition().toFloat() / duration).coerceIn(0f, 1f) else 0f
+}
+
+/**
+ * The mini player's progress bar. It reads [progress] itself, so a progress update recomposes
+ * only this bar.
+ */
+@Composable
+private fun MiniProgress(progress: MutableFloatState) {
+    CustomSlider(
+        value = progress.floatValue,
+        onValueChange = { newValue -> progress.floatValue = newValue },
+        onValueChangeFinished = {
+            SongPlayer.seekTo((progress.floatValue * SongPlayer.getDuration()).toLong())
+        },
+        valueRange = 0f..1f,
+        steps = 0,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp),
+        activeColor = AppPalette,
+        inactiveColor = ZiroOutline.copy(alpha = 0.58f),
+    )
 }
 
 

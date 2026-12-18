@@ -12,7 +12,10 @@
 package com.music.spotui.play;
 
 import android.content.Context;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Log;
+import com.music.spotui.di.CurrentSongState;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -52,7 +55,13 @@ final class SmartPicker {
         if (queue == null || queue.isEmpty()) {
             return;
         }
-        int at = LocalShuffle.indexOf(queue, LocalShuffle.songId(state));
+        // The selected copy of the playing song, when the queue holds it more than once. The
+        // queue, the song, its row and the listener's list choice are read here, on the main
+        // thread, together; the picks are inserted only while all of them are unchanged.
+        final List<Object> origin = queue;
+        final int currentId = LocalShuffle.songId(state);
+        final int at = LocalShuffle.indexFor(state, queue, currentId);
+        final long choice = state instanceof CurrentSongState ? ((CurrentSongState) state).latestUserChoice() : -1L;
         if (at < 0) {
             return;
         }
@@ -71,7 +80,7 @@ final class SmartPicker {
         Thread thread = new Thread(new Runnable() {
             public void run() {
                 try {
-                    fill(state);
+                    fill(state, origin, currentId, at, choice);
                 } catch (Throwable error) {
                     Log.w(TAG, "fill failed: " + error);
                 } finally {
@@ -156,18 +165,13 @@ final class SmartPicker {
         return list;
     }
 
-    private static final class Candidate {
+    static final class Candidate {
         Song song;
         double score;
     }
 
-    private static void fill(Object state) {
-        List<Object> queue = LocalShuffle.queue(state);
-        int currentId = LocalShuffle.songId(state);
-        if (queue == null) {
-            return;
-        }
-        int at = LocalShuffle.indexOf(queue, currentId);
+    private static void fill(final Object state, final List<Object> queue, final int currentId, final int at,
+            final long choice) {
         Song now = at >= 0 ? Song.of(queue.get(at)) : null;
         Map<String, Double> affinity = PlayHistory.artistAffinity(liked());
         Set<String> blocked = PlayHistory.recentSids(80);
@@ -231,12 +235,31 @@ final class SmartPicker {
             picked.add(best);
             left.remove(best);
         }
-        List<Object> current = LocalShuffle.queue(state);
-        if (current == null || !LocalShuffle.owns(state)) {
+        // The queue is changed on the main thread, like every other queue change, after checking
+        // that the picks still apply: the same queue, still owned by the shuffle tracker, the
+        // same selected row (the picks were made for that song) and Smart Shuffle still on.
+        new Handler(Looper.getMainLooper()).post(new Runnable() {
+            public void run() {
+                insert(state, queue, currentId, at, choice, picked);
+            }
+        });
+    }
+
+    static void insert(Object state, List<Object> origin, int songId, int row, long choice, List<Candidate> picked) {
+        if (!LocalShuffle.smart()) {
             return;
         }
-        int index = LocalShuffle.indexOf(current, LocalShuffle.songId(state));
-        if (index < 0) {
+        // A list the listener chose since the picks were requested (the same list started again,
+        // or a list that is still loading) makes them stale even when the queue looks the same.
+        if (state instanceof CurrentSongState && !((CurrentSongState) state).isLatestUserChoice(choice)) {
+            return;
+        }
+        List<Object> current = LocalShuffle.queue(state);
+        if (current == null || current != origin || !LocalShuffle.owns(state)) {
+            return;
+        }
+        int index = LocalShuffle.indexFor(state, current, LocalShuffle.songId(state));
+        if (index < 0 || LocalShuffle.songId(state) != songId || index != row) {
             return;
         }
         List<Object> next = new ArrayList<Object>(current);
@@ -255,7 +278,7 @@ final class SmartPicker {
             slot = Math.min(next.size(), slot + 3);
         }
         LocalShuffle.adopt(next);
-        LocalShuffle.setQueue(state, next);
-        LocalShuffle.setIndex(state, LocalShuffle.indexOf(next, LocalShuffle.songId(state)));
+        // Every pick goes after the selected song, so the selected copy keeps its index.
+        LocalShuffle.publish(state, next, index, true);
     }
 }

@@ -270,7 +270,9 @@ object PlaybackTransitionGuard {
 
     /**
      * Returns the playable track after the current one or before it, as [adjacent], with the switch
-     * given explicitly and the rows in [excluded] passed over.
+     * given explicitly and the rows in [excluded] passed over. With [wrap] false, going forward
+     * stops at the end of the queue: null is returned when no playable row follows the current
+     * one, so an automatic advance can end the list instead of starting it again.
      */
     fun adjacent(
         queue: List<SongsModel>,
@@ -279,12 +281,14 @@ object PlaybackTransitionGuard {
         forward: Boolean,
         skip: Boolean,
         excluded: Set<Int>,
+        wrap: Boolean = true,
     ): Selection? {
         if (queue.isEmpty()) return null
         val current = currentIndex(queue, currentSongId, fallbackIndex)
         val base = (if (current >= 0) current else fallbackIndex).coerceIn(0, queue.lastIndex)
         val size = queue.size
         for (step in 1..size) {
+            if (forward && !wrap && base + step >= size) return null
             val candidate = if (forward) (base + step) % size else ((base - step) % size + size) % size
             val song = queue[candidate]
             if (song.id !in excluded && playable(song, skip)) return Selection(candidate, song)

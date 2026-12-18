@@ -16,15 +16,23 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
 import android.view.Gravity
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import com.music.spotui.orpheon.applyAuthBrowserIdentity
+import com.music.spotui.orpheon.installAuthBrowserCompat
 import com.music.spotui.plugin.api.sandbox.ExtensionStorage
 import com.music.spotui.plugins.SpotishitPlugins
 import com.music.spotui.stream.Lang
@@ -32,6 +40,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 
 /**
  * Host-owned in-app browser sheet used by sandboxed extensions that declare a `signInUrl`.
@@ -47,7 +56,15 @@ class ExtensionSignInActivity : Activity() {
     private var extensionId: String = ""
     private var signInUrl: String = ""
     private var doneUrlPrefix: String = ""
+    private var capture: String = ""
     private var completed = false
+    private var pendingCompletionUrl: String? = null
+    private val settleHandler = Handler(Looper.getMainLooper())
+    private val finishAfterSettle = Runnable {
+        val candidate = pendingCompletionUrl ?: return@Runnable
+        pendingCompletionUrl = null
+        if (!completed) checkAndCompleteIfSignedIn(candidate)
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -57,6 +74,8 @@ class ExtensionSignInActivity : Activity() {
         val displayName = intent.getStringExtra(EXTRA_EXTENSION_NAME).orEmpty().ifBlank { extensionId }
         signInUrl = intent.getStringExtra(EXTRA_SIGN_IN_URL).orEmpty()
         doneUrlPrefix = intent.getStringExtra(EXTRA_DONE_URL_PREFIX).orEmpty()
+        capture = intent.getStringExtra(EXTRA_SIGN_IN_CAPTURE).orEmpty()
+        val hint = intent.getStringExtra(EXTRA_SIGN_IN_HINT).orEmpty().trim()
 
         if (extensionId.isBlank() || !signInUrl.startsWith("https://")) {
             finish()
@@ -91,11 +110,24 @@ class ExtensionSignInActivity : Activity() {
         bar.addView(doneBtn)
         bar.addView(cancelBtn)
         root.addView(bar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        if (hint.isNotEmpty()) {
+            val hintView = TextView(this).apply {
+                text = Lang.t(hint)
+                setTextColor(Color.parseColor("#E6E6E6"))
+                textSize = 14f
+                setPadding(32, 18, 32, 18)
+                setBackgroundColor(Color.parseColor("#14361F"))
+            }
+            root.addView(hintView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
 
         val wv = WebView(this).apply {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.databaseEnabled = true
+            // Pages that return a one-time grant to the app can hand it to this bridge instead of
+            // relying on a script-initiated custom-scheme navigation, which WebView drops.
+            addJavascriptInterface(GrantBridge(), "SpotiflacGrant")
             CookieManager.getInstance().setAcceptCookie(true)
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
             webViewClient = object : WebViewClient() {
@@ -103,6 +135,9 @@ class ExtensionSignInActivity : Activity() {
                     val target = request?.url?.toString().orEmpty()
                     if (doneUrlPrefix.isNotEmpty() && target.startsWith(doneUrlPrefix)) {
                         checkAndCompleteIfSignedIn(target)
+                        // Once sign-in is complete the done page is not loaded, so a web app on that page
+                        // cannot use an authorization code in the address before the extension does.
+                        return completed
                     }
                     return false
                 }
@@ -116,9 +151,38 @@ class ExtensionSignInActivity : Activity() {
             }
         }
         webView = wv
+        applyAuthBrowserIdentity(wv, extensionId)
+        installAuthBrowserCompat(wv)
+        installCapture(wv)
         root.addView(wv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         setContentView(root)
         wv.loadUrl(signInUrl)
+    }
+
+    /**
+     * Adds a script to the sign-in page's own origin for extensions that declare how the page's
+     * result reaches them (`signInCapture`):
+     * - `turnstile`: the result of the page's verification widget, once the person has completed
+     *   it, is sent to the grant bridge as `<done prefix>?token=<result>`. The page's own handler
+     *   still runs, and the extension exchanges the result with its service.
+     * - `bridge`: the page hands the full done address to the grant bridge itself (for example
+     *   SpotiFLAC's verification page does after its widget finishes), so no script is injected.
+     * - `storage:<key>`: the value the page stores under `<key>` in its local storage (for
+     *   example a session it created after the person passed its check) is sent as
+     *   `<done prefix>?session=<value>`.
+     */
+    private fun installCapture(wv: WebView) {
+        val script = captureScript(capture, doneUrlPrefix) ?: return
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            Log.w(TAG, "Sign-in for $extensionId needs a newer Android System WebView to pass its result on")
+            return
+        }
+        val page = android.net.Uri.parse(signInUrl)
+        val origin = "${page.scheme}://${page.host}"
+        runCatching {
+            WebViewCompat.addDocumentStartJavaScript(wv, script, setOf(origin))
+            Log.i(TAG, "Sign-in for $extensionId passes on the page's ${capture.substringBefore(':')} result")
+        }.onFailure { Log.w(TAG, "Could not add the sign-in result script for $extensionId", it) }
     }
 
     private fun checkAndCompleteIfSignedIn(url: String) {
@@ -128,24 +192,62 @@ class ExtensionSignInActivity : Activity() {
             cookies.contains("SID=") ||
             cookies.contains("session", ignoreCase = true) ||
             cookies.contains("token", ignoreCase = true)
-        if (hasSession) {
+        // Services that sign in with an authorization code return it in the query of the done address.
+        // The extension exchanges that code itself, so such an address completes sign-in without cookies.
+        val carriesAnswer = url.length > doneUrlPrefix.length && !android.net.Uri.parse(url).query.isNullOrBlank()
+        if (hasSession || carriesAnswer) {
             captureCookiesAndFinish(url)
+        }
+    }
+
+    /** Receives the callback address from a verification page that uses the grant bridge. */
+    private inner class GrantBridge {
+        @JavascriptInterface
+        fun postMessage(message: String?) {
+            val value = message?.trim().orEmpty()
+            if (value.isEmpty()) return
+            runOnUiThread { completeFromBridge(value) }
+        }
+    }
+
+    private fun completeFromBridge(message: String) {
+        if (completed) return
+        val value = message.trim()
+        val candidate = when {
+            doneUrlPrefix.isNotEmpty() && value.startsWith(doneUrlPrefix) -> value
+            doneUrlPrefix.isNotEmpty() && value.startsWith("grant=") ->
+                doneUrlPrefix + (if ('?' in doneUrlPrefix) "&" else "?") + "cb_version=v2grant&" + value
+            else -> return
+        }
+        if (capture.equals("turnstile", ignoreCase = true)) {
+            // Let the page finish the request its verification widget starts (for example
+            // Cloudflare's clearance exchange) before cookies are read.
+            if (pendingCompletionUrl != null) return
+            pendingCompletionUrl = candidate
+            settleHandler.postDelayed(finishAfterSettle, TURNSTILE_SETTLE_MS)
+        } else {
+            checkAndCompleteIfSignedIn(candidate)
         }
     }
 
     private fun captureCookiesAndFinish(url: String) {
         if (completed) return
         completed = true
+        pendingCompletionUrl = null
+        settleHandler.removeCallbacks(finishAfterSettle)
         val cm = CookieManager.getInstance()
         val cookies = listOfNotNull(
-            cm.getCookie(url)?.takeIf { it.isNotBlank() },
-            cm.getCookie(signInUrl)?.takeIf { it.isNotBlank() },
+            runCatching { cm.getCookie(url) }.getOrNull()?.takeIf { it.isNotBlank() },
+            runCatching { cm.getCookie(signInUrl) }.getOrNull()?.takeIf { it.isNotBlank() },
         ).firstOrNull().orEmpty()
 
         val host = SpotishitPlugins.host
-        if (host != null && cookies.isNotBlank()) {
+        if (host != null) {
             val broker = host.bundleRepository.storageBrokerFor(extensionId)
-            broker.putString(ExtensionStorage.KEY_AUTH_COOKIES, cookies)
+            if (cookies.isNotBlank()) broker.putString(ExtensionStorage.KEY_AUTH_COOKIES, cookies)
+            val userAgent = runCatching { webView?.settings?.userAgentString }.getOrNull().orEmpty()
+            if (userAgent.isNotBlank()) broker.putString("spotishit.auth.user_agent", userAgent)
+            broker.putString(ExtensionStorage.KEY_AUTH_DONE_URL, url)
             broker.reloadFromDisk()
             host.bindingManager.clearStatus(extensionId)
             scope.launch {
@@ -162,6 +264,7 @@ class ExtensionSignInActivity : Activity() {
     }
 
     override fun onDestroy() {
+        settleHandler.removeCallbacks(finishAfterSettle)
         webView?.destroy()
         webView = null
         super.onDestroy()
@@ -172,6 +275,231 @@ class ExtensionSignInActivity : Activity() {
         const val EXTRA_EXTENSION_NAME = "extension_name"
         const val EXTRA_SIGN_IN_URL = "sign_in_url"
         const val EXTRA_DONE_URL_PREFIX = "done_url_prefix"
+        const val EXTRA_SIGN_IN_CAPTURE = "sign_in_capture"
+        const val EXTRA_SIGN_IN_HINT = "sign_in_hint"
+
+        /** Time a verification page stays open after its result so its cookies can arrive. */
+        private const val TURNSTILE_SETTLE_MS = 3_000L
+
+        /**
+         * The script that passes a sign-in page's result to the callback bridge, for a manifest's
+         * `signInCapture` value, or null when the value names no supported result.
+         */
+        fun captureScript(capture: String?, doneUrlPrefix: String?): String? {
+            val value = capture?.trim().orEmpty()
+            val prefix = doneUrlPrefix?.trim().orEmpty()
+            if (value.isEmpty() || prefix.isEmpty()) return null
+            return when {
+                value.equals(CAPTURE_TURNSTILE, ignoreCase = true) ->
+                    TURNSTILE_CAPTURE_JS.replace("__DONE_PREFIX__", JSONObject.quote(prefix))
+                value.equals(CAPTURE_BRIDGE, ignoreCase = true) -> null
+                value.startsWith(CAPTURE_STORAGE_PREFIX, ignoreCase = true) -> {
+                    val key = value.substring(CAPTURE_STORAGE_PREFIX.length).trim()
+                    if (key.isEmpty() || key.length > 100) return null
+                    STORAGE_CAPTURE_JS
+                        .replace("__DONE_PREFIX__", JSONObject.quote(prefix))
+                        .replace("__KEY__", JSONObject.quote(key))
+                }
+                else -> null
+            }
+        }
+
+        /** True when the page's result is a verification widget's answer, which needs no account. */
+        fun isAutomaticCheck(capture: String?): Boolean =
+            capture?.trim().let {
+                it.equals(CAPTURE_TURNSTILE, ignoreCase = true) || it.equals(CAPTURE_BRIDGE, ignoreCase = true)
+            }
+
+        /** True when the page hands its full done address to the bridge itself. */
+        fun isBridgeCheck(capture: String?): Boolean =
+            capture?.trim().equals(CAPTURE_BRIDGE, ignoreCase = true)
+
+        private const val CAPTURE_TURNSTILE = "turnstile"
+        private const val CAPTURE_BRIDGE = "bridge"
+        private const val CAPTURE_STORAGE_PREFIX = "storage:"
+
+        /**
+         * Sends the value the sign-in page stores under a local storage key to the grant bridge,
+         * when the page writes it or when a usable value from an earlier visit is already there.
+         * A stored JSON object counts only when its `session` is not empty and its `expires`
+         * (seconds) is more than a minute away.
+         */
+        private const val STORAGE_CAPTURE_JS = """
+(function () {
+  var prefix = __DONE_PREFIX__;
+  var key = __KEY__;
+  var sent = false;
+  function usable(value) {
+    if (!value) return false;
+    try {
+      var o = JSON.parse(value);
+      if (o && typeof o === 'object') {
+        if (!o.session) return false;
+        if (o.expires && o.expires * 1000 < Date.now() + 60000) return false;
+      }
+    } catch (e) {}
+    return true;
+  }
+  function forward(value) {
+    try {
+      if (!sent && usable(value) && window.SpotiflacGrant) {
+        sent = true;
+        window.SpotiflacGrant.postMessage(prefix + '?session=' + encodeURIComponent(String(value)));
+      }
+    } catch (e) {}
+  }
+  try {
+    var original = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (k, v) {
+      var result = original.apply(this, arguments);
+      try { if (this === window.localStorage && k === key) forward(v); } catch (e) {}
+      return result;
+    };
+  } catch (e) {}
+  function check() { try { forward(window.localStorage.getItem(key)); } catch (e) {} }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', check); else check();
+})();
+"""
+        private const val TAG = "SpotishitSignIn"
+
+        /**
+         * Forwards the result of a Turnstile widget on the sign-in page to the grant bridge.
+         *
+         * On an ordinary sign-in page the page renders its own widget from `window.onTurnstile`
+         * or `turnstile.render`; the script wraps the result callback so the token also reaches
+         * the bridge, and reads the `cf-turnstile-response` field for pages that render the
+         * widget another way. `window.turnstile` is never defined by the script, because the
+         * widget script refuses to start when that property already exists.
+         *
+         * A Cloudflare interstitial challenge page needs different handling. It renders its own
+         * widget to decide whether the visitor may load the site, and its script reads the widget
+         * directly; wrapping that widget changes the page's own verification flow. The script
+         * therefore detects the interstitial early (by its `_cf_chl_opt` variable or title) and
+         * restores the untouched widget API. When the site's real page finishes loading without a
+         * Turnstile widget of its own, the script reports the clearance once. This covers sites
+         * such as the Ak1ra archive, where the clearance cookie from the interstitial is the
+         * whole result.
+         */
+        private const val TURNSTILE_CAPTURE_JS = """
+(function () {
+  var prefix = __DONE_PREFIX__;
+  var sent = false;
+  var challenge = false;
+  var rawOnload;
+  var storedOnload;
+  var readySince = 0;
+  function forward(token) {
+    try {
+      if (!sent && token && window.SpotiflacGrant) {
+        sent = true;
+        window.SpotiflacGrant.postMessage(prefix + '?token=' + encodeURIComponent(String(token)));
+      }
+    } catch (e) {}
+  }
+  function hook(ts) {
+    if (challenge || !ts || typeof ts.render !== 'function' || ts.render.__spotishit) return;
+    var original = ts.render;
+    ts.render = function (el, opts) {
+      var o = Object.assign({}, opts || {});
+      var done = o.callback;
+      o.callback = function (token) {
+        forward(token);
+        if (typeof done === 'function') return done.apply(this, arguments);
+      };
+      var asks = o['before-interactive-callback'];
+      o['before-interactive-callback'] = function () {
+        try { if (window.SpotiflacGrant) window.SpotiflacGrant.postMessage('spotishit:interactive'); } catch (e) {}
+        if (typeof asks === 'function') return asks.apply(this, arguments);
+      };
+      return original.call(this, el, o);
+    };
+    ts.render.__spotishit = true;
+    ts.render.__orig = original;
+  }
+  function looksLikeChallenge() {
+    try { if (window._cf_chl_opt) return true; } catch (e) {}
+    var title = (document.title || '').toLowerCase();
+    if (title.indexOf('just a moment') >= 0 || title.indexOf('attention required') >= 0 ||
+        title.indexOf('checking your browser') >= 0) return true;
+    var text = '';
+    try { text = (document.body && document.body.innerText || '').toLowerCase(); } catch (e) {}
+    return text.indexOf('performing security verification') >= 0 ||
+      text.indexOf('verify you are human') >= 0 ||
+      text.indexOf('enable javascript and cookies to continue') >= 0;
+  }
+  function hasOwnWidget() {
+    try {
+      return !!document.querySelector('.cf-turnstile, [data-sitekey], ' +
+        'script[src*="challenges.cloudflare.com/turnstile"], ' +
+        'script[src*="challenge-platform"]');
+    } catch (e) { return false; }
+  }
+  function disableHooks() {
+    try {
+      if (window.turnstile && window.turnstile.render && window.turnstile.render.__spotishit) {
+        window.turnstile.render = window.turnstile.render.__orig;
+      }
+    } catch (e) {}
+    try {
+      if (rawOnload !== undefined) {
+        Object.defineProperty(window, 'onTurnstile', {
+          configurable: true, writable: true, enumerable: true, value: rawOnload
+        });
+      } else {
+        delete window.onTurnstile;
+      }
+    } catch (e) {}
+  }
+  function markChallenge() {
+    if (challenge) return;
+    challenge = true;
+    disableHooks();
+  }
+  function checkEarly() {
+    if (!challenge && looksLikeChallenge()) markChallenge();
+  }
+  try {
+    Object.defineProperty(window, 'onTurnstile', {
+      configurable: true,
+      get: function () { return storedOnload; },
+      set: function (fn) {
+        rawOnload = fn;
+        if (challenge) { storedOnload = fn; return; }
+        storedOnload = typeof fn === 'function'
+          ? function () { if (!challenge) hook(window.turnstile); return fn.apply(this, arguments); }
+          : fn;
+      }
+    });
+  } catch (e) {}
+  var earlyTimer = setInterval(checkEarly, 10);
+  setTimeout(function () { clearInterval(earlyTimer); }, 5000);
+  function tick() {
+    if (sent) return;
+    if (challenge || looksLikeChallenge()) { markChallenge(); return; }
+    var loaded = document.readyState === 'complete' && document.body &&
+      (document.body.innerText || '').trim().length >= 20;
+    if (loaded && !hasOwnWidget()) {
+      if (!readySince) readySince = Date.now();
+      if (Date.now() - readySince >= 800) { forward('clearance'); return; }
+    } else {
+      readySince = 0;
+    }
+    hook(window.turnstile);
+    var fields = document.querySelectorAll('input[name="cf-turnstile-response"]');
+    for (var i = 0; i < fields.length; i++) {
+      if (fields[i].value) { forward(fields[i].value); break; }
+    }
+  }
+  setInterval(tick, 400);
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', function () { checkEarly(); tick(); });
+  } else {
+    checkEarly();
+    tick();
+  }
+  setTimeout(function () { checkEarly(); tick(); }, 600);
+})();
+"""
 
         @Volatile
         internal var onAuthUpdated: ((String) -> Unit)? = null
@@ -182,11 +510,15 @@ class ExtensionSignInActivity : Activity() {
             extensionName: String,
             signInUrl: String,
             doneUrlPrefix: String?,
+            capture: String? = null,
+            hint: String? = null,
         ): Intent = Intent(context, ExtensionSignInActivity::class.java).apply {
             putExtra(EXTRA_EXTENSION_ID, extensionId)
             putExtra(EXTRA_EXTENSION_NAME, extensionName)
             putExtra(EXTRA_SIGN_IN_URL, signInUrl)
             putExtra(EXTRA_DONE_URL_PREFIX, doneUrlPrefix.orEmpty())
+            putExtra(EXTRA_SIGN_IN_CAPTURE, capture.orEmpty())
+            putExtra(EXTRA_SIGN_IN_HINT, hint.orEmpty())
             if (context !is Activity) addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
     }

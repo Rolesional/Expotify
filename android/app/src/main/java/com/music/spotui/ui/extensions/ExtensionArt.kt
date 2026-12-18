@@ -83,7 +83,8 @@ internal enum class ExtensionGlyph { Lossless, Video, Offline, Bolt, Saved, Lyri
 internal fun glyphFor(id: String): ExtensionGlyph {
     val key = id.lowercase()
     return when {
-        "monochrome" in key -> ExtensionGlyph.Lossless
+        "monochrome" in key || "flac" in key || "lossless" in key || "qobuz" in key || "tidal" in key ->
+            ExtensionGlyph.Lossless
         "youtube" in key -> ExtensionGlyph.Video
         "noteburner" in key -> ExtensionGlyph.Offline
         "direct" in key -> ExtensionGlyph.Bolt

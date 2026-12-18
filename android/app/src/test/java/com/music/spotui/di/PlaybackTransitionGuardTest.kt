@@ -37,16 +37,26 @@ class PlaybackTransitionGuardTest {
     fun repeatOnceTurnsOffAfterOneCompletionAndContinuousRepeatStaysOn() {
         val state = CurrentSongState()
         assertFalse(state.consumeTrackReplay())
+        // Off -> Repeat list: the list starts again, the song does not repeat.
+        state.cycleTrackRepeat()
+        assertEquals(TrackRepeat.LIST, state.trackRepeat.value)
+        assertTrue(state.repeatList)
+        assertFalse(state.repeat.value)
+        assertFalse(state.consumeTrackReplay())
         state.cycleTrackRepeat()
         assertEquals(TrackRepeat.ONCE, state.trackRepeat.value)
+        assertFalse(state.repeatList)
         assertTrue(state.consumeTrackReplay())
+        assertEquals(TrackRepeat.OFF, state.trackRepeat.value)
         assertFalse(state.consumeTrackReplay())
+        state.cycleTrackRepeat()
         state.cycleTrackRepeat()
         state.cycleTrackRepeat()
         assertEquals(TrackRepeat.ON, state.trackRepeat.value)
         assertTrue(state.consumeTrackReplay())
         assertTrue(state.consumeTrackReplay())
         state.cycleTrackRepeat()
+        assertEquals(TrackRepeat.OFF, state.trackRepeat.value)
         assertFalse(state.consumeTrackReplay())
     }
 
@@ -260,6 +270,28 @@ class PlaybackTransitionGuardTest {
         val queue = listOf(row(1), row(2), blank(3))
         val selection = PlaybackTransitionGuard.adjacent(queue, currentSongId = 2, fallbackIndex = 1, forward = true)
         assertEquals(0, selection?.index)
+    }
+
+    @Test
+    fun forwardWithoutWrapStopsAtTheEndOfTheList() {
+        val queue = listOf(row(1), row(2), row(3))
+        assertNull(PlaybackTransitionGuard.adjacent(queue, 3, 2, true, true, setOf(3), wrap = false))
+        assertEquals(2, PlaybackTransitionGuard.adjacent(queue, 2, 1, true, true, setOf(2), wrap = false)?.index)
+        // Repeat list (wrap) starts the list again from its first row.
+        assertEquals(0, PlaybackTransitionGuard.adjacent(queue, 3, 2, true, true, setOf(3), wrap = true)?.index)
+    }
+
+    @Test
+    fun blankRowsAtTheEndOfTheListEndItWithoutWrap() {
+        val queue = listOf(row(1), row(2), blank(3), blank(4))
+        assertNull(PlaybackTransitionGuard.adjacent(queue, 2, 1, true, true, setOf(2), wrap = false))
+        assertEquals(0, PlaybackTransitionGuard.adjacent(queue, 2, 1, true, true, setOf(2))?.index)
+    }
+
+    @Test
+    fun backwardIgnoresWrapAndStillGoesToTheLastRow() {
+        val queue = listOf(row(1), row(2), row(3))
+        assertEquals(2, PlaybackTransitionGuard.adjacent(queue, 1, 0, false, true, emptySet(), wrap = false)?.index)
     }
 
     @Test

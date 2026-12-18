@@ -31,6 +31,21 @@ fun addLikedSongId(context: Context, songId: String) {
     LikeBus.changed(context, songId, true)
 }
 
+/**
+ * Marks [songIds] as liked in one preference write and returns the ids that were not stored
+ * before. Listeners are not told; the caller publishes the returned ids to [LikeBus] once it no
+ * longer holds a lock.
+ */
+fun addLikedSongIdsQuietly(context: Context, songIds: Collection<String>): List<String> {
+    val sharedPreferences = context.getSharedPreferences("LikedSongs", Context.MODE_PRIVATE)
+    val added = songIds.filter { !sharedPreferences.contains(it) }.distinct()
+    if (added.isEmpty()) return added
+    val editor = sharedPreferences.edit()
+    added.forEach { editor.putString(it, it) }
+    editor.apply()
+    return added
+}
+
 /** Removes the stored like of a song. */
 fun removeLikedSongId(context: Context, songId: String) {
     val sharedPreferences = context.getSharedPreferences("LikedSongs", Context.MODE_PRIVATE)
@@ -57,11 +72,27 @@ fun getLikedSongIds(context: Context): Set<Int> {
  * This does not notify [LikeBus]; the caller refreshes the screens it needs.
  */
 fun reconcileLikedSongIds(context: Context, keep: Set<String>) {
+    removeLikedSongIdsQuietly(context, staleLikedSongIds(context, keep))
+}
+
+/**
+ * The stored likes whose id is not in [keep]. This reads, and on first use loads, the
+ * preference file, so callers that hold a lock compute it before taking the lock and pass the
+ * result to [removeLikedSongIdsQuietly].
+ */
+fun staleLikedSongIds(context: Context, keep: Set<String>): List<String> {
     val sharedPreferences = context.getSharedPreferences("LikedSongs", Context.MODE_PRIVATE)
-    val stale = sharedPreferences.all.keys.filter { it !in keep }
-    if (stale.isEmpty()) return
-    val editor = sharedPreferences.edit()
-    stale.forEach { editor.remove(it) }
+    return sharedPreferences.all.keys.filter { it !in keep }
+}
+
+/**
+ * Removes the stored likes of [songIds] in one preference write. Listeners are not told (see
+ * [reconcileLikedSongIds]).
+ */
+fun removeLikedSongIdsQuietly(context: Context, songIds: Collection<String>) {
+    if (songIds.isEmpty()) return
+    val editor = context.getSharedPreferences("LikedSongs", Context.MODE_PRIVATE).edit()
+    songIds.forEach { editor.remove(it) }
     editor.apply()
 }
 

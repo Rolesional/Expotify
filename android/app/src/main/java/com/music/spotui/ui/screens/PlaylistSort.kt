@@ -12,6 +12,8 @@
 package com.music.spotui.ui.screens
 
 import android.content.Context
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.clickable
 import androidx.compose.ui.Alignment
 import androidx.compose.foundation.layout.Column
@@ -20,7 +22,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -136,12 +137,13 @@ private fun sortByAddedAt(songs: List<SongsModel>, descending: Boolean): List<So
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PlaylistSortSheet(current: PlaylistSort, onSelect: (PlaylistSort) -> Unit, onDismiss: () -> Unit) {
-    ModalBottomSheet(
+    com.music.spotui.ui.components.AppModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = ZiroSurface,
     ) {
-        Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(bottom = 12.dp)) {
+        // The choices scroll when the screen is too short for all of them (car head units).
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 12.dp)) {
             Text(
                 "Sort this playlist",
                 Modifier.padding(horizontal = 22.dp, vertical = 10.dp),

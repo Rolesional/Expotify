@@ -38,6 +38,13 @@ final class DjMini {
     private static int tick;
     private static long lastFrame;
     static volatile float level = 0.35f;
+    /**
+     * The colours of the current vibe (see com.music.spotui.vibes.VibeAccent), or null when no
+     * vibe effect is on. With colours set, the live border, tint and badge use them instead of
+     * the AI DJ's own red, so the DJ matches the rest of the decorated player.
+     */
+    static volatile int[] vibe;
+    private static final android.graphics.Matrix MATRIX = new android.graphics.Matrix();
     private static final Paint PAINT = new Paint(Paint.ANTI_ALIAS_FLAG);
     private static final Path PATH = new Path();
     private static final RectF RECT = new RectF();
@@ -222,7 +229,53 @@ final class DjMini {
     static void hide(Canvas canvas, float w, float h, float density) {
     }
 
+    /** The mini player's own corner radius, so the border follows round, pill and square players. */
+    private static float corner(float w, float h, float density) {
+        try {
+            return com.music.spotui.stream.LookUi.miniCornerPx(w, h, density);
+        } catch (Throwable error) {
+            return Math.min(h / 2f, 10 * density);
+        }
+    }
+
+    /**
+     * The border while a vibe is on: a soft glow and a thin line in the vibe's colours that drift
+     * slowly along the edge, without the dark rim of the plain DJ border.
+     */
+    private static void vibeLines(Canvas canvas, float w, float h, float density, float corner, int[] colors) {
+        int count = colors.length;
+        int[] loop = new int[count + 1];
+        System.arraycopy(colors, 0, loop, 0, count);
+        loop[count] = colors[0];
+        LinearGradient shader = new LinearGradient(0, 0, w, 0, loop, null, Shader.TileMode.MIRROR);
+        float shift = (SystemClock.uptimeMillis() % 12000L) / 12000f * w * 2f;
+        MATRIX.setTranslate(shift, 0);
+        shader.setLocalMatrix(MATRIX);
+        PAINT.setPathEffect(null);
+        PAINT.setStyle(Paint.Style.STROKE);
+        PAINT.setStrokeJoin(Paint.Join.ROUND);
+        PAINT.setShader(shader);
+        float[] widths = {4.6f, 2.6f, 1.3f};
+        int[] alphas = {46, 92, 235};
+        for (int pass = 0; pass < widths.length; pass++) {
+            float width = widths[pass] * density;
+            float inset = Math.max(width / 2f, 0.9f * density);
+            RECT.set(inset, inset, w - inset, h - inset);
+            PAINT.setStrokeWidth(width);
+            PAINT.setAlpha(alphas[pass]);
+            float r = Math.max(0, corner - inset * 0.5f);
+            canvas.drawRoundRect(RECT, r, r, PAINT);
+        }
+        PAINT.setShader(null);
+        PAINT.setAlpha(255);
+    }
+
     private static void frameLines(Canvas canvas, float w, float h, float density, float corner, float glow) {
+        int[] colors = vibe;
+        if (colors != null && colors.length > 0) {
+            vibeLines(canvas, w, h, density, corner, colors);
+            return;
+        }
         float rim = 3.2f * density;
         RECT.set(rim / 2, rim / 2, w - rim / 2, h - rim / 2);
         PAINT.setPathEffect(null);
@@ -259,7 +312,7 @@ final class DjMini {
 
     static void outer(Canvas canvas, float w, float h, float density) {
         PAINT.setStrokeJoin(Paint.Join.ROUND);
-        frameLines(canvas, w, h, density, 10 * density, 0f);
+        frameLines(canvas, w, h, density, corner(w, h, density), 0f);
         PAINT.setAlpha(255);
     }
 
@@ -305,11 +358,13 @@ final class DjMini {
         PAINT.setStyle(Paint.Style.FILL);
         PAINT.setColor(0xff14080a);
         canvas.drawCircle(cx, cy, r, PAINT);
+        int[] colors = vibe;
+        int tone = colors != null && colors.length > 0 ? colors[0] : DjArt.RED;
         PAINT.setStyle(Paint.Style.STROKE);
         PAINT.setStrokeWidth(density);
-        PAINT.setColor(0xaaff3b4a);
+        PAINT.setColor((tone & 0x00ffffff) | 0xaa000000);
         canvas.drawCircle(cx, cy, r - density / 2, PAINT);
-        DjArt.ring(canvas, PAINT, cx, cy, r * 0.58f, SystemClock.uptimeMillis() / 1000f, Math.max(0.3f, level), DjArt.RED);
+        DjArt.ring(canvas, PAINT, cx, cy, r * 0.58f, SystemClock.uptimeMillis() / 1000f, Math.max(0.3f, level), tone);
         PAINT.setAlpha(255);
     }
 }

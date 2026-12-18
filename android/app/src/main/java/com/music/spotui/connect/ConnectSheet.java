@@ -36,7 +36,6 @@ import android.view.WindowManager;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
-import android.widget.Toast;
 import com.music.spotui.data.entity.SongsModel;
 import com.music.spotui.di.CurrentSongState;
 import com.music.spotui.di.SongPlayer;
@@ -179,6 +178,15 @@ public final class ConnectSheet {
         body.addView(tvList);
         populateTvs(owner, dialog, tvList);
 
+        // Cast speakers and displays found on this Wi-Fi (see SpeakerCast and CastDiscovery).
+        LinearLayout speakerList = new LinearLayout(owner);
+        speakerList.setOrientation(LinearLayout.VERTICAL);
+        body.addView(speakerList);
+        Runnable speakers = () -> { if (dialog.isShowing()) populateSpeakers(owner, dialog, speakerList); };
+        com.music.spotui.cast.CastDiscovery.INSTANCE.addWatcher(speakers);
+        com.music.spotui.cast.CastDiscovery.INSTANCE.start(owner);
+        populateSpeakers(owner, dialog, speakerList);
+
         TextView header = text(owner, Lang.t("Spotify Connect"), 16, MUTED, true);
         header.setPadding(dp(owner, 4), dp(owner, 22), 0, dp(owner, 6));
         body.addView(header);
@@ -191,6 +199,8 @@ public final class ConnectSheet {
         ConnectState.listen(listener);
         dialog.setOnDismissListener(ignored -> {
             ConnectState.unlisten(listener);
+            com.music.spotui.cast.CastDiscovery.INSTANCE.removeWatcher(speakers);
+            com.music.spotui.cast.CastDiscovery.INSTANCE.stop();
             loadGeneration++;
             if (active.get() == dialog) active = new WeakReference<>(null);
         });
@@ -292,6 +302,7 @@ public final class ConnectSheet {
         ConnectState.Output output = ConnectState.output();
         ConnectState.Output local = ConnectState.local();
         body.addView(card(owner, output));
+        if (com.music.spotui.cast.SpeakerCast.INSTANCE.getActive()) body.addView(speakerVolume(owner));
 
         if (output.kind != ConnectState.PHONE) {
             body.addView(row(
@@ -367,7 +378,9 @@ public final class ConnectSheet {
             via.addView(text(owner, "└", 16, MUTED, false));
             if (output.kind == ConnectState.REMOTE) {
                 String route = com.music.spotui.tvsync.TvCast.OUTPUT_TYPE.equals(output.detail)
-                    ? com.music.spotui.tvsync.TvCast.OUTPUT_TYPE : Lang.t("Spotify Connect");
+                    ? com.music.spotui.tvsync.TvCast.OUTPUT_TYPE
+                    : output.detail != null && output.detail.startsWith(com.music.spotui.cast.SpeakerCast.OUTPUT_TYPE)
+                    ? com.music.spotui.cast.SpeakerCast.OUTPUT_TYPE : Lang.t("Spotify Connect");
                 via.addView(text(owner, "  " + route, 15, MUTED, false));
             } else {
                 GlyphView small = new GlyphView(owner, ConnectGlyphs.forSmall(output), MUTED);
@@ -506,10 +519,17 @@ public final class ConnectSheet {
         long position = SongPlayer.INSTANCE.getCurrentPosition();
         boolean wasPlaying = SongPlayer.INSTANCE.isPlaying();
         if (wasPlaying) SongPlayer.INSTANCE.pause();
+        long mark = ConnectState.accountMark();
 
         ConnectState.WORK.execute(() -> {
             ConnectResult result = ConnectManager.transferToRemote(device.getDeviceId(), trackId, position);
             ConnectState.MAIN.post(() -> {
+                // A transfer answered after an account change chose a device of the previous
+                // account; it does not become the output (M45).
+                if (ConnectState.accountChanged(mark)) {
+                    if (dialog.isShowing()) dialog.dismiss();
+                    return;
+                }
                 if (!result.isSuccess()) {
                     if (wasPlaying) SongPlayer.INSTANCE.play();
                     if (dialog.isShowing()) {
@@ -517,12 +537,12 @@ public final class ConnectSheet {
                         detail.setText(Lang.t("Couldn't connect yet"));
                         detail.setTextColor(0xffff8a80);
                     }
-                    Toast.makeText(owner, Lang.t("Couldn't connect yet"), Toast.LENGTH_SHORT).show();
+                    com.music.spotui.update.AppNotice.error(Lang.t("Couldn't connect yet"));
                     return;
                 }
                 ConnectState.setRemote(device.getDeviceId(), device.getName(), device.getDeviceType());
                 if (dialog.isShowing()) dialog.dismiss();
-                Toast.makeText(owner, Lang.t("Playing on") + " " + device.getName(), Toast.LENGTH_SHORT).show();
+                com.music.spotui.update.AppNotice.success(Lang.t("Playing on") + " " + device.getName());
             });
         });
     }
@@ -549,6 +569,12 @@ public final class ConnectSheet {
                 detail.setTextColor(GREEN);
                 detail.setText(Lang.t("Connecting…"));
                 row.setEnabled(false);
+                if (com.music.spotui.cast.SpeakerCast.INSTANCE.getActive()) {
+                    // The speaker's position carries over to the TV through the phone's player.
+                    Long position = com.music.spotui.cast.SpeakerCast.INSTANCE.positionMs();
+                    com.music.spotui.cast.SpeakerCast.INSTANCE.returnToPhone(false);
+                    if (position != null) SongPlayer.INSTANCE.seekTo(position);
+                }
                 com.music.spotui.tvsync.TvCast.INSTANCE.start(owner, tv, (ok, message) -> {
                     if (ok) {
                         if (dialog.isShowing()) dialog.dismiss();
@@ -557,7 +583,7 @@ public final class ConnectSheet {
                         detail.setText(message);
                         detail.setTextColor(0xffff8a80);
                     }
-                    Toast.makeText(owner, message, Toast.LENGTH_SHORT).show();
+                    com.music.spotui.update.AppNotice.show(owner, message);
                     return kotlin.Unit.INSTANCE;
                 });
             });
@@ -565,12 +591,167 @@ public final class ConnectSheet {
         }
     }
 
+    /**
+     * Lists the Cast speakers and displays on this Wi-Fi, and offers adding one by its address.
+     * Choosing one plays the current song there, and the phone's controls then control it.
+     */
+    private static void populateSpeakers(Activity owner, Dialog dialog, LinearLayout list) {
+        list.removeAllViews();
+        TextView header = text(owner, Lang.t("Speakers and displays"), 16, MUTED, true);
+        header.setPadding(dp(owner, 4), dp(owner, 22), 0, dp(owner, 6));
+        list.addView(header);
+        ConnectState.Remote remote = ConnectState.remote();
+        List<com.music.spotui.cast.CastDevice> devices = com.music.spotui.cast.CastDiscovery.INSTANCE.getDevices().getValue();
+        int shown = 0;
+        for (com.music.spotui.cast.CastDevice device : devices) {
+            if (remote != null && remote.id.equals(device.getOutputId())) continue;
+            String sub = device.getManual() ? Lang.t("Added by address")
+                : device.getModel().isEmpty() ? com.music.spotui.cast.SpeakerCast.OUTPUT_TYPE
+                : device.getModel();
+            LinearLayout row = row(owner, device.getVideo() ? ConnectGlyphs.TV : ConnectGlyphs.SPEAKER, device.getName(), sub, null);
+            row.setEnabled(true);
+            row.setOnClickListener(view -> startSpeaker(owner, dialog, row, device));
+            if (device.getManual()) {
+                row.setOnLongClickListener(view -> {
+                    new android.app.AlertDialog.Builder(owner)
+                        .setTitle(Lang.t("Remove this speaker?"))
+                        .setMessage(device.getName() + " · " + device.getHost())
+                        .setNegativeButton(Lang.t("Cancel"), null)
+                        .setPositiveButton(Lang.t("Remove"), (d, w) ->
+                            com.music.spotui.cast.CastDiscovery.INSTANCE.removeManual(owner, device.getId()))
+                        .show();
+                    return true;
+                });
+            }
+            list.addView(row);
+            shown++;
+        }
+        if (shown == 0) {
+            boolean searching = com.music.spotui.cast.CastDiscovery.INSTANCE.getSearching().getValue();
+            TextView empty = text(
+                owner,
+                searching ? Lang.t("Looking for speakers on this Wi-Fi…")
+                    : Lang.t("No speakers found. Your phone and the speaker need to be on the same Wi-Fi."),
+                15,
+                MUTED,
+                false
+            );
+            empty.setPadding(dp(owner, 4), dp(owner, 10), dp(owner, 4), dp(owner, 6));
+            list.addView(empty);
+        }
+        list.addView(row(owner, ConnectGlyphs.DEVICES, Lang.t("Add a speaker by address"),
+            Lang.t("For networks that don't show speakers"), view -> addSpeakerByAddress(owner)));
+    }
+
+    private static void startSpeaker(Activity owner, Dialog dialog, LinearLayout row, com.music.spotui.cast.CastDevice device) {
+        TextView detail = (TextView) row.getTag();
+        detail.setVisibility(View.VISIBLE);
+        detail.setTextColor(GREEN);
+        detail.setText(Lang.t("Connecting…"));
+        row.setEnabled(false);
+        ConnectState.Remote remote = ConnectState.remote();
+        if (remote != null && !remote.id.startsWith(com.music.spotui.cast.SpeakerCast.OUTPUT_PREFIX)) {
+            ConnectState.clearRemote(true);
+        }
+        com.music.spotui.cast.SpeakerCast.INSTANCE.start(owner, device, (ok, message) -> {
+            if (ok) {
+                if (dialog.isShowing()) dialog.dismiss();
+                com.music.spotui.update.AppNotice.success(message);
+            } else {
+                if (dialog.isShowing()) {
+                    row.setEnabled(true);
+                    detail.setText(message);
+                    detail.setTextColor(0xffff8a80);
+                }
+                com.music.spotui.update.AppNotice.error(message);
+            }
+            return kotlin.Unit.INSTANCE;
+        });
+    }
+
+    /** Asks for a speaker's name and network address, for networks where speakers are not announced. */
+    private static void addSpeakerByAddress(Activity owner) {
+        LinearLayout form = new LinearLayout(owner);
+        form.setOrientation(LinearLayout.VERTICAL);
+        form.setPadding(dp(owner, 22), dp(owner, 8), dp(owner, 22), 0);
+        android.widget.EditText name = new android.widget.EditText(owner);
+        name.setHint(Lang.t("Name, for example Kitchen"));
+        name.setSingleLine(true);
+        form.addView(name);
+        android.widget.EditText address = new android.widget.EditText(owner);
+        address.setHint(Lang.t("Address, for example 192.168.1.20"));
+        address.setSingleLine(true);
+        address.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_URI);
+        form.addView(address);
+        TextView hint = text(owner, Lang.t("The address is in the speaker's settings in the Google Home app."), 13, 0xff8a9aa0, false);
+        hint.setPadding(0, dp(owner, 8), 0, 0);
+        form.addView(hint);
+        android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(owner)
+            .setTitle(Lang.t("Add a speaker"))
+            .setView(form)
+            .setNegativeButton(Lang.t("Cancel"), null)
+            .setPositiveButton(Lang.t("Add"), null)
+            .create();
+        dialog.setOnShowListener(shown -> dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            String raw = address.getText().toString().trim();
+            String host = raw;
+            int port = com.music.spotui.cast.CastChannel.DEFAULT_PORT;
+            int colon = raw.lastIndexOf(':');
+            if (colon > 0 && raw.indexOf(':') == colon) {
+                host = raw.substring(0, colon);
+                try { port = Integer.parseInt(raw.substring(colon + 1)); } catch (NumberFormatException ignored) { port = -1; }
+            }
+            if (host.isEmpty() || port <= 0 || port > 65535 || !host.matches("[A-Za-z0-9._-]+")) {
+                address.setError(Lang.t("Enter the speaker's address"));
+                return;
+            }
+            com.music.spotui.cast.CastDiscovery.INSTANCE.addManual(owner, name.getText().toString(), host, port);
+            dialog.dismiss();
+        }));
+        dialog.show();
+    }
+
+    /** A volume slider for the Cast speaker that is the output. */
+    private static View speakerVolume(Activity owner) {
+        LinearLayout row = new LinearLayout(owner);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setBackground(shape(CARD, dp(owner, 18)));
+        row.setPadding(dp(owner, 18), dp(owner, 10), dp(owner, 12), dp(owner, 10));
+        GlyphView icon = new GlyphView(owner, ConnectGlyphs.SPEAKER, MUTED);
+        row.addView(icon, new LinearLayout.LayoutParams(dp(owner, 24), dp(owner, 24)));
+        android.widget.SeekBar bar = new android.widget.SeekBar(owner);
+        bar.setMax(100);
+        bar.setProgress(Math.round(com.music.spotui.cast.SpeakerCast.INSTANCE.getVolume().getValue() * 100f));
+        bar.setContentDescription(Lang.t("Speaker volume"));
+        bar.setProgressTintList(android.content.res.ColorStateList.valueOf(GREEN));
+        bar.setThumbTintList(android.content.res.ColorStateList.valueOf(TEXT));
+        bar.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(android.widget.SeekBar seekBar, int progress, boolean fromUser) {
+                if (fromUser) com.music.spotui.cast.SpeakerCast.INSTANCE.setVolume(progress / 100f);
+            }
+            @Override public void onStartTrackingTouch(android.widget.SeekBar seekBar) { }
+            @Override public void onStopTrackingTouch(android.widget.SeekBar seekBar) { }
+        });
+        LinearLayout.LayoutParams barSize = new LinearLayout.LayoutParams(0, dp(owner, 40), 1f);
+        barSize.leftMargin = dp(owner, 8);
+        row.addView(bar, barSize);
+        LinearLayout.LayoutParams spacing = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        spacing.bottomMargin = dp(owner, 10);
+        row.setLayoutParams(spacing);
+        return row;
+    }
+
     private static void returnToPhone(Activity owner) {
         ConnectState.Remote remote = ConnectState.remote();
         if (remote == null) return;
         if (remote.id.startsWith(com.music.spotui.tvsync.TvCast.OUTPUT_PREFIX)) {
             com.music.spotui.tvsync.TvCast.INSTANCE.returnToPhone(true);
-            Toast.makeText(owner, Lang.t("This phone"), Toast.LENGTH_SHORT).show();
+            com.music.spotui.update.AppNotice.success(Lang.t("This phone"));
+            return;
+        }
+        if (remote.id.startsWith(com.music.spotui.cast.SpeakerCast.OUTPUT_PREFIX)) {
+            com.music.spotui.cast.SpeakerCast.INSTANCE.returnToPhone(true);
+            com.music.spotui.update.AppNotice.success(Lang.t("This phone"));
             return;
         }
         String trackId = currentTrackId();
@@ -580,7 +761,7 @@ public final class ConnectSheet {
             ConnectState.MAIN.post(() -> {
                 if (position > 1500L) SongPlayer.INSTANCE.seekTo(position);
                 if (!SongPlayer.INSTANCE.isPlaying()) SongPlayer.INSTANCE.play();
-                Toast.makeText(owner, Lang.t("This phone"), Toast.LENGTH_SHORT).show();
+                com.music.spotui.update.AppNotice.success(Lang.t("This phone"));
             });
         });
     }
@@ -605,7 +786,7 @@ public final class ConnectSheet {
         try {
             owner.startActivity(new Intent(Settings.ACTION_BLUETOOTH_SETTINGS));
         } catch (Throwable error) {
-            Toast.makeText(owner, Lang.t("Bluetooth settings unavailable"), Toast.LENGTH_SHORT).show();
+            com.music.spotui.update.AppNotice.error(Lang.t("Bluetooth settings unavailable"));
         }
     }
 

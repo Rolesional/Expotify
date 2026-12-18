@@ -63,6 +63,12 @@ object SitePolicy {
         return Decision.Denied("Host '$host' is outside the extension's allowed sites", host)
     }
 
+    /** Manifest site tokens for shared archive content hosts. */
+    private val SITE_ALIASES: Map<String, String> = mapOf(
+        "archive-catalogue-host" to "itunes.apple.com",
+        "archive-audio-cdn" to "aod.itunes.apple.com",
+    )
+
     /** Normalizes a hostname or suffix to lowercase without trailing dots or leading wildcards. */
     fun normalizeHost(raw: String?): String? {
         if (raw.isNullOrBlank()) return null
@@ -70,6 +76,6 @@ object SitePolicy {
         if (cleaned.isEmpty() || cleaned.contains('/') || cleaned.contains(' ') || cleaned.contains('@')) {
             return null
         }
-        return cleaned
+        return SITE_ALIASES[cleaned] ?: cleaned
     }
 }

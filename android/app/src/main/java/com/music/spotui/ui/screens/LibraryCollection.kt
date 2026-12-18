@@ -48,6 +48,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import com.music.spotui.stream.LookUi
+import com.music.spotui.ui.components.PreloadGridArtwork
 import com.music.spotui.ui.extensions.DragHandle
 import com.music.spotui.ui.navigation.bottomChromeInset
 import com.music.spotui.ui.theme.AppPalette
@@ -71,6 +72,10 @@ internal fun LibraryCollection(
     var draggedKey by remember { mutableStateOf<String?>(null) }
     var dragCenter by remember { mutableStateOf(Offset.Zero) }
     val edgeSize = with(LocalDensity.current) { 48.dp.toPx() }
+    val headerItems = if (pinnedHeader != null) 1 else 0
+    PreloadGridArtwork(state, size = if (grid) null else LibraryListArtworkSize) { index ->
+        latestItems.getOrNull(index - headerItems)?.libraryCover()
+    }
 
     fun move(key: String, target: String) {
         if (key == target) return

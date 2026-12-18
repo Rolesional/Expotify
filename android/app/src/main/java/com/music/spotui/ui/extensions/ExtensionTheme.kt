@@ -12,7 +12,6 @@ package com.music.spotui.ui.extensions
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -28,6 +27,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -59,18 +59,17 @@ import com.music.spotui.extensions.ExtensionListing
 import com.music.spotui.extensions.ExtensionPhase
 import com.music.spotui.extensions.ExtensionPublisherKind
 import com.music.spotui.stream.Lang
-import com.music.spotui.stream.LookUi
-import com.music.spotui.ui.theme.AppPalette
-import com.music.spotui.ui.theme.ZiroBackground
-import com.music.spotui.ui.theme.ZiroOutline
-import com.music.spotui.ui.theme.ZiroRed
-import com.music.spotui.ui.theme.ZiroSurface
-import com.music.spotui.ui.theme.ZiroSurfaceRaised
-import com.music.spotui.ui.theme.ZiroTextPrimary
-import com.music.spotui.ui.theme.ZiroTextSecondary
+import com.music.spotui.ui.extensions.StorePalette.Accent as AppPalette
+import com.music.spotui.ui.extensions.StorePalette.Background as ZiroBackground
+import com.music.spotui.ui.extensions.StorePalette.Outline as ZiroOutline
+import com.music.spotui.ui.extensions.StorePalette.Red as ZiroRed
+import com.music.spotui.ui.extensions.StorePalette.Surface as ZiroSurface
+import com.music.spotui.ui.extensions.StorePalette.Raised as ZiroSurfaceRaised
+import com.music.spotui.ui.extensions.StorePalette.TextPrimary as ZiroTextPrimary
+import com.music.spotui.ui.extensions.StorePalette.TextSecondary as ZiroTextSecondary
 
-/** Warning tone derived from [AppPalette] blended 50% toward amber `#FFB74D`. */
-internal fun extensionWarningColor(): Color = lerp(AppPalette, Color(0xFFFFB74D), 0.5f)
+/** Warning tone of the store (amber). */
+internal fun extensionWarningColor(): Color = StorePalette.Warning
 
 /** Translates [key] via [Lang.t] and substitutes `{}` placeholders in order. */
 internal fun langFormat(key: String, vararg args: Any): String {
@@ -236,39 +235,23 @@ internal fun PublisherBadge(
     }
 }
 
-/** Themed card routed through [LookUi.bgd] and [LookUi.round]. */
+/**
+ * Grouped card of the extension pages, drawn like the store's groups: rounded corners on the
+ * store's dark group colour. It does not follow the listener's Look, as the store does not.
+ */
 @Composable
 internal fun ExtensionCard(
     modifier: Modifier = Modifier,
     padding: Dp = 14.dp,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    val shape = LookUi.round(18f)
+    val shape = RoundedCornerShape(14.dp)
     Column(
         modifier = modifier
             .fillMaxWidth()
             .clip(shape)
-            .let { LookUi.bgd(it, ZiroSurface.value.toLong(), shape, 0, null) }
+            .background(ZiroSurface)
             .padding(padding),
-        content = content,
-    )
-}
-
-/** Attention strip card with a subtle warning-tinted border. */
-@Composable
-internal fun ExtensionAttentionCard(
-    modifier: Modifier = Modifier,
-    content: @Composable ColumnScope.() -> Unit,
-) {
-    val shape = LookUi.round(18f)
-    val warn = extensionWarningColor()
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(shape)
-            .let { LookUi.bgd(it, ZiroSurface.value.toLong(), shape, 0, null) }
-            .border(1.dp, warn.copy(alpha = 0.4f), shape)
-            .padding(12.dp),
         content = content,
     )
 }

@@ -173,6 +173,35 @@ class BundleRuntimeTest {
     }
 
     @Test
+    fun storageBrokerServesStoredFilesWhenOverQuotaButRefusesNewWrites() {
+        val dataDir = tempFolder.newFolder("ext-full")
+        val broker = ExtensionStorageBroker(dataDir, quotaBytes = 1024L)
+
+        // Fill the extension's own files (never evicted) past the quota with one write.
+        val fill = broker.openFile("track.m4a", "rwt")
+        assertNotNull(fill)
+        ParcelFileDescriptor.AutoCloseOutputStream(fill).use { it.write(ByteArray(2000)) }
+        assertTrue(broker.totalBytes() >= 1024L)
+
+        // A stored file must stay readable at the quota, or the extension can neither play
+        // nor trim what it already holds.
+        val read = broker.openFile("track.m4a", "r")
+        assertNotNull(read)
+        ParcelFileDescriptor.AutoCloseInputStream(read).use { assertEquals(2000, it.readBytes().size) }
+
+        // New writes, including read-write opens, are refused while over the quota.
+        assertNull(broker.openFile("other.m4a", "rwt"))
+        assertNull(broker.openFile("other.m4a", "w"))
+        assertNull(broker.openFile("other.m4a", "r"))
+
+        // Once the extension trims its files, writes are accepted again.
+        assertTrue(broker.deleteFile("track.m4a"))
+        val again = broker.openFile("other.m4a", "rwt")
+        assertNotNull(again)
+        again?.close()
+    }
+
+    @Test
     fun bundleVerifierAcceptsValidRefusesTamperedWrongSignerAndNativeCode() {
         val (sk, pkHex) = testKeyPair(seedByte = 0x11)
         val (_, otherPkHex) = testKeyPair(seedByte = 0x22)
@@ -392,6 +421,8 @@ class BundleRuntimeTest {
                     override fun getLyricsProvider(): ILyricsProvider? = null
                     override fun getConnectPlugin(): IConnectPlugin? = null
                     override fun getSettingsProvider(): IPluginSettingsProvider? = null
+                    override fun getRadioProvider(): com.music.spotui.plugin.api.v1.IRadioProvider? = null
+                    override fun getLibraryProvider(): com.music.spotui.plugin.api.v1.IMusicLibraryProvider? = null
                     override fun onDeviceConditionsChanged(deviceConditions: Bundle?) {}
                     override fun onHostAuthChanged(serviceId: String?, authState: Bundle?) {}
                 }

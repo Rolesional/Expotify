@@ -106,6 +106,8 @@ public final class SearchOverlay {
     private static Object queryState;
     private static Object focusState;
     private static Object hiddenState;
+    /** Activity whose destruction clears the references above; see {@link #released}. */
+    private static java.lang.ref.WeakReference<Activity> watched = new java.lang.ref.WeakReference<>(null);
 
     private static Activity owner;
     private static FrameLayout content;
@@ -208,6 +210,7 @@ public final class SearchOverlay {
         context = ctx;
         nav = navController;
         queryState = query;
+        watch(activity());
         if (root != null && !root.isAttachedToWindow() && !opening) {
             drop();
         }
@@ -243,6 +246,54 @@ public final class SearchOverlay {
 
     public static void focusState(Object state) {
         focusState = state;
+    }
+
+    /**
+     * Observes the destruction of the activity that supplied the captured references. Only the
+     * most recent activity is observed; an activity that is already observed is not registered twice.
+     */
+    private static void watch(final Activity activity) {
+        if (!(activity instanceof androidx.lifecycle.LifecycleOwner) || watched.get() == activity) {
+            return;
+        }
+        watched = new java.lang.ref.WeakReference<>(activity);
+        ((androidx.lifecycle.LifecycleOwner) activity).getLifecycle().addObserver(new androidx.lifecycle.DefaultLifecycleObserver() {
+            @Override
+            public void onDestroy(androidx.lifecycle.LifecycleOwner source) {
+                source.getLifecycle().removeObserver(this);
+                released(activity);
+            }
+        });
+    }
+
+    /**
+     * Clears the references taken from a destroyed activity.
+     *
+     * The view model, context, navigation controller and the screen's state holders all belong to
+     * that activity, so keeping them in these static fields kept the whole destroyed activity in
+     * memory, for example after the main screen is released while the app is hidden. An overlay
+     * that is still open is closed as when the user leaves Search, so its query, results page and
+     * scroll position are restored when the activity is created again and Search is shown.
+     */
+    private static void released(Activity activity) {
+        if (owner == activity && root != null) {
+            try {
+                close(LEAVE);
+            } catch (Throwable error) {
+                Log.w(TAG, "close on destroy failed", error);
+                drop();
+            }
+        }
+        if (activity() == activity) {
+            vm = null;
+            context = null;
+            nav = null;
+            queryState = null;
+            focusState = null;
+        }
+        if (watched.get() == activity) {
+            watched.clear();
+        }
     }
 
     public static boolean composeHidden() {
@@ -456,6 +507,7 @@ public final class SearchOverlay {
         fullError = null;
         chipKey = "";
         shownKey = "";
+        restoreFirst = -1;
 
         root = new FrameLayout(activity);
         com.music.spotui.update.NetworkNotice.addConnectivityListener(CONNECTION_CHANGED);
@@ -543,11 +595,20 @@ public final class SearchOverlay {
         listView.setClipToPadding(false);
         listView.setPadding(0, dp(4), 0, dp(24));
         adapter = new Adapter(activity);
+        try {
+            View extensionResults = com.music.spotui.ui.extensions.OrpheonSearchFooter.create(activity, nav);
+            if (extensionResults != null) {
+                listView.addFooterView(extensionResults, null, false);
+            }
+        } catch (Throwable ignored) {
+        }
         listView.setAdapter(adapter);
         listView.setOnScrollListener(new AbsListView.OnScrollListener() {
             public void onScrollStateChanged(AbsListView view, int state) {
                 if (state == SCROLL_STATE_TOUCH_SCROLL) {
                     hideKeyboard();
+                    // A list the listener has started to move is not put back to the saved place.
+                    restoreFirst = -1;
                 }
             }
 
@@ -561,13 +622,11 @@ public final class SearchOverlay {
         fade.setBackground(shade);
         root.addView(fade, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(18), Gravity.BOTTOM));
 
-        if (!com.music.spotui.desk.Desk.isActive()) {
-            View background = content.getChildAt(0);
-            if (background != null) {
-                accessibilityBackground = background;
-                previousAccessibility = background.getImportantForAccessibility();
-                background.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
-            }
+        View background = content.getChildAt(0);
+        if (background != null) {
+            accessibilityBackground = background;
+            previousAccessibility = background.getImportantForAccessibility();
+            background.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
         }
         View currentFocus = activity.getCurrentFocus();
         if (currentFocus != null) {
@@ -660,15 +719,13 @@ public final class SearchOverlay {
                 request(text);
             }
             render();
-            final int first = r.first;
-            final int offset = r.top;
-            listView.post(new Runnable() {
-                public void run() {
-                    if (listView != null) {
-                        listView.setSelectionFromTop(first, offset);
-                    }
-                }
-            });
+            // The saved position applies to the query's own rows. When its results have to be
+            // loaded again (the cached page expired), the position waits for them instead of
+            // being applied to the placeholder rows.
+            restoreFirst = r.first;
+            restoreTop = r.top;
+            restoreKey = shownKey;
+            applyRestore();
             listView.requestFocus();
         } else {
             mode = RECENTS;
@@ -706,10 +763,6 @@ public final class SearchOverlay {
     }
 
     private static void fit(WindowInsets given) {
-        if (com.music.spotui.desk.Desk.isActive()) {
-            com.music.spotui.desk.Desk.searchRender();
-            return;
-        }
         if (root == null || content == null) {
             return;
         }
@@ -784,7 +837,7 @@ public final class SearchOverlay {
                         // Any destination other than Search (an artist page, an album,
                         // Now Playing) takes the screen, so the overlay steps aside and
                         // remembers its query for the way back.
-                        if (value.length() > 0 && !com.music.spotui.desk.Desk.searchRouteMatches(value.startsWith("search"), value)) {
+                        if (value.length() > 0 && !value.startsWith("search")) {
                             MAIN.post(new Runnable() {
                                 public void run() {
                                     if (root != null && gen == generation) {
@@ -835,6 +888,10 @@ public final class SearchOverlay {
     }
 
     private static void drop() {
+        try {
+            com.music.spotui.ui.extensions.OrpheonSearchFooter.release();
+        } catch (Throwable ignored) {
+        }
         try {
             if (backCallback != null) {
                 backCallback.remove();
@@ -928,6 +985,7 @@ public final class SearchOverlay {
             text = q;
             return;
         }
+        com.music.spotui.ui.extensions.OrpheonSearchFooter.setQuery("");
         if (q.equals(text) && mode != FULL) {
             return;
         }
@@ -1030,6 +1088,7 @@ public final class SearchOverlay {
         mode = FULL;
         fullQuery = q;
         text = q;
+        com.music.spotui.ui.extensions.OrpheonSearchFooter.setQuery(q);
         chip = CHIP_TOP;
         fullError = null;
         if (!input.getText().toString().trim().equals(q)) {
@@ -1256,7 +1315,38 @@ public final class SearchOverlay {
                 listView.setSelection(0);
             }
         }
+        if (restoreFirst >= 0) {
+            if (key.equals(restoreKey)) applyRestore();
+            else restoreFirst = -1;
+        }
         busy();
+    }
+
+    /** List position saved with a restored overlay, waiting for its query's rows; -1 when none waits. */
+    private static int restoreFirst = -1;
+    private static int restoreTop;
+    private static String restoreKey = "";
+
+    /** Applies the waiting list position once the restored query's own rows are shown. */
+    private static void applyRestore() {
+        if (restoreFirst < 0 || listView == null) return;
+        boolean ready;
+        if (mode == FULL) ready = SearchApi.cachedFull(SearchApi.norm(fullQuery)) != null;
+        // The typed results are shown from the stored copy even when it is old (renderTyped), so
+        // the position applies as soon as that copy is on screen, also without a connection.
+        else if (mode == TYPED) ready = SearchApi.cachedSuggest(SearchApi.norm(text)) != null;
+        else ready = true;
+        if (!ready) return;
+        final int first = restoreFirst;
+        final int offset = restoreTop;
+        restoreFirst = -1;
+        listView.post(new Runnable() {
+            public void run() {
+                if (listView != null) {
+                    listView.setSelectionFromTop(first, offset);
+                }
+            }
+        });
     }
 
     private static void renderRecents(List<Row> rows) {
@@ -1656,7 +1746,6 @@ public final class SearchOverlay {
     }
 
     private static void openHit(SearchApi.Hit h) {
-        com.music.spotui.desk.Desk.searchHit(h);
         switch (h.type) {
             case SearchApi.QUERY:
                 submit(h.title);
@@ -1683,7 +1772,12 @@ public final class SearchOverlay {
                 break;
             case SearchApi.SHOW:
                 remember(newRecent("show", h.id, h.title, h.detail, h.image, 0, "", "", "", false, 0));
-                go(route("showRoute", h.id, h.title));
+                // Audiobooks open their own page, which looks for a free recording.
+                if ("Audiobook".equals(h.kind)) {
+                    go(com.music.spotui.ui.navigation.RoutesKt.audiobookRoute(nz(h.id), nz(h.title), nz(h.detail), nz(h.image)));
+                } else {
+                    go(route("showRoute", h.id, h.title));
+                }
                 break;
             case SearchApi.GENRE:
                 go(route("categoryRoute", h.title, h.title));

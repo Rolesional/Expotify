@@ -11,7 +11,6 @@
 
 package com.music.spotui.di
 
-import com.music.spotui.BuildConfig
 import com.music.spotui.data.entity.SongsModel
 import java.text.Normalizer
 import java.util.Locale
@@ -539,9 +538,9 @@ object SpotifyPlaybackGuard {
         return nonAlphanumeric.replace(lowerCase, " ").trim()
     }
 
-    /** True for the `release` build type and the `mute` command type, which need no playback controls. */
+    /** True for the `release` and `mute` command types, which need no playback controls. */
     fun canDispatchWithoutControls(type: String): Boolean =
-        type == BuildConfig.BUILD_TYPE || type == "mute"
+        type == "release" || type == "mute"
 
     /**
      * Reports whether a restored browser page that shows `about:blank` should be corrected to the

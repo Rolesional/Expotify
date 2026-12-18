@@ -44,6 +44,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -173,41 +174,45 @@ fun OnboardingScreen(navController: NavController) {
         entrance.animateTo(1f, spring(dampingRatio = 0.55f, stiffness = Spring.StiffnessVeryLow))
     }
     val isWelcome = step == WelcomeStep.WELCOME
-    val ballSize by animateDpAsState(
-        if (isWelcome) 150.dp else 58.dp,
-        spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessLow),
-        label = "ball-size",
-    )
-    val ballTop by animateDpAsState(
-        if (isWelcome) 72.dp else 0.dp,
-        spring(dampingRatio = 0.8f, stiffness = Spring.StiffnessLow),
-        label = "ball-top",
-    )
     val exitFade by animateFloatAsState(if (leaving) 0f else 1f, tween(300), label = "leave")
 
     Box(Modifier.fillMaxSize()) {
         SignatureBackdrop(intensity = if (isWelcome) 1f else 0.7f)
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding()
-                .graphicsLayer { alpha = exitFade },
-        ) {
-            Box(
-                // The springs overshoot a little; padding and sizes must stay non-negative.
-                modifier = Modifier.fillMaxWidth().padding(top = ballTop.coerceAtLeast(0.dp)),
-                contentAlignment = Alignment.Center,
-            ) {
-                DiscoBall(size = ballSize.coerceAtLeast(1.dp), entrance = entrance.value, haloStrength = if (isWelcome) 1f else 0.7f)
-            }
-            if (!isWelcome) {
-                StepDots(
-                    count = steps.size - 1,
-                    current = (steps.indexOf(step) - 1).coerceAtLeast(0),
-                    modifier = Modifier.align(Alignment.CenterHorizontally).padding(bottom = 6.dp),
+        // On short landscape screens the ball stays beside the steps instead of above them.
+        OnboardingFrame(
+            modifier = Modifier.graphicsLayer { alpha = exitFade },
+            art = { side, height ->
+                val ballSize by animateDpAsState(
+                    when {
+                        side && isWelcome -> (height * 0.42f).coerceIn(84.dp, 150.dp)
+                        side -> (height * 0.26f).coerceIn(58.dp, 96.dp)
+                        isWelcome -> 150.dp
+                        else -> 58.dp
+                    },
+                    spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessLow),
+                    label = "ball-size",
                 )
-            }
+                val ballTop by animateDpAsState(
+                    if (isWelcome && !side) 72.dp else 0.dp,
+                    spring(dampingRatio = 0.8f, stiffness = Spring.StiffnessLow),
+                    label = "ball-top",
+                )
+                Box(
+                    // The springs overshoot a little; padding and sizes must stay non-negative.
+                    modifier = Modifier.fillMaxWidth().padding(top = ballTop.coerceAtLeast(0.dp)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    DiscoBall(size = ballSize.coerceAtLeast(1.dp), entrance = entrance.value, haloStrength = if (isWelcome) 1f else 0.7f)
+                }
+                if (!isWelcome) {
+                    StepDots(
+                        count = steps.size - 1,
+                        current = (steps.indexOf(step) - 1).coerceAtLeast(0),
+                        modifier = Modifier.padding(top = if (side) 16.dp else 0.dp, bottom = 6.dp),
+                    )
+                }
+            },
+        ) { side, _ ->
             AnimatedContent(
                 targetState = step,
                 modifier = Modifier.weight(1f),
@@ -219,11 +224,13 @@ fun OnboardingScreen(navController: NavController) {
             ) { shown ->
                 when (shown) {
                     WelcomeStep.WELCOME -> WelcomeBody(
+                        compact = side,
                         onStart = {
                             step = if (WelcomeStep.LANGUAGE in steps) WelcomeStep.LANGUAGE else WelcomeStep.MODES
                         },
                     )
                     WelcomeStep.LANGUAGE -> LanguageBody(
+                        headingInList = side,
                         onChosen = { code ->
                             if (code == Lang.defaultTag()) {
                                 Lang.choose(context, code, false)
@@ -266,14 +273,18 @@ private fun stepTransition(forward: Boolean): ContentTransform {
         )
 }
 
-/** The first step: the wordmark spelled out letter by letter, a tagline and "Get started". */
+/**
+ * The first step: the wordmark spelled out letter by letter, a tagline and "Get started". With
+ * [compact] (beside the ball on short landscape screens) the content is centred and kept close
+ * together. The page scrolls when the window is too short for it.
+ */
 @Composable
-private fun WelcomeBody(onStart: () -> Unit) {
-    Column(
+private fun WelcomeBody(compact: Boolean, onStart: () -> Unit) {
+    FitOrScroll(
         modifier = Modifier.fillMaxSize().padding(horizontal = 28.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
+        centred = compact,
     ) {
-        Spacer(Modifier.height(28.dp))
+        Spacer(Modifier.height(if (compact) 8.dp else 28.dp))
         Text(
             text = Lang.t("Welcome to"),
             color = BrandMuted,
@@ -292,13 +303,13 @@ private fun WelcomeBody(onStart: () -> Unit) {
             textAlign = TextAlign.Center,
             modifier = Modifier.riseIn(1_250),
         )
-        Spacer(Modifier.weight(1f))
+        if (compact) Spacer(Modifier.height(26.dp)) else Spacer(Modifier.weight(1f))
         GlowButton(
             text = Lang.t("Get started"),
             onClick = onStart,
             modifier = Modifier.riseIn(1_450, 34.dp),
         )
-        Spacer(Modifier.height(26.dp))
+        Spacer(Modifier.height(if (compact) 16.dp else 26.dp))
         Text(
             text = Lang.t("Presented by O.B.L"),
             color = BrandFaint,
@@ -360,9 +371,13 @@ private fun StepHeading(title: String, subtitle: String) {
     )
 }
 
-/** The language step: the phone's language first, then every language with a string table. */
+/**
+ * The language step: the phone's language first, then every language with a string table. With
+ * [headingInList] (beside the ball on short landscape screens) the heading scrolls with the list,
+ * so the list keeps room for its rows.
+ */
 @Composable
-private fun LanguageBody(onChosen: (String) -> Unit) {
+private fun LanguageBody(headingInList: Boolean, onChosen: (String) -> Unit) {
     val context = LocalContext.current
     val phone = remember { Lang.phoneLanguage(context) }
     val languages = remember {
@@ -377,17 +392,27 @@ private fun LanguageBody(onChosen: (String) -> Unit) {
     val chosenName = languages.firstOrNull { it[0] == chosen }?.get(1) ?: chosen
 
     Column(Modifier.fillMaxSize().padding(horizontal = 24.dp)) {
+        val heading: @Composable () -> Unit = {
+            StepHeading(
+                title = Lang.t("Choose your language"),
+                subtitle = Lang.t("Spotishit and the music it shows will use this language. You can change it any time in Settings."),
+            )
+        }
         Spacer(Modifier.height(10.dp))
-        StepHeading(
-            title = Lang.t("Choose your language"),
-            subtitle = Lang.t("Spotishit and the music it shows will use this language. You can change it any time in Settings."),
-        )
-        Spacer(Modifier.height(14.dp))
+        if (!headingInList) {
+            heading()
+            Spacer(Modifier.height(14.dp))
+        }
         LazyColumn(
             modifier = Modifier.weight(1f),
             contentPadding = PaddingValues(vertical = 6.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
+            if (headingInList) {
+                item(key = "heading") {
+                    Column(Modifier.padding(bottom = 6.dp)) { heading() }
+                }
+            }
             itemsIndexed(languages, key = { _, item -> item[0] }) { index, item ->
                 val detail = when {
                     item[0] == Lang.defaultTag() -> Lang.t("Default")
@@ -571,6 +596,10 @@ private fun ModeCard(
         modifier = modifier
             .fillMaxWidth()
             .pressScale(interaction, 0.97f)
+            .clip(shape)
+            .background(androidx.compose.ui.graphics.lerp(BrandSurface.copy(alpha = 0.78f), Color(0xFF34101A), light))
+            // The glow stays inside the card. Drawn outside it, the scrolling list clipped it to a
+            // visible rectangle on wide screens.
             .drawBehind {
                 if (light > 0f) {
                     drawCircle(
@@ -584,8 +613,6 @@ private fun ModeCard(
                     )
                 }
             }
-            .clip(shape)
-            .background(androidx.compose.ui.graphics.lerp(BrandSurface.copy(alpha = 0.78f), Color(0xFF34101A), light))
             .border(1.5.dp, androidx.compose.ui.graphics.lerp(BrandOutline, BrandRedHot, light), shape)
             .clickable(interactionSource = interaction, indication = null, onClick = onClick)
             .padding(20.dp),

@@ -18,6 +18,12 @@ import android.os.Looper;
 public final class PlaybackDownloadAuth {
     private PlaybackDownloadAuth() { }
     private static volatile boolean nativeIntent;
+    /**
+     * Whether the native player was set to play when {@link #active()} last ran on the main
+     * thread.
+     */
+    public static boolean nativeIntent() { return nativeIntent; }
+
     public static boolean active() {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             try {
@@ -62,6 +68,23 @@ public final class PlaybackDownloadAuth {
         } catch (InterruptedException error) { Thread.currentThread().interrupt(); return ""; }
         catch (Throwable error) { ProtectedDiagnostics.record(context, "Spotify download account preparation failed=" + error.getClass().getSimpleName()); return ""; }
     }
+    /**
+     * Waits on a save worker until the selected playback account has a session, when one is
+     * configured and its token is missing or stale (for example while a refresh starts after
+     * playback was paused past the token's expiry). Returns true at once when no separate
+     * account is configured or its session is fresh, and false when the wait ends without a
+     * session, the download [downloadEpoch] was cancelled, or another account was selected
+     * meanwhile. Never waits on the main thread.
+     */
+    static boolean awaitSession(Context context, long downloadEpoch) throws InterruptedException {
+        PlaybackAccounts.install(context);
+        if (!PlaybackAccounts.configured() || PlaybackAccounts.fresh()) { return true; }
+        if (Looper.myLooper() == Looper.getMainLooper()) { return false; }
+        String epoch = PlaybackAccounts.epoch();
+        return PlaybackAccounts.await(context,
+                () -> current(downloadEpoch) && PlaybackAccounts.configured() && epoch.equals(PlaybackAccounts.epoch()));
+    }
+
     private static boolean current(long epoch) {
         return ProviderBridge.current().downloadCurrent(epoch);
     }

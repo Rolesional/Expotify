@@ -67,6 +67,22 @@ private const val BAR_FRAME_INTERVAL_MS = 25L
 /** Bar heights shown while a current track is paused. */
 private val RestingLevels = floatArrayOf(0.1f, 0.22f, 0.13f, 0.19f, 0.09f)
 
+/** One pass of the wave the bars run while the current track is still starting. */
+private const val STARTING_WAVE_MS = 900f
+
+/** Interval between bar updates while the track starts: about 30 per second. */
+private const val STARTING_FRAME_INTERVAL_MS = 33L
+
+/**
+ * Bar heights at [elapsedMs] while the current track is starting: a low wave that travels from
+ * the first bar to the last, so the tapped row moves before the first audio arrives.
+ */
+internal fun startingBarLevels(elapsedMs: Long): FloatArray = FloatArray(5) { band ->
+    val phase = (elapsedMs / STARTING_WAVE_MS - band * 0.16f) * 2f * Math.PI.toFloat()
+    val wave = 0.5f + 0.5f * sin(phase)
+    0.12f + 0.5f * wave * wave
+}
+
 /**
  * A track title with a five-bar indicator in front of it.
  *
@@ -152,10 +168,22 @@ fun BeatReactivePlayingBars(
         }
     }
 
-    LaunchedEffect(songId, spotifyTrackId, isPlaying, beatTimeline.value) {
+    // While the current track is still starting, the bars run a low wave in place of resting.
+    val starting = !isPlaying && com.music.spotui.di.CurrentSongState.shared?.preparingState?.value == true
+
+    LaunchedEffect(songId, spotifyTrackId, isPlaying, beatTimeline.value, starting) {
         if (!isPlaying) {
-            displayLevels.value = RestingLevels.copyOf()
             displayBeat.floatValue = 0f
+            if (starting) {
+                val start = System.nanoTime()
+                while (isActive) {
+                    if (com.music.spotui.lyrics.SpicyPerformance.analyze()) {
+                        displayLevels.value = startingBarLevels((System.nanoTime() - start) / 1_000_000)
+                    }
+                    kotlinx.coroutines.delay(STARTING_FRAME_INTERVAL_MS)
+                }
+            }
+            displayLevels.value = RestingLevels.copyOf()
             return@LaunchedEffect
         }
 

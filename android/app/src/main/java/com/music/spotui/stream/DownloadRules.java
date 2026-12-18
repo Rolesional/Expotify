@@ -36,6 +36,21 @@ public final class DownloadRules {
      */
     public static final long ROW_LIMIT_MS = 300_000L;
 
+    /** The row limit while the "Wait for slow extensions" download setting is on. */
+    public static final long PATIENT_ROW_LIMIT_MS = 900_000L;
+
+    /**
+     * Set from the "Wait for slow extensions" download setting (see
+     * {@code com.music.spotui.downloads.DownloadPatience}). While it is on, a row may stay in
+     * progress for {@link #PATIENT_ROW_LIMIT_MS} instead of {@link #ROW_LIMIT_MS}.
+     */
+    public static volatile boolean patient = false;
+
+    /** The current row limit: {@link #ROW_LIMIT_MS}, or {@link #PATIENT_ROW_LIMIT_MS} while {@link #patient} is on. */
+    public static long rowLimitMs() {
+        return patient ? PATIENT_ROW_LIMIT_MS : ROW_LIMIT_MS;
+    }
+
     /** The longest time the save of a finished transfer may take before the row is failed. */
     public static final long SAVE_LIMIT_MS = 120_000L;
 

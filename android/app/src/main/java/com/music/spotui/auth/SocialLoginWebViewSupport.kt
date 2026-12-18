@@ -62,6 +62,24 @@ object SocialLoginWebViewSupport {
         return "Mozilla/5.0 (Linux; Android 14; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$version Mobile Safari/537.36"
     }
 
+    /**
+     * WebView versions below this Chrome major version are reported as out of date on the
+     * sign-in chooser. Spotify's sign-in pages are built for current browsers, and an old system
+     * WebView can show the page's own error message instead of the form.
+     */
+    const val OUTDATED_WEBVIEW_MAJOR = 100
+
+    /** The Chrome major version of the installed system WebView, or null when it cannot be read. */
+    fun webViewMajorVersion(context: Context): Int? {
+        val defaultUa = runCatching { WebSettings.getDefaultUserAgent(context) }.getOrNull() ?: return null
+        return CHROME_VERSION_REGEX.find(defaultUa)?.groupValues?.getOrNull(1)
+            ?.substringBefore('.')?.toIntOrNull()
+    }
+
+    /** The installed WebView's major version when it is below [OUTDATED_WEBVIEW_MAJOR], else null. */
+    fun outdatedWebViewMajor(context: Context): Int? =
+        webViewMajorVersion(context)?.takeIf { it < OUTDATED_WEBVIEW_MAJOR }
+
     /** Builds a clean mobile Chrome user-agent string for [context]. */
     @JvmStatic
     fun buildMobileChromeUserAgent(context: Context): String {

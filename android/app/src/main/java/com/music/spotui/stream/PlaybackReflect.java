@@ -75,7 +75,7 @@ final class PlaybackReflect {
         throw new NoSuchMethodException(name);
     }
     static Object call(Object target, String name, Object... args) throws Exception {
-        if (com.music.spotui.desk.DeskVolume.intercept(target, name, args)) return null;
+        if (com.music.spotui.audio.PlayerVolume.intercept(target, name, args)) return null;
         return matching(target.getClass(), name, args).invoke(target, args);
     }
     static Object stat(String type, String name, Object... args) throws Exception { return matching(load(type), name, args).invoke(null, args); }

@@ -15,7 +15,6 @@ import android.os.Handler;
 import android.util.Log;
 import androidx.media3.common.C;
 import androidx.media3.decoder.ffmpeg.FfmpegAudioRenderer;
-import androidx.media3.decoder.ffmpeg.FfmpegLibrary;
 import androidx.media3.exoplayer.Renderer;
 import androidx.media3.exoplayer.audio.AudioRendererEventListener;
 import androidx.media3.exoplayer.audio.AudioSink;
@@ -28,7 +27,9 @@ public final class PlaybackFfmpeg {
     public static void add(ArrayList<Renderer> renderers, Handler handler, AudioRendererEventListener listener, AudioSink sink) {
         if (ProtectedCodec.scoped() || sink == null) return;
         try {
-            if (!FfmpegLibrary.isAvailable()) return;
+            // FfmpegLibrary.isAvailable() is not called here: it loads the FFmpeg libraries for
+            // every player. The renderer answers formats that a platform decoder handles without
+            // loading them, and reports every format as unsupported if the libraries are missing.
             // Place the software FFmpeg renderer after the platform MediaCodec audio renderer so
             // hardware decoding and audio offload are preferred for standard formats, while FFmpeg
             // remains available as a fallback for codecs MediaCodec does not support.

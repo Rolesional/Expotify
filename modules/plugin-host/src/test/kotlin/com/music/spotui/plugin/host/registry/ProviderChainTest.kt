@@ -32,6 +32,8 @@ import com.music.spotui.plugin.host.dispatch.PluginDispatcher
 import com.music.spotui.plugin.host.trust.InMemoryPluginTrustStorage
 import com.music.spotui.plugin.host.trust.PluginTrustStore
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
@@ -199,9 +201,10 @@ class ProviderChainTest {
             qualityTier = PluginContract.Quality.LOSSLESS,
         )
 
-        // The saved download order applies only to downloads at Lossless.
+        // The saved download order applies only to downloads at Lossless. At a lossless tier the
+        // sources that return lossless audio (Monochrome here) are still asked first.
         assertEquals(
-            listOf("plugin.other", direct, mo, yt),
+            listOf(mo, "plugin.other", direct, yt),
             ids(registry.getOrderedProviders(ProviderCapability.DOWNLOAD, PluginContract.Quality.LOSSLESS)),
         )
         assertEquals(
@@ -559,6 +562,231 @@ class ProviderChainTest {
             withTimeout(2_000L) { primaryStarted.await() }
         } finally {
             finishPrimary.countDown()
+            harness.close()
+        }
+    }
+
+    /** An in-app lossless extension that answers after [delayMs] and counts its lookups. */
+    private fun inAppLosslessSource(id: String, delayMs: Long, asked: MutableList<String>): BuiltInProvider =
+        object : BuiltInProvider {
+            override val providerId: String = id
+            override val displayName: String = id
+            override val capabilities: Set<ProviderCapability> = setOf(ProviderCapability.STREAM)
+
+            override suspend fun resolveStream(track: TrackDescriptor, previousMatch: MatchResult?): PluginHostResult<StreamResult> {
+                synchronized(asked) { asked += id }
+                kotlinx.coroutines.delay(delayMs)
+                return PluginHostResult.Success(
+                    StreamResult(
+                        status = PluginContract.StreamStatus.OK,
+                        transportType = PluginContract.TransportType.URL,
+                        streamUrl = "https://example.invalid/$id",
+                    ),
+                )
+            }
+        }
+
+    @Test
+    fun aLosslessTapAsksTheNextLosslessSourceWhileTheFirstIsStillWorking() = runBlocking {
+        // A lossless extension in its own process that does not answer for 5 s, then an in-app
+        // lossless extension that answers at once. Before, the in-app source waited its turn.
+        val slow = TestPluginFixtures.discoveredPlugin(ProviderDefaults.ARCOD_ID, displayName = "Slow lossless")
+        val finishSlow = CountDownLatch(1)
+        val slowFixture = ExampleTonePluginFixtureBinder(
+            pluginId = slow.pluginId,
+            matchResultOverride = {
+                finishSlow.await(5, TimeUnit.SECONDS)
+                MatchResult(matched = true)
+            },
+        )
+        val asked = mutableListOf<String>()
+        val inApp = inAppLosslessSource("orpheon.audio.lossless.flac", 0L, asked)
+        val harness = Harness(
+            plugins = listOf(slow),
+            fixtures = mapOf(slow.componentName to slowFixture),
+            builtIns = listOf(inApp),
+            ordering = ProviderOrderingStore(InMemoryProviderOrderingStorage()).apply {
+                setProviderOrder(ProviderCapability.STREAM, listOf(slow.pluginId, inApp.providerId))
+            },
+            timeoutConfig = HostTimeoutConfig(extensionHedgeDelayMs = 2_000L),
+        )
+        try {
+            val started = System.nanoTime()
+            val resolved = harness.dispatcher.resolvePlayback(
+                TrackDescriptor("t1", title = "One", preferredQuality = PluginContract.Quality.LOSSLESS),
+                interactiveTap = true,
+            ).getOrNull()
+            val elapsedMs = (System.nanoTime() - started) / 1_000_000L
+            assertEquals(inApp.providerId, resolved?.providerId)
+            assertTrue("the next source joined after about ${PluginDispatcher.LOSSLESS_STAGGER_MS} ms: $elapsedMs ms", elapsedMs in 800L..3_000L)
+        } finally {
+            finishSlow.countDown()
+            harness.close()
+        }
+    }
+
+    @Test
+    fun aLosslessTapThatFollowsTheOrderExactlyWaitsForTheFirstSource() = runBlocking {
+        val asked = mutableListOf<String>()
+        val first = inAppLosslessSource("orpheon.audio.lossless.flac", 1_300L, asked)
+        val second = inAppLosslessSource("orpheon.community.spotiflacbridge", 0L, asked)
+        val harness = Harness(
+            plugins = emptyList(),
+            fixtures = emptyMap(),
+            builtIns = listOf(first, second),
+            ordering = ProviderOrderingStore(InMemoryProviderOrderingStorage()).apply {
+                setProviderOrder(ProviderCapability.STREAM, listOf(first.providerId, second.providerId))
+            },
+            timeoutConfig = HostTimeoutConfig(extensionHedgeDelayMs = 2_000L),
+        )
+        try {
+            harness.dispatcher.strictOrder = { true }
+            val resolved = harness.dispatcher.resolvePlayback(
+                TrackDescriptor("t1", title = "One", preferredQuality = PluginContract.Quality.LOSSLESS),
+                interactiveTap = true,
+            ).getOrNull()
+            assertEquals(first.providerId, resolved?.providerId)
+            assertEquals(listOf(first.providerId), asked)
+        } finally {
+            harness.close()
+        }
+    }
+
+    @Test
+    fun backgroundWorkAtLosslessGoesToTheLosslessSourceThatIsFree() = runBlocking {
+        val asked = mutableListOf<String>()
+        val first = inAppLosslessSource("orpheon.audio.lossless.flac", 0L, asked)
+        val second = inAppLosslessSource("orpheon.community.spotiflacbridge", 0L, asked)
+        val harness = Harness(
+            plugins = emptyList(),
+            fixtures = emptyMap(),
+            builtIns = listOf(first, second),
+            ordering = ProviderOrderingStore(InMemoryProviderOrderingStorage()).apply {
+                setProviderOrder(ProviderCapability.STREAM, listOf(first.providerId, second.providerId))
+            },
+        )
+        try {
+            harness.dispatcher.backgroundSpacingMs = 10_000L
+            val started = System.nanoTime()
+            val served = (1..2).map { n ->
+                harness.dispatcher.resolvePlayback(
+                    TrackDescriptor("b$n", title = "Song $n", preferredQuality = PluginContract.Quality.LOSSLESS),
+                    interactiveTap = false,
+                ).getOrNull()?.providerId
+            }
+            // The first source was just asked and must wait 10 s, so the second song goes to the
+            // other lossless source at once instead of waiting.
+            assertEquals(listOf(first.providerId, second.providerId), served)
+            assertTrue((System.nanoTime() - started) / 1_000_000L < 2_000L)
+        } finally {
+            harness.close()
+        }
+    }
+
+    @Test
+    fun backgroundWorkLeavesASourceAloneAfterItsServerFailsSeveralRequestsInARow() = runBlocking {
+        val failing = TestPluginFixtures.discoveredPlugin("plugin.failing", displayName = "Failing")
+        var calls = 0
+        var serverWorks = false
+        val fixture = ExampleTonePluginFixtureBinder(
+            pluginId = failing.pluginId,
+            matchResultOverride = {
+                calls++
+                if (serverWorks) {
+                    MatchResult(matched = true)
+                } else {
+                    MatchResult(
+                        matched = false,
+                        error = PluginError(PluginContract.ErrorCode.ERROR_NETWORK, "Server answered HTTP 500", retryable = true),
+                    )
+                }
+            },
+            streamResultOverride = { _, _ ->
+                StreamResult(
+                    status = PluginContract.StreamStatus.OK,
+                    transportType = PluginContract.TransportType.URL,
+                    streamUrl = "https://example.invalid/failing",
+                )
+            },
+        )
+        val harness = Harness(
+            plugins = listOf(failing),
+            fixtures = mapOf(failing.componentName to fixture),
+            builtIns = emptyList(),
+            ordering = ProviderOrderingStore(InMemoryProviderOrderingStorage()).apply {
+                setProviderOrder(ProviderCapability.STREAM, listOf(failing.pluginId))
+            },
+        )
+        try {
+            suspend fun background(n: Int) = harness.dispatcher.resolvePlayback(
+                TrackDescriptor("s$n", title = "Song $n", preferredQuality = PluginContract.Quality.LOSSLESS),
+                interactiveTap = false,
+                pinnedProviderId = failing.pluginId,
+            )
+            repeat(PluginDispatcher.SERVER_FAILURE_STREAK) { background(it) }
+            val askedBeforeHold = calls
+            assertTrue(askedBeforeHold >= PluginDispatcher.SERVER_FAILURE_STREAK)
+            assertTrue(harness.dispatcher.backgroundHoldRemainingMs(failing.pluginId) > 0L)
+            // Background work no longer reaches the failing server.
+            assertTrue(background(10) is PluginHostResult.Failure)
+            assertEquals(askedBeforeHold, calls)
+            // A tap still asks it, and a served track ends the hold.
+            serverWorks = true
+            val tapped = harness.dispatcher.resolvePlayback(
+                TrackDescriptor("s11", title = "Song 11", preferredQuality = PluginContract.Quality.LOSSLESS),
+                interactiveTap = true,
+                pinnedProviderId = failing.pluginId,
+            ).getOrNull()
+            assertEquals(failing.pluginId, tapped?.providerId)
+            assertEquals(0L, harness.dispatcher.backgroundHoldRemainingMs(failing.pluginId))
+            assertEquals(failing.pluginId, background(12).getOrNull()?.providerId)
+        } finally {
+            harness.close()
+        }
+    }
+
+    @Test
+    fun aBackgroundRequestThatWaitedItsTurnIsHeldBackWhenTheServerFailedMeanwhile() = runBlocking {
+        val failing = TestPluginFixtures.discoveredPlugin("plugin.failing", displayName = "Failing")
+        val calls = java.util.concurrent.atomic.AtomicInteger()
+        val fixture = ExampleTonePluginFixtureBinder(
+            pluginId = failing.pluginId,
+            matchResultOverride = {
+                calls.incrementAndGet()
+                MatchResult(
+                    matched = false,
+                    error = PluginError(PluginContract.ErrorCode.ERROR_NETWORK, "Server answered HTTP 500", retryable = true),
+                )
+            },
+        )
+        val harness = Harness(
+            plugins = listOf(failing),
+            fixtures = mapOf(failing.componentName to fixture),
+            builtIns = emptyList(),
+            ordering = ProviderOrderingStore(InMemoryProviderOrderingStorage()).apply {
+                setProviderOrder(ProviderCapability.STREAM, listOf(failing.pluginId))
+            },
+        )
+        try {
+            harness.dispatcher.backgroundSpacingMs = 400L
+            suspend fun background(n: Int) = harness.dispatcher.resolvePlayback(
+                TrackDescriptor("w$n", title = "Song $n", preferredQuality = PluginContract.Quality.LOSSLESS),
+                interactiveTap = false,
+                pinnedProviderId = failing.pluginId,
+            )
+            repeat(PluginDispatcher.SERVER_FAILURE_STREAK - 1) { background(it) }
+            val asked = calls.get()
+            // The last failure of the streak and one more request start together; the second
+            // waits for its turn while the first fails and starts the hold.
+            val both = listOf(
+                async(Dispatchers.IO) { background(10) },
+                async(Dispatchers.IO) { background(11) },
+            )
+            both.forEach { it.await() }
+            assertTrue(harness.dispatcher.backgroundHoldRemainingMs(failing.pluginId) > 0L)
+            val perRequest = asked / (PluginDispatcher.SERVER_FAILURE_STREAK - 1)
+            assertEquals("only one of the two reached the server", asked + perRequest, calls.get())
+        } finally {
             harness.close()
         }
     }

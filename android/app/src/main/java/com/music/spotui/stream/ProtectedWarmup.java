@@ -96,7 +96,7 @@ public final class ProtectedWarmup implements Application.ActivityLifecycleCallb
     }
 
     public boolean m51lambda$warm$5$commusicspotuistreamProtectedWarmup(String str) {
-        return (this.resumed > 0 || ProtectedSpotify.owns()) && !str.isEmpty() && str.equals(NbStream.bearer()) && ProtectedSpotify.preferences(this.context).getBoolean("enabled", true);
+        return (this.resumed > 0 || ProtectedSpotify.owns()) && !str.isEmpty() && str.equals(PlaybackAccounts.bearer()) && ProtectedSpotify.preferences(this.context).getBoolean("enabled", true);
     }
 
     public void warm() {
@@ -109,7 +109,7 @@ public final class ProtectedWarmup implements Application.ActivityLifecycleCallb
                     return;
                 }
                 try {
-                    final String strBearer = NbStream.bearer();
+                    final String strBearer = PlaybackAccounts.bearer();
                     final long jElapsedRealtime = SystemClock.elapsedRealtime();
                     if (PlaybackAccounts.configured() && !PlaybackAccounts.fresh()) {
                         if (!this.warming && jElapsedRealtime >= this.retryAfter) {
@@ -172,13 +172,13 @@ public final class ProtectedWarmup implements Application.ActivityLifecycleCallb
     }
 
     /* synthetic */ boolean m47lambda$warm$1$commusicspotuistreamProtectedWarmup() {
-        return this.resumed > 0 || ProtectedSpotify.owns();
+        return true;
     }
 
     /* synthetic */ void m48lambda$warm$2$commusicspotuistreamProtectedWarmup(Boolean bool) {
         this.warming = false;
         this.retryAfter = SystemClock.elapsedRealtime() + (bool.booleanValue() ? 0L : 30000L);
-        if (bool.booleanValue()) {
+        if (bool.booleanValue() && (this.resumed > 0 || ProtectedSpotify.owns())) {
             this.recentNeeded = false;
             ProtectedPreparation.warmRecent(this.context);
         }

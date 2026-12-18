@@ -135,10 +135,11 @@ object CacheSettings {
     }
 
     /**
-     * Whether whole songs may be cached ahead on mobile data. Off by default: on a metered
-     * network only the opening seconds are cached ahead, which is enough for an instant start.
+     * Whether whole songs may be cached ahead on mobile data. On by default, so songs keep
+     * playing when the connection drops; when off, only the opening seconds are cached ahead on
+     * a metered network, which is enough for an instant start. A choice the user saved is kept.
      */
-    fun cellularFullTracks(context: Context): Boolean = prefs(context).getBoolean(KEY_CELLULAR_FULL, false)
+    fun cellularFullTracks(context: Context): Boolean = prefs(context).getBoolean(KEY_CELLULAR_FULL, true)
 
     fun setCellularFullTracks(context: Context, value: Boolean) {
         prefs(context).edit().putBoolean(KEY_CELLULAR_FULL, value).apply()

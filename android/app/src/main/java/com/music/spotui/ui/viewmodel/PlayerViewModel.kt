@@ -21,16 +21,18 @@ import com.music.spotui.data.api.Response
 import com.music.spotui.data.entity.SongsModel
 import com.music.spotui.di.CurrentSongState
 import com.music.spotui.di.PlaybackTransitionGuard
+import com.music.spotui.di.SessionStartup
 import com.music.spotui.di.SongPlayer
 import com.music.spotui.di.SpotifyPlaybackContext
 import com.music.spotui.di.SpotifyWebPlayer
+import com.music.spotui.play.ListEnd
 import com.music.spotui.stream.PlaybackArtists
 import com.music.spotui.stream.PlaybackQueue
 import com.music.spotui.ui.navigation.artistRoute
+import com.music.spotui.ui.navigation.playlistRoute
 import com.music.spotui.ui.repository.AppRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -40,8 +42,8 @@ import javax.inject.Inject
 
 /**
  * Now Playing state and playback-driving actions for the queue: play/pause
- * through [SongPlayer], track the current song in [currentSongState], and
- * keep the queue going with Spotify recommendations when it runs out.
+ * through [SongPlayer] and track the current song in [currentSongState]. What happens at the
+ * end of the list (Autoplay, Repeat list or a stop) is decided by [ListEnd].
  */
 @HiltViewModel
 class PlayerViewModel @Inject constructor(
@@ -71,20 +73,55 @@ class PlayerViewModel @Inject constructor(
 
     val playingArtist by mutableStateOf(currentSongSinger.value)
 
-    fun updateQueue(songs: List<SongsModel>) = currentSongState.updateQueue(songs)
+    fun updateQueue(songs: List<SongsModel>) = currentSongState.replaceQueueByUser(songs)
 
-    fun restoreQueue(songs: List<SongsModel>, context: SpotifyPlaybackContext?, shuffle: Boolean, repeat: com.music.spotui.di.TrackRepeat) {
-        currentSongState.restoreQueue(songs, context, shuffle, repeat)
+    /** Starts [songs] in order with no playback context and returns the first song, or null when empty. */
+    fun startOrdered(songs: List<SongsModel>): SongsModel? = currentSongState.startOrdered(songs)
+
+    /** Starts [songs] shuffled with no playback context and returns the first song, or null when empty. */
+    fun startShuffled(songs: List<SongsModel>): SongsModel? = currentSongState.startShuffled(songs)
+
+    /**
+     * Changes the current queue (an insertion such as a whole-list Play next) without starting a
+     * new list, so it is not counted as a list the listener started.
+     */
+    fun editQueue(songs: List<SongsModel>) = currentSongState.updateQueue(songs)
+
+    fun restoreQueue(
+        songs: List<SongsModel>,
+        context: SpotifyPlaybackContext?,
+        shuffle: Boolean,
+        repeat: com.music.spotui.di.TrackRepeat,
+        fromSavedSession: Boolean = false,
+    ) {
+        currentSongState.restoreQueue(songs, context, shuffle, repeat, fromSavedSession)
     }
 
-    /** Insert a track right after the one currently playing ("Play next"). */
+    /**
+     * Restores the stored playback session when nothing is selected, through the startup restore
+     * that the playback service shares (see [SessionStartup]). Runs on the main thread; the
+     * whole session is in place when it returns.
+     */
+    fun restoreStoredSession(context: Context) = SessionStartup.restore(context, currentSongState)
+
+    /**
+     * Insert a track right after the one currently playing ("Play next"). Other copies of [song]
+     * are removed so it plays next instead of twice. The selected copy of the playing song is the
+     * anchor (a queue can hold a song more than once), and the selection follows it when rows
+     * before it are removed.
+     */
     fun playNext(song: SongsModel) {
-        val q = currentSongState.queue.value.toMutableList()
-        q.removeAll { it.id == song.id }
-        val cur = q.indexOfFirst { it.id == currentSongId.value }
-        val insertAt = (if (cur >= 0) cur + 1 else 0).coerceAtMost(q.size)
-        q.add(insertAt, song)
-        currentSongState.updateQueue(q)
+        val queue = currentSongState.queue.value
+        val stored = currentSongIndex.value
+        val selected = if (stored in queue.indices && queue[stored].id == currentSongId.value) {
+            stored
+        } else {
+            queue.indexOfFirst { it.id == currentSongId.value }
+        }
+        val q = queue.filterIndexed { i, item -> i == selected || item.id != song.id }.toMutableList()
+        val anchor = if (selected >= 0) selected - (0 until selected).count { queue[it].id == song.id } else -1
+        q.add((anchor + 1).coerceAtMost(q.size), song)
+        currentSongState.applyQueueState(q, null, anchor, null)
     }
 
     /** Append a track to the end of the queue ("Add to queue"). */
@@ -109,65 +146,44 @@ class PlayerViewModel @Inject constructor(
         currentSongState.updateQueue(q)
     }
 
-    // Resolve where we currently are in the queue. The stored index can be stale
-    // (e.g. queue swapped out), so match by song id first and fall back to the index.
+    // Resolve where we currently are in the queue: the stored index when it still holds the
+    // current song (a queue can hold the same song more than once, and the selected copy counts),
+    // then the first copy of the current song, then the stored index.
     private fun currentPositionIn(queueSongs: List<SongsModel>): Int {
+        val stored = currentSongIndex.value
+        if (stored in queueSongs.indices && queueSongs[stored].id == currentSongId.value) return stored
         val byId = queueSongs.indexOfFirst { it.id == currentSongId.value }
         if (byId >= 0) return byId
-        return currentSongIndex.value.coerceIn(0, queueSongs.size - 1)
+        return stored.coerceIn(0, queueSongs.size - 1)
     }
 
-    // ── Autoplay radio (Spotify recommendations) ──
-    // When the queue nears its end, fetch Spotify-recommended tracks seeded by what's
-    // playing and append them, so music keeps going like Spotify's autoplay instead of
-    // looping the same list. On by default; can be turned off via [autoplayRadioEnabled].
-    var autoplayRadioEnabled = true
-    @Volatile private var radioLoading = false
-
-    private fun maybeExtendRadio(queueSongs: List<SongsModel>, cur: Int) {
-        if (!autoplayRadioEnabled || radioLoading) return
-        // Only start fetching when we're within one track of the end.
-        if (cur < queueSongs.size - 2) return
-        val seeds = queueSongs.takeLast(5)
-            .mapNotNull { it.spotifyTrackId.ifBlank { null } }
-            .distinct()
-        if (seeds.isEmpty()) return
-        radioLoading = true
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
-                val recs = repository.provideRecommendations(seeds)
-                val existing = currentSongState.queue.value
-                val existingIds = existing.map { it.id }.toSet()
-                val fresh = recs.filter { it.id !in existingIds }
-                if (fresh.isNotEmpty()) currentSongState.updateQueue(existing + fresh)
-            } finally {
-                radioLoading = false
-            }
-        }
+    init {
+        // Autoplay (recommendations after the end of a list) lives in ListEnd, which the playback
+        // service also uses for automatic advance.
+        ListEnd.repository = repository
     }
 
     // Function to play the next song in the album
     fun playNextSongs(queueSongs: List<SongsModel>, context: Context) {
+        // Next is the listener's choice whichever path plays the song (a manually queued row, the
+        // web transport, the radio that continues an ended list), so it is counted here, once
+        // for the request; a path that also marks its start may count it again, which is harmless.
+        currentSongState.noteUserSelection()
         if (PlaybackQueue.next(this, context)) return
         if (queueSongs.isEmpty()) return
         // A crossfade is already advancing the queue itself — don't double-skip.
         if (SongPlayer.isCrossfadeActive()) return
         if (SpotifyWebPlayer.nextShuffled()) return
-        PlaybackTransitionGuard.refresh(context)
+        val skip = PlaybackTransitionGuard.refresh(context)
         val cur = currentPositionIn(queueSongs)
-        val hasSpotifySeeds = com.music.spotui.modes.AppModes.spotifyEnabled(context) &&
-            queueSongs.any { it.spotifyTrackId.isNotBlank() }
-        if (hasSpotifySeeds) {
-            // Top up the queue with Spotify recommendations as we approach the end.
-            maybeExtendRadio(queueSongs, cur)
-            if (cur >= queueSongs.size - 1 && autoplayRadioEnabled) {
-                // End of the queue (e.g. a single). Don't loop back to the start —
-                // wait for the radio fetch kicked off above to append tracks and
-                // continue into them, like Spotify's autoplay.
-                continueIntoRadio(queueSongs, context)
-                return
-            }
-        }
+        // Autoplay asks for recommendations as the end of the list comes near.
+        ListEnd.topUp(currentSongState, context, queueSongs, cur)
+        // On the last playable row, Autoplay continues into recommendations when it can;
+        // otherwise Next plays the first row (Repeat list wraps in playGuarded as well).
+        val following = PlaybackTransitionGuard.adjacent(
+            queueSongs, currentSongId.value, cur, true, skip, emptySet(), wrap = currentSongState.repeatList,
+        )
+        if (following == null && ListEnd.reachedEnd(currentSongState, context, automatic = false)) return
         playGuarded(queueSongs, cur, forward = true, context = context)
     }
 
@@ -207,7 +223,7 @@ class PlayerViewModel @Inject constructor(
         val target = PlaybackTransitionGuard.tapIndex(queueSongs, index, skip) ?: return
         val song = queueSongs[target]
         if (song.id == currentSongId.value) return
-        maybeExtendRadio(queueSongs, target)
+        ListEnd.topUp(currentSongState, context, queueSongs, target)
         updateSongState(song.coverUri, song.title, song.singer, true, song.id, target, song.album)
         SongPlayer.markNextPlayOrigin("user")
         SongPlayer.playSong(song.url, context)
@@ -232,57 +248,21 @@ class PlayerViewModel @Inject constructor(
         }
     }
 
-    @Volatile private var awaitingRadioContinue = false
-
-    /** Waits (max ~10s) for the autoplay radio to extend the queue past
-     *  [queueSongs] and plays the first appended track; falls back to looping
-     *  the queue if no radio tracks arrive. */
-    private fun continueIntoRadio(queueSongs: List<SongsModel>, context: Context) {
-        if (awaitingRadioContinue) return
-        awaitingRadioContinue = true
-        val expectedIds = queueSongs.map { it.id }
-        val expectedCurrentId = currentSongState.songId.value
-        viewModelScope.launch(Dispatchers.IO) {
-            try {
-                val skip = PlaybackTransitionGuard.refresh(context)
-                repeat(40) {
-                    val q = currentSongState.queue.value
-                    if (q.size < expectedIds.size ||
-                        q.take(expectedIds.size).map { it.id } != expectedIds ||
-                        currentSongState.songId.value != expectedCurrentId
-                    ) {
-                        return@launch
-                    }
-                    // The first appended recommendation that can play; unavailable ones are passed over.
-                    val appended = (queueSongs.size until q.size).firstOrNull { PlaybackTransitionGuard.playable(q[it], skip) }
-                    if (appended != null) {
-                        val next = q[appended]
-                        withContext(Dispatchers.Main) {
-                            updateSongState(next.coverUri, next.title, next.singer, true, next.id, appended, next.album)
-                            SongPlayer.playSong(next.url, context)
-                        }
-                        return@launch
-                    }
-                    delay(250L)
-                }
-                val q = currentSongState.queue.value
-                if (q.size < expectedIds.size ||
-                    q.take(expectedIds.size).map { it.id } != expectedIds ||
-                    currentSongState.songId.value != expectedCurrentId
-                ) {
-                    return@launch
-                }
-                // Radio never arrived (offline / no seed id): loop from the first row that can play.
-                val index = PlaybackTransitionGuard.firstPlayableIndex(queueSongs, skip)
-                if (index < 0) return@launch
-                val first = queueSongs[index]
-                withContext(Dispatchers.Main) {
-                    updateSongState(first.coverUri, first.title, first.singer, true, first.id, index, first.album)
-                    SongPlayer.playSong(first.url, context)
-                }
-            } finally {
-                awaitingRadioContinue = false
+    /**
+     * Opens the song radio station of [trackId] (Spotify's station playlist seeded by the track)
+     * as a playlist page, as Revera's song menu does. [onFailed] runs when no station is given.
+     */
+    fun goToSongRadio(trackId: String, title: String, navigate: (route: String) -> Unit, onFailed: () -> Unit) {
+        if (trackId.isBlank()) {
+            onFailed()
+            return
+        }
+        viewModelScope.launch {
+            val id = withContext(Dispatchers.IO) {
+                com.metrolist.spotify.Spotify.trackRadioPlaylistId(trackId).getOrNull()
             }
+            if (id.isNullOrBlank()) onFailed()
+            else navigate(playlistRoute(id, if (title.isBlank()) "Song radio" else "$title Radio"))
         }
     }
 

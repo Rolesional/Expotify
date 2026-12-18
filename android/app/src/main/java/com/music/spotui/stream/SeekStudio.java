@@ -11,271 +11,217 @@
 
 package com.music.spotui.stream;
 
-import android.app.AlertDialog;
-import android.app.Dialog;
 import android.content.Context;
-import android.content.ContextWrapper;
 import android.content.Intent;
 import android.database.Cursor;
 import android.graphics.Canvas;
-import android.graphics.drawable.GradientDrawable;
-import android.graphics.drawable.RippleDrawable;
-import android.content.res.ColorStateList;
 import android.net.Uri;
+import android.os.Handler;
+import android.os.Looper;
 import android.provider.OpenableColumns;
-import android.text.InputFilter;
-import android.view.Gravity;
 import android.view.View;
-import android.view.WindowInsets;
-import android.widget.EditText;
-import android.widget.LinearLayout;
-import android.widget.ScrollView;
 import android.widget.SeekBar;
-import android.widget.TextView;
-import androidx.activity.ComponentActivity;
-import androidx.activity.result.ActivityResultLauncher;
-import androidx.activity.result.contract.ActivityResultContracts;
 import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
 import org.json.JSONArray;
 
-/** Framework component for seek studio. */
+/**
+ * Reads and changes the seek bar style for the Customize editor: the ready-made styles, styles
+ * saved by earlier versions, each setting of the listener's own style, and Classic Winamp skins.
+ * It also draws still pictures of a style. The styles themselves live in {@link SeekStyle}.
+ */
 public final class SeekStudio {
-    private static final String PAGE = "Seek bar";
     private static final String SAVED = "saved";
     private static final float EXAMPLE = .42f;
-    private static final String[] PRESET_NAMES = presetNames();
-    private final Context context;
-    private final Dialog dialog;
-    private SeekStyle.Style draft;
-    private LinearLayout controls;
-    private LinearLayout savedChips;
-    private LinearLayout presets;
-    private TextView name;
-    private TextView customize;
-    private TextView importButton;
-    private ActivityResultLauncher<String[]> picker;
-    private boolean importing;
-    private Preview preview;
-    private boolean editing;
 
-    private SeekStudio(Context c) {
-        context = c;
-        SeekStyle.Style applied = SeekStyle.current();
-        draft = applied.copy(applied.name);
-        dialog = new Dialog(c, android.R.style.Theme_Material_NoActionBar);
+    /** Settings of a style, for {@link #value} and {@link #set}. */
+    public static final int MODE = SeekStyle.MODE, HEIGHT = SeekStyle.HEIGHT, DENSITY = SeekStyle.DENSITY,
+        OPACITY = SeekStyle.OPACITY, HANDLE = SeekStyle.HANDLE, SIZE = SeekStyle.SIZE, COLOR = SeekStyle.COLOR,
+        END_COLOR = SeekStyle.END_COLOR, END_DOT = SeekStyle.END_DOT;
+    /** The track shape that has no marks, so the mark count does not apply. */
+    public static final int LINE = SeekStyle.LINE;
+    /** The handle shape that draws nothing, so the handle size does not apply. */
+    public static final int NO_HANDLE = SeekStyle.NONE;
+
+    private SeekStudio() { }
+
+    /** Receives the result of {@link #importSkin}: [apply] makes the skin the style, or [error] says why it failed. */
+    public interface SkinResult { void done(Runnable apply, String error); }
+
+    /** Names of the track shapes, in the order of the {@link #MODE} values. */
+    public static String[] modes() { return SeekStyle.MODES.clone(); }
+
+    /** Names of the handle shapes, in the order of the {@link #HANDLE} values. */
+    public static String[] handles() { return SeekStyle.HANDLES.clone(); }
+
+    /** Names of the played colours, in the order of the {@link #COLOR} values. */
+    public static String[] colours() { return SeekStyle.COLORS.clone(); }
+
+    /** Draws colour [index] of {@link #colours}; 0 is the theme accent, drawn as [accent]. */
+    public static int colour(int index, int accent) {
+        return index <= 0 || index >= SeekStyle.PALETTE.length ? accent : SeekStyle.PALETTE[index];
     }
 
-    public static void open(Context c) { new SeekStudio(c).show(); }
+    /** The number of ready-made seek bar styles. */
+    public static int presetCount() { return SeekStyle.PRESETS.length; }
 
-    public static String summary() { return SeekStyle.current().name; }
+    /** The name of ready-made style [index]. */
+    public static String presetName(int index) { return SeekStyle.PRESETS[index].name; }
 
-    /** A still preview of the current seek bar style, for the Settings home. */
-    static View preview(Context c) { return new Preview(c, SeekStyle.current(), false); }
-
-    public static void open(Context c, Runnable applied) {
-        SeekStudio studio = new SeekStudio(c);
-        studio.onApply = applied;
-        studio.show();
-    }
-
-    private Runnable onApply = () -> { };
-
-    private static int dp(Context c, float n) { return SoundSettings.dp(c, n); }
-    private static LinearLayout column(Context c) { LinearLayout view = new LinearLayout(c); view.setOrientation(LinearLayout.VERTICAL); return view; }
-    private static TextView label(Context c, String text, int size, int weight, int color) { return SoundSettings.label(c, text, size, weight, color); }
-
-    private static TextView button(Context c, String text, boolean main, Runnable action) {
-        int fill = main ? SoundSettings.brand() : SoundSettings.raised();
-        TextView button = label(c, text, 14, 1, main ? SoundSettings.ink(fill) : SoundSettings.text());
-        button.setGravity(Gravity.CENTER); button.setMinHeight(dp(c, 48)); button.setPadding(dp(c, 12), 0, dp(c, 12), 0);
-        button.setBackground(new RippleDrawable(ColorStateList.valueOf(0x25ffffff), SoundSettings.shape(c, fill, 23), null));
-        button.setFocusable(true); button.setOnClickListener(v -> action.run());
-        return button;
-    }
-
-    private void show() {
-        Context c = context;
-        LinearLayout root = column(c);
-        root.setBackgroundColor(SoundSettings.background());
-        androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(root, (view, insets) -> {
-            androidx.core.graphics.Insets bars = insets.getInsets(androidx.core.view.WindowInsetsCompat.Type.systemBars() | androidx.core.view.WindowInsetsCompat.Type.displayCutout());
-            view.setPadding(bars.left, bars.top, bars.right, bars.bottom);
-            return insets;
-        });
-        LinearLayout toolbar = new LinearLayout(c); toolbar.setGravity(Gravity.CENTER_VERTICAL);
-        toolbar.setPadding(dp(c, 8), dp(c, 6), dp(c, 8), dp(c, 6)); toolbar.setBackgroundColor(SoundSettings.surface());
-        toolbar.addView(button(c, "Cancel", false, dialog::dismiss));
-        TextView title = label(c, PAGE, 18, 2, SoundSettings.text()); title.setGravity(Gravity.CENTER);
-        toolbar.addView(title, new LinearLayout.LayoutParams(0, dp(c, 52), 1));
-        toolbar.addView(button(c, "Apply", true, () -> {
-            if (SeekStyle.apply(context, draft)) { dialog.dismiss(); onApply.run(); }
-            else SoundSettings.toast(context, "Could not save the seek bar");
-        }));
-        root.addView(toolbar);
-        ScrollView scroll = new ScrollView(c); scroll.setVerticalScrollBarEnabled(false);
-        LinearLayout body = column(c); body.setPadding(0, 0, 0, dp(c, 24)); scroll.addView(body);
-        LinearLayout hero = SoundSettings.card(c, root);
-        GradientDrawable fill = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
-                new int[]{ThemeStore.map(ThemeStore.DEFAULT[3]), SoundSettings.surface()});
-        fill.setCornerRadius(dp(c, 22)); hero.setBackground(fill);
-        name = label(c, draft.name, 20, 2, SoundSettings.text()); hero.addView(name);
-        preview = new Preview(c, draft, true);
-        hero.addView(preview, new LinearLayout.LayoutParams(-1, dp(c, 54)));
-        LinearLayout clock = new LinearLayout(c); clock.setPadding(dp(c, 10), 0, dp(c, 10), 0);
-        TextView elapsed = label(c, "1:19", 12, 0, SoundSettings.muted());
-        clock.addView(elapsed, new LinearLayout.LayoutParams(0, -2, 1)); clock.addView(label(c, "3:07", 12, 0, SoundSettings.muted()));
-        hero.addView(clock);
-        root.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
-        preview.onChange = () -> Lang.setText(elapsed, Tune.clock(Math.round(preview.getProgress() * 1870f)));
-
-        SoundSettings.group(c, body, "Presets");
-        presets = SoundSettings.chips(c, body, PRESET_NAMES, -1, this::pickPreset, null);
-        savedChips = column(c); body.addView(savedChips);
-        SoundSettings.group(c, body, "Winamp skins");
-        SoundSettings.navRow(c, body, -1, "Browse skins", "Winamp Skin Museum", this::browseSkins);
-        importButton = SoundSettings.navRow(c, body, -1, "Import skin", "Choose a Classic .wsz file", this::chooseSkin);
-        customize = button(c, "Customize", false, () -> {
-            editing = !editing;
-            buildControls();
-        });
-        LinearLayout.LayoutParams spacer = new LinearLayout.LayoutParams(-1, -2);
-        spacer.setMargins(dp(c, 18), dp(c, 14), dp(c, 18), dp(c, 4));
-        body.addView(customize, spacer);
-        controls = column(c); body.addView(controls);
-        refresh();
-        dialog.setContentView(root);
-        dialog.setOnDismissListener(closed -> unregisterPicker());
-        androidx.core.view.WindowCompat.setDecorFitsSystemWindows(dialog.getWindow(), false);
-        dialog.getWindow().setStatusBarColor(SoundSettings.surface());
-        dialog.getWindow().setNavigationBarColor(SoundSettings.background());
-        dialog.show(); dialog.getWindow().setLayout(-1, -1); root.requestApplyInsets();
-    }
-
-    private static String[] presetNames() {
-        String[] names = new String[SeekStyle.PRESETS.length];
-        for (int i = 0; i < names.length; i++) names[i] = SeekStyle.PRESETS[i].name;
-        return names;
-    }
-
-    private void pickPreset(int at) {
-        SeekStyle.Style style = SeekStyle.PRESETS[at];
-        draft = style.copy(style.name);
-        refresh();
-    }
-
-    private void refresh() {
-        updatePreview();
-        int selected = -1;
+    /** The ready-made style in use, or -1 when the listener's own style or a skin is in use. */
+    public static int presetInUse() {
+        SeekStyle.Style current = SeekStyle.current();
+        if (current.skin != null) return -1;
         for (int i = 0; i < SeekStyle.PRESETS.length; i++) {
             SeekStyle.Style preset = SeekStyle.PRESETS[i];
-            if (draft.skin == null && preset.name.equals(draft.name) && java.util.Arrays.equals(preset.v, draft.v)) selected = i;
+            if (preset.name.equals(current.name) && java.util.Arrays.equals(preset.v, current.v)) return i;
         }
-        SoundSettings.fillChips(context, presets, PRESET_NAMES, selected, this::pickPreset, null);
-        savedChips.removeAllViews();
-        List<SeekStyle.Style> styles = saved();
-        if (!styles.isEmpty()) {
-            SoundSettings.group(context, savedChips, "Saved styles");
-            String[] names = new String[styles.size()];
-            int at = -1;
-            for (int i = 0; i < names.length; i++) {
-                SeekStyle.Style style = styles.get(i); names[i] = style.name;
-                if (style.name.equals(draft.name) && java.util.Arrays.equals(style.v, draft.v)) at = i;
-            }
-            SoundSettings.chips(context, savedChips, names, at, i -> { draft = styles.get(i).copy(names[i]); refresh(); }, i ->
-                    SoundSettings.confirm(context, "Delete saved style?", names[i], "Delete", () -> { styles.remove(i); persist(styles); refresh(); }));
+        return -1;
+    }
+
+    /** Makes ready-made style [index] the seek bar style. */
+    public static void applyPreset(Context c, int index) {
+        if (index < 0 || index >= SeekStyle.PRESETS.length) return;
+        SeekStyle.Style preset = SeekStyle.PRESETS[index];
+        SeekStyle.apply(c, preset.copy(preset.name));
+    }
+
+    /** A still drawing of ready-made style [index], or of the style in use when [index] is -1. */
+    public static View styleView(Context c, int index) { return styleView(c, index, EXAMPLE); }
+
+    /** Like {@link #styleView(Context, int)}, with the handle at [position] from 0 to 1. */
+    public static View styleView(Context c, int index, float position) {
+        SeekStyle.Style style = index < 0 || index >= SeekStyle.PRESETS.length ? SeekStyle.current() : SeekStyle.PRESETS[index];
+        Preview view = new Preview(c, style);
+        view.setPosition(position);
+        return view;
+    }
+
+    /** Moves the handle of a view made by {@link #styleView} to [position] from 0 to 1. */
+    public static void setPosition(View view, float position) {
+        if (view instanceof Preview) ((Preview) view).setPosition(position);
+    }
+
+    /** The name of the style in use. */
+    public static String styleName() { return SeekStyle.current().name; }
+
+    /** True when the style in use is an imported skin, which has no settings of its own. */
+    public static boolean skin() { return SeekStyle.current().skin != null; }
+
+    /** Setting [key] of the style in use. */
+    public static int value(int key) { return SeekStyle.current().v[key]; }
+
+    /**
+     * Changes setting [key] of the style in use to [value]. The result is the listener's own style
+     * (named Custom), and a skin gives way to the plain style it was drawn over.
+     */
+    public static void set(Context c, int key, int value) {
+        SeekStyle.Style current = SeekStyle.current();
+        if (current.skin == null && current.v[key] == value) return;
+        boolean named = current.skin != null || presetInUse() >= 0;
+        SeekStyle.Style next = current.copy(named ? "Custom" : current.name);
+        next.skin = null;
+        next.set(key, value);
+        SeekStyle.apply(c, next);
+    }
+
+    /** The stored seek bar style as text, so the Customize editor can put it back. */
+    public static String state(Context c) { return SeekStyle.prefs(c).getString("active", ""); }
+
+    /** Puts back a style returned by {@link #state}. */
+    public static void restore(Context c, String state) {
+        if (state == null || state.equals(state(c))) return;
+        SeekStyle.Style style = SeekStyle.DEFAULT;
+        try { if (!state.isEmpty()) style = SeekStyle.parse(new org.json.JSONObject(state)); } catch (Exception ignored) { }
+        SeekStyle.apply(c, style);
+        if (state.isEmpty()) SeekStyle.prefs(c).edit().remove("active").apply();
+    }
+
+    // ---- Styles saved by earlier versions --------------------------------------------------------
+
+    /** The number of styles the listener saved with the old seek bar studio. */
+    public static int savedCount(Context c) { return saved(c).size(); }
+
+    /** The name of saved style [index]. */
+    public static String savedName(Context c, int index) { return saved(c).get(index).name; }
+
+    /** The saved style in use, or -1. */
+    public static int savedInUse(Context c) {
+        SeekStyle.Style current = SeekStyle.current();
+        List<SeekStyle.Style> styles = saved(c);
+        for (int i = 0; i < styles.size(); i++) {
+            SeekStyle.Style style = styles.get(i);
+            boolean sameSkin = style.skin == null ? current.skin == null : current.skin != null && style.skin.encoded.equals(current.skin.encoded);
+            if (style.name.equals(current.name) && java.util.Arrays.equals(style.v, current.v) && sameSkin) return i;
         }
-        buildControls();
+        return -1;
     }
 
-    private void buildControls() {
-        Lang.setText(customize, editing ? "Hide customization" : "Customize");
-        controls.removeAllViews();
-        customize.setVisibility(draft.skin == null ? View.VISIBLE : View.GONE);
-        if (draft.skin != null) {
-            saveButton("Save imported style");
-            return;
-        }
-        if (!editing) return;
-        SoundSettings.group(context, controls, "Track");
-        choices("Shape", SeekStyle.MODES, SeekStyle.MODE);
-        slider("Thickness", SeekStyle.HEIGHT, 2, 22, " dp");
-        if (draft.v[SeekStyle.MODE] != SeekStyle.LINE) slider("Mark count", SeekStyle.DENSITY, 10, 64, "");
-        slider("Inactive opacity", SeekStyle.OPACITY, 15, 85, "%");
-        SoundSettings.switchRow(context, controls, -1, "End marker", "", draft.v[SeekStyle.END_DOT] != 0,
-                (button, on) -> change(SeekStyle.END_DOT, on ? 1 : 0));
-        SoundSettings.group(context, controls, "Handle");
-        choices("Shape", SeekStyle.HANDLES, SeekStyle.HANDLE);
-        if (draft.v[SeekStyle.HANDLE] != SeekStyle.NONE) slider("Handle size", SeekStyle.SIZE, 6, 24, " dp");
-        SoundSettings.group(context, controls, "Colors");
-        choices("Played color", SeekStyle.COLORS, SeekStyle.COLOR);
-        String[] ends = new String[SeekStyle.COLORS.length + 1];
-        ends[0] = "Solid";
-        System.arraycopy(SeekStyle.COLORS, 0, ends, 1, SeekStyle.COLORS.length);
-        choices("Gradient end color", ends, SeekStyle.END_COLOR);
-        saveButton("Save custom style");
+    /** Makes saved style [index] the seek bar style. */
+    public static void applySaved(Context c, int index) {
+        List<SeekStyle.Style> styles = saved(c);
+        if (index < 0 || index >= styles.size()) return;
+        SeekStyle.apply(c, styles.get(index));
     }
 
-    private void saveButton(String title) {
-        LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
-        params.setMargins(dp(context, 18), dp(context, 12), dp(context, 18), dp(context, 4));
-        controls.addView(button(context, title, false, this::saveName), params);
+    /** A still drawing of saved style [index]. */
+    public static View savedView(Context c, int index) {
+        List<SeekStyle.Style> styles = saved(c);
+        Preview view = new Preview(c, index >= 0 && index < styles.size() ? styles.get(index) : SeekStyle.current());
+        view.setPosition(EXAMPLE);
+        return view;
     }
 
-    private void browseSkins() {
-        try { context.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://skins.webamp.org/"))); }
-        catch (RuntimeException unavailable) { SoundSettings.toast(context, "Could not open the Skin Museum"); }
-    }
-
-    private void chooseSkin() {
-        if (picker != null || importing) return;
-        Context owner = context;
-        while (owner instanceof ContextWrapper && !(owner instanceof ComponentActivity)) owner = ((ContextWrapper) owner).getBaseContext();
+    private static List<SeekStyle.Style> saved(Context c) {
+        List<SeekStyle.Style> list = new ArrayList<>();
         try {
-            ComponentActivity activity = (ComponentActivity) owner;
-            picker = activity.getActivityResultRegistry().register("spotishit-seek-skin-" + System.nanoTime(),
-                    new ActivityResultContracts.OpenDocument(), this::receivedSkin);
-            picker.launch(new String[]{"*/*"});
+            JSONArray data = new JSONArray(SeekStyle.prefs(c).getString(SAVED, "[]"));
+            for (int i = 0; i < data.length() && i < 32; i++) list.add(SeekStyle.parse(data.getJSONObject(i)));
+        } catch (Exception ignored) { }
+        return list;
+    }
+
+    // ---- Winamp skins ----------------------------------------------------------------------------
+
+    /** Opens the Winamp Skin Museum in the browser, where Classic skins can be downloaded. */
+    public static void browseSkins(Context c) {
+        try {
+            Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse("https://skins.webamp.org/"));
+            if (!(c instanceof android.app.Activity)) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            c.startActivity(intent);
         } catch (RuntimeException unavailable) {
-            unregisterPicker();
-            SoundSettings.toast(context, "Could not open the file picker");
+            SoundSettings.toast(c, "Could not open the Skin Museum");
         }
     }
 
-    private void unregisterPicker() {
-        if (picker != null) { picker.unregister(); picker = null; }
-    }
-
-    private void receivedSkin(Uri uri) {
-        unregisterPicker();
-        if (uri == null || !dialog.isShowing()) return;
-        importing = true;
-        Lang.setText(importButton, "Reading skin…");
+    /**
+     * Reads the position bar of a Classic Winamp skin (a .wsz file) from [uri] on a background
+     * thread. [result] runs on the main thread with an action that applies it, or with an error.
+     */
+    public static void importSkin(Context c, Uri uri, SkinResult result) {
+        Context app = c.getApplicationContext();
         new Thread(() -> {
             SeekStyle.Style imported = null;
             String error = null;
-            try (InputStream input = context.getContentResolver().openInputStream(uri)) {
+            try (InputStream input = app.getContentResolver().openInputStream(uri)) {
                 SeekSkin skin = SeekSkin.importArchive(input);
-                imported = SeekStyle.DEFAULT.copy(skinName(uri));
+                imported = SeekStyle.DEFAULT.copy(skinName(app, uri));
                 imported.skin = skin;
-            } catch (java.io.IOException invalid) { error = invalid.getMessage(); }
-            catch (RuntimeException invalid) { error = "Could not read the skin"; }
-            final SeekStyle.Style result = imported;
-            final String feedback = error;
-            new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
-                if (!dialog.isShowing()) return;
-                importing = false;
-                Lang.setText(importButton, "Choose a Classic .wsz file");
-                if (result == null) { SoundSettings.toast(context, feedback == null ? "Could not read the skin" : feedback); return; }
-                draft = result;
-                refresh();
-            });
+            } catch (java.io.IOException invalid) {
+                error = invalid.getMessage();
+            } catch (RuntimeException invalid) {
+                error = "Could not read the skin";
+            }
+            final SeekStyle.Style style = imported;
+            final String failure = style == null ? (error == null ? "Could not read the skin" : error) : null;
+            new Handler(Looper.getMainLooper()).post(() ->
+                    result.done(style == null ? null : () -> SeekStyle.apply(app, style), failure));
         }, "Spotishit-seek-skin").start();
     }
 
-    private String skinName(Uri uri) {
-        try (Cursor cursor = context.getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+    private static String skinName(Context c, Uri uri) {
+        try (Cursor cursor = c.getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
             if (cursor != null && cursor.moveToFirst()) {
                 String name = cursor.getString(0).replaceFirst("(?i)\\.(wsz|zip)$", "").replaceAll("\\p{Cntrl}", "").trim();
                 if (!name.isEmpty()) return name;
@@ -284,99 +230,36 @@ public final class SeekStudio {
         return "Imported skin";
     }
 
-    private void choices(String title, String[] names, int key) {
-        TextView heading = label(context, title, 13, 1, SoundSettings.muted());
-        heading.setPadding(dp(context, 20), dp(context, 8), 0, dp(context, 4)); controls.addView(heading);
-        SoundSettings.chips(context, controls, names, draft.v[key], at -> {
-            change(key, at);
-            buildControls();
-        }, null);
-    }
-
-    private void slider(String title, int key, int min, int max, String suffix) {
-        SoundSettings.slider(context, controls, -1, title, max - min, draft.v[key] - min, value -> (value + min) + suffix,
-                (value, user) -> { if (user) change(key, value + min); }, null);
-    }
-
-    private void change(int key, int value) {
-        if (java.util.Arrays.asList(PRESET_NAMES).contains(draft.name)) {
-            draft = draft.copy("Custom");
-            SoundSettings.fillChips(context, presets, PRESET_NAMES, -1, this::pickPreset, null);
-        }
-        draft.set(key, value);
-        updatePreview();
-    }
-
-    private void updatePreview() { Lang.setText(name, draft.name); preview.style = draft; preview.invalidate(); }
-
-    private List<SeekStyle.Style> saved() {
-        List<SeekStyle.Style> list = new ArrayList<>();
-        try {
-            JSONArray data = new JSONArray(SeekStyle.prefs(context).getString(SAVED, "[]"));
-            for (int i = 0; i < data.length() && i < 32; i++) list.add(SeekStyle.parse(data.getJSONObject(i)));
-        } catch (Exception ignored) { }
-        return list;
-    }
-
-    private boolean persist(List<SeekStyle.Style> styles) {
-        JSONArray data = new JSONArray();
-        for (SeekStyle.Style style : styles) data.put(style.json());
-        return SeekStyle.prefs(context).edit().putString(SAVED, data.toString()).commit();
-    }
-
-    private void saveName() {
-        EditText input = new EditText(context);
-        input.setSingleLine(); input.setFilters(new InputFilter[]{new InputFilter.LengthFilter(32)});
-        input.setText(draft.name); input.setSelectAllOnFocus(true);
-        LinearLayout box = column(context); box.setPadding(dp(context, 20), 0, dp(context, 20), 0); box.addView(input);
-        AlertDialog prompt = Lang.positive(Lang.negative(Lang.title(new AlertDialog.Builder(context), draft.skin == null ? "Save custom style" : "Save imported style").setView(box), "Cancel", null), "Save", null).create();
-        prompt.show();
-        prompt.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
-            String value = input.getText().toString().trim();
-            if (value.isEmpty() || java.util.Arrays.asList(PRESET_NAMES).stream().anyMatch(n -> n.equalsIgnoreCase(value))) {
-                input.setError(Lang.view("Choose a different name")); return;
-            }
-            List<SeekStyle.Style> styles = saved();
-            SeekStyle.Style next = draft.copy(value);
-            int existing = -1;
-            for (int i = 0; i < styles.size(); i++) if (styles.get(i).name.equalsIgnoreCase(value)) existing = i;
-            if (existing >= 0) styles.set(existing, next);
-            else if (styles.size() < 32) styles.add(next);
-            else { input.setError(Lang.view("Delete a saved style first")); return; }
-            if (!persist(styles)) { input.setError(Lang.view("Could not save the style")); return; }
-            draft = next; refresh(); prompt.dismiss();
-        });
-    }
-
+    /** A still seek bar drawn in a given style, with its handle at a chosen position. */
     private static final class Preview extends SeekBar {
         final SeekStyle.Painter painter = new SeekStyle.Painter();
-        SeekStyle.Style style;
-        Runnable onChange = () -> { };
+        final SeekStyle.Style style;
 
-        Preview(Context c, SeekStyle.Style initial, boolean interactive) {
+        Preview(Context c, SeekStyle.Style initial) {
             super(c);
             style = initial;
-            setMax(100); setProgress(Math.round(EXAMPLE * 100));
-            setPadding(dp(c, 15), 0, dp(c, 15), 0);
+            setMax(1000);
+            int side = Math.round(15 * c.getResources().getDisplayMetrics().density);
+            setPadding(side, 0, side, 0);
             setBackground(null);
-            setFocusable(interactive); setEnabled(interactive);
-            Lang.describe(this, "Preview position");
-            if (!interactive) setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-            setOnSeekBarChangeListener(new OnSeekBarChangeListener() {
-                public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) { onChange.run(); invalidate(); }
-                public void onStartTrackingTouch(SeekBar bar) { }
-                public void onStopTrackingTouch(SeekBar bar) { }
-            });
+            setFocusable(false);
+            setEnabled(false);
+            setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        }
+
+        void setPosition(float position) {
+            int next = Math.round(Math.max(0f, Math.min(1f, position)) * 1000);
+            if (next != getProgress()) { setProgress(next); invalidate(); }
         }
 
         @Override protected synchronized void onDraw(Canvas canvas) {
             float width = getWidth() - getPaddingLeft() - getPaddingRight();
-            float dp = getResources().getDisplayMetrics().density, position = getProgress() / 100f;
+            float dp = getResources().getDisplayMetrics().density, position = getProgress() / 1000f;
             boolean rtl = getLayoutDirection() == LAYOUT_DIRECTION_RTL;
             int saved = canvas.save();
             canvas.translate(getPaddingLeft(), 0);
             painter.track(canvas, style, width, getHeight() / 2f, position, dp, rtl);
-            painter.thumb(canvas, style, width * (rtl ? 1 - position : position), getHeight() / 2f, dp, isPressed());
+            painter.thumb(canvas, style, width * (rtl ? 1 - position : position), getHeight() / 2f, dp, false);
             canvas.restoreToCount(saved);
         }
     }

@@ -36,10 +36,12 @@ import java.util.TreeSet
  * until the cache is below [LOW_WATER] of the limit, so eviction runs in batches rather than on
  * every write. Removing an intro also removes what is left of its tail. Keys for which
  * [isProtected] is true (the song playing now, the prepared next song and the next songs in the
- * queue) are never removed.
+ * queue) are never removed. Because a player can hold a key after the plan was made, each key
+ * is claimed again ([claim]) right before its spans are removed and released ([finish])
+ * afterwards; a key the claim refuses stays.
  *
- * The evictor is called by the cache while it holds its lock, so [valueOf] and [isProtected]
- * must not block.
+ * The evictor is called by the cache while it holds its lock, so [valueOf], [isProtected],
+ * [claim] and [finish] must not block.
  */
 @OptIn(UnstableApi::class)
 class SmartCacheEvictor(
@@ -49,6 +51,9 @@ class SmartCacheEvictor(
     private val introBytes: Long = PlaybackCache.INTRO_KEEP_BYTES,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     private val keepIntro: (String) -> Boolean = { false },
+    private val claim: (String) -> Boolean = { key -> !isProtected(key) },
+    private val finish: (String) -> Unit = {},
+    private val mirror: CacheMirror? = null,
 ) : CacheEvictor {
 
     private val spansByKey = HashMap<String, TreeSet<CacheSpan>>()
@@ -61,7 +66,9 @@ class SmartCacheEvictor(
 
     override fun requiresCacheSpanTouches(): Boolean = true
 
-    override fun onCacheInitialized() = Unit
+    override fun onCacheInitialized() {
+        mirror?.ready = true
+    }
 
     override fun onStartFile(cache: Cache, key: String, position: Long, length: Long) {
         if (length != C.LENGTH_UNSET.toLong()) evictIfNeeded(cache, length, key)
@@ -69,6 +76,7 @@ class SmartCacheEvictor(
 
     override fun onSpanAdded(cache: Cache, span: CacheSpan) {
         spansByKey.getOrPut(span.key) { TreeSet() }.add(span)
+        mirror?.onSpanAdded(cache, span.key, span.position, span.length)
         currentSize += span.length
         trackedBytes = currentSize
         evictIfNeeded(cache, 0L, span.key)
@@ -77,6 +85,7 @@ class SmartCacheEvictor(
     override fun onSpanRemoved(cache: Cache, span: CacheSpan) {
         val set = spansByKey[span.key]
         if (set != null && set.remove(span)) {
+            mirror?.onSpanRemoved(span.key, span.position, span.length)
             currentSize -= span.length
             if (set.isEmpty()) spansByKey.remove(span.key)
         }
@@ -119,11 +128,15 @@ class SmartCacheEvictor(
             if (currentSize <= target) break
             val spans = spansByKey[unit.key]?.toList() ?: continue
             val victims = if (unit.tail) spans.filter { it.position >= introBytes } else spans
-            if (victims.isEmpty()) continue
-            for (span in victims) {
-                val before = currentSize
-                runCatching { cache.removeSpan(span) }
-                freed += before - currentSize
+            if (victims.isEmpty() || !claim(unit.key)) continue
+            try {
+                for (span in victims) {
+                    val before = currentSize
+                    runCatching { cache.removeSpan(span) }
+                    freed += before - currentSize
+                }
+            } finally {
+                finish(unit.key)
             }
             if (unit.tail) trimmedTails++ else removedResources++
         }

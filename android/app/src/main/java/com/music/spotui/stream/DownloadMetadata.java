@@ -193,6 +193,18 @@ public final class DownloadMetadata {
     }
 
     static String command(Object song, File source, File cover, File output, String picture) throws Exception {
+        return command(song, source, cover, output, picture, null);
+    }
+
+    /**
+     * The FFmpeg arguments that copy [source] into [output] with the song's tags and cover.
+     * [release], when known, adds the track and disc position, the album artist and the release
+     * date (see {@link DownloadTrackInfo}); FFmpeg writes them as each container expects
+     * (TRCK/TPOS/TPE2/TDRC in MP3, trkn/disk/aART/day in M4A, TRACKNUMBER and the like in FLAC and
+     * Ogg).
+     */
+    static String command(Object song, File source, File cover, File output, String picture,
+            DownloadTrackInfo.Info release) throws Exception {
         String extension = MusicFolder.extension(output);
         boolean vorbis = ".ogg".equals(extension) || ".opus".equals(extension);
         List<String> args = new ArrayList<>();
@@ -212,6 +224,14 @@ public final class DownloadMetadata {
             tag(args, "comment", "https://open.spotify.com/track/" + id + " | Duration ms: " + DownloadReuse.text(song, "getDurationMs"));
         }
         tag(args, "TLEN", DownloadReuse.text(song, "getDurationMs"));
+        if (release != null) {
+            if (release.trackNumber != null) {
+                tag(args, "track", release.trackTotal != null ? release.trackNumber + "/" + release.trackTotal : String.valueOf(release.trackNumber));
+            }
+            if (release.discNumber != null) tag(args, "disc", String.valueOf(release.discNumber));
+            tag(args, "album_artist", release.albumArtist);
+            tag(args, "date", release.releaseDate);
+        }
         try { tag(args, "ITUNESADVISORY", Boolean.TRUE.equals(DownloadReuse.call(song, "getExplicit")) ? "1" : "2"); }
         catch (Exception ignored) { }
         if (picture != null) tag(args, "METADATA_BLOCK_PICTURE", picture);
@@ -278,7 +298,8 @@ public final class DownloadMetadata {
             if (missingCover) { Log.w("SpotishitTags", "cover unavailable; original audio retained for retry"); return kept(source); }
             output = File.createTempFile("spotishit-tags-", extension, context.getCacheDir());
             String block = artwork != null && (extension.equals(".ogg") || extension.equals(".opus")) ? picture(artwork) : null;
-            String command = command(song, source, artwork, output, block);
+            DownloadTrackInfo.Info release = DownloadTrackInfo.lookup(DownloadReuse.text(song, "getSpotifyTrackId"));
+            String command = command(song, source, artwork, output, block, release);
             Object tagged = NbStream.legacy("runFfmpeg", new Class[]{String.class}, command);
             if (tagged == null) {
                 output.delete();

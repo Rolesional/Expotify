@@ -27,10 +27,17 @@ data class SpotifyAlbum(
     val uri: String? = null,
     val popularity: Int? = null,
     val genres: List<String> = emptyList(),
+    /** How exact [releaseDate] is: "day", "month" or "year" (lower case), when the answer says. */
+    @SerialName("release_date_precision") val releaseDatePrecision: String? = null,
+    /** The record label, when the answer names it. */
+    val label: String? = null,
+    /** The album's copyright lines, in the order the answer gives them. */
+    val copyrights: List<SpotifyCopyright> = emptyList(),
 )
 
+/** One copyright line of an album: [type] is "C" for the work and "P" for the sound recording. */
 @Serializable
-data class SpotifySavedAlbum(
-    @SerialName("added_at") val addedAt: String? = null,
-    val album: SpotifyAlbum,
+data class SpotifyCopyright(
+    val text: String = "",
+    val type: String? = null,
 )

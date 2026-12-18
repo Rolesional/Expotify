@@ -25,6 +25,7 @@ data class SpotifyTrack(
     @SerialName("is_local") val isLocal: Boolean = false,
     @SerialName("preview_url") val previewUrl: String? = null,
     @SerialName("track_number") val trackNumber: Int? = null,
+    @SerialName("disc_number") val discNumber: Int? = null,
     val uri: String? = null,
     val popularity: Int? = null,
     @SerialName("external_ids") val externalIds: SpotifyExternalIds? = null,

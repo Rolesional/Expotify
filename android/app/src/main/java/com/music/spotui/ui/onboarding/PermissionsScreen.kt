@@ -45,6 +45,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -202,6 +203,7 @@ fun PermissionsScreen(navController: NavController) {
             // screen already offered both.
             context.getSharedPreferences("spotishit_music_folder", Context.MODE_PRIVATE)
                 .edit().putBoolean("asked_audio_access", true).apply()
+            OnboardingState.markNotificationsAsked(context)
             if (!unrestrictedBattery(context)) {
                 context.getSharedPreferences("spotishit_desk", Context.MODE_PRIVATE)
                     .edit().putBoolean("battery_never", true).apply()
@@ -230,41 +232,42 @@ fun PermissionsScreen(navController: NavController) {
 
     Box(Modifier.fillMaxSize()) {
         SignatureBackdrop(intensity = 0.75f)
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding()
-                .padding(horizontal = 22.dp)
-                .graphicsLayer { alpha = fade },
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            Spacer(Modifier.height(8.dp))
-            DiscoBall(size = 74.dp)
-            Text(
-                text = Lang.t("Almost there"),
-                color = Color.White,
-                fontFamily = AppTitle,
-                fontSize = 30.sp,
-                fontWeight = FontWeight.Black,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.riseIn(60),
-            )
-            Spacer(Modifier.height(6.dp))
-            Text(
-                text = Lang.t("Turn on what you like. Change it anytime."),
-                color = BrandMuted,
-                fontSize = 14.sp,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.riseIn(130),
-            )
-            Spacer(Modifier.height(24.dp))
+        // On short landscape screens the heading stays on the left and the switches on the right.
+        OnboardingFrame(
+            modifier = Modifier.graphicsLayer { alpha = fade },
+            horizontalPadding = 22.dp,
+            art = { side, height ->
+                Spacer(Modifier.height(if (side) 0.dp else 8.dp))
+                // Beside the content the ball shrinks on very short screens so the title and
+                // subtitle stay in view.
+                DiscoBall(size = if (side) (height * 0.22f).coerceIn(56.dp, 88.dp) else 74.dp)
+                Text(
+                    text = Lang.t("Almost there"),
+                    color = Color.White,
+                    fontFamily = AppTitle,
+                    fontSize = 30.sp,
+                    fontWeight = FontWeight.Black,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.riseIn(60),
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = Lang.t("Turn on what you like. Change it anytime."),
+                    color = BrandMuted,
+                    fontSize = 14.sp,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.riseIn(130),
+                )
+                Spacer(Modifier.height(if (side) 0.dp else 24.dp))
+            },
+        ) { side, _ ->
             Column(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
                     .verticalScroll(rememberScrollState()),
             ) {
+                if (side) Spacer(Modifier.height(16.dp))
                 GroupLabel(Lang.t("Recommended"), Modifier.riseIn(190))
                 if (needsNotificationAsk) {
                     ToggleRow(

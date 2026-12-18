@@ -36,6 +36,9 @@ data class OrpheonSetting(
     val perNetwork: Boolean = false,
 )
 
+/** The `welcome` of a manifest: a short message and the steps left to the listener. */
+data class OrpheonWelcome(val message: String, val steps: List<String>)
+
 /**
  * Parsed `manifest.json` of an Orpheon extension. The package format is documented in the
  * Orpheon project (`docs/extensions/API.md`); this model keeps the fields Spotishit uses.
@@ -53,6 +56,12 @@ data class OrpheonManifest(
     val homepage: String?,
     val icon: String?,
     val minAppVersion: String?,
+    /** What the extension does and what is left to set up, shown on its page after install. */
+    val welcome: OrpheonWelcome? = null,
+    /** Extensions (ids) this one takes the place of; its page offers to turn them off. */
+    val replaces: List<String> = emptyList(),
+    /** What changed in this version, in a few lines. */
+    val changelog: String = "",
 ) {
 
     /** True when the manifest declares [action]. */
@@ -129,7 +138,22 @@ data class OrpheonManifest(
                 homepage = json.optString("homepage").takeIf { it.isNotBlank() },
                 icon = json.optString("icon").takeIf { it.isNotBlank() },
                 minAppVersion = json.optString("minAppVersion").takeIf { it.isNotBlank() },
+                welcome = parseWelcome(json.optJSONObject("welcome")),
+                replaces = json.optJSONArray("replaces")?.let { list ->
+                    (0 until list.length()).mapNotNull { list.optString(it).trim().takeIf(ID_PATTERN::matches) }
+                }.orEmpty().filter { it != id }.distinct().take(10),
+                changelog = json.optString("changelog").trim().take(1000),
             )
+        }
+
+        /** Reads `welcome`: a message of up to 600 characters and up to 5 steps of 160. */
+        private fun parseWelcome(json: JSONObject?): OrpheonWelcome? {
+            if (json == null) return null
+            val message = json.optString("message").trim().take(600)
+            val steps = json.optJSONArray("steps")?.let { list ->
+                (0 until list.length()).mapNotNull { list.optString(it).trim().takeIf { s -> s.isNotEmpty() }?.take(160) }
+            }.orEmpty().take(5)
+            return if (message.isEmpty() && steps.isEmpty()) null else OrpheonWelcome(message, steps)
         }
 
         private fun parseActions(json: JSONObject): List<OrpheonAction> {

@@ -81,14 +81,12 @@ public final class PlaybackPlaylistUi {
         } catch (Throwable ignored) { return modifier; }
     }
     public static Object liked(Object modifier) {
-        if(com.music.spotui.desk.Desk.isActive())return modifier;
         if (!editing(CURRENT.get())) { return modifier; }
         try {
             return clipped(modifier, 164f);
         } catch (Throwable ignored) { return modifier; }
     }
     public static Object hero(Object modifier, Object palette) {
-        if(com.music.spotui.desk.Desk.isActive())return modifier;
         Scene scene = null;
         synchronized (SCENES) { WeakReference<Scene> reference = PALETTES.get(palette); if (reference != null) { scene = reference.get(); } }
         if (!editing(scene)) { return modifier; }

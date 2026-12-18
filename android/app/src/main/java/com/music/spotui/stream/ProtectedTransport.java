@@ -30,7 +30,7 @@ final class ProtectedTransport {
         AudioAttributes audioAttributes = exoPlayer.getAudioAttributes();
         exoPlayer.setAudioAttributes(audioAttributes, false);
         exoPlayer.setAudioSessionId(0);
-        exoPlayer.setAudioAttributes(audioAttributes, true);
+        exoPlayer.setAudioAttributes(audioAttributes, com.music.spotui.audio.PlayAlongside.focus(true));
     }
 
     static void seekLicensed(ExoPlayer exoPlayer, long j) {

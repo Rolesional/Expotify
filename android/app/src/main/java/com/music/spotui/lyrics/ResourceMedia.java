@@ -33,8 +33,13 @@ public final class ResourceMedia {
         Object policy=Class.forName("androidx.media3.exoplayer.DefaultLoadControl$Builder").getConstructor().newInstance();
         boolean lowEnd=isLowEnd();
         int targetBytes=video&&lowEnd?2097152:4194304;
+        // Local files keep 10 to 15 s of audio ahead of the playback position. An offloaded audio
+        // track lets the processor sleep only while its buffer (about 8 s, see SongPlayer) is full,
+        // which the previous 1 to 5 s window could not keep up. Low-end phones keep the smaller window.
+        int localMinMs=lowEnd?1000:10000;
+        int localMaxMs=lowEnd?5000:15000;
         if(video){call(policy,"setBufferDurationsMs",new Class<?>[]{int.class,int.class,int.class,int.class},1000,5000,250,500);call(policy,"setTargetBufferBytes",new Class<?>[]{int.class},targetBytes);call(policy,"setPrioritizeTimeOverSizeThresholds",new Class<?>[]{boolean.class},false);}
-        else{call(builder,"experimentalSetDynamicSchedulingEnabled",new Class<?>[]{boolean.class},true);call(policy,"setBufferDurationsMsForLocalPlayback",new Class<?>[]{int.class,int.class,int.class,int.class},1000,5000,250,500);call(policy,"setBufferDurationsMsForStreaming",new Class<?>[]{int.class,int.class,int.class,int.class},15000,50000,250,1500);call(policy,"setTargetBufferBytes",new Class<?>[]{int.class},targetBytes);}
+        else{call(builder,"experimentalSetDynamicSchedulingEnabled",new Class<?>[]{boolean.class},true);call(policy,"setBufferDurationsMsForLocalPlayback",new Class<?>[]{int.class,int.class,int.class,int.class},localMinMs,localMaxMs,250,500);call(policy,"setBufferDurationsMsForStreaming",new Class<?>[]{int.class,int.class,int.class,int.class},15000,50000,250,1500);call(policy,"setTargetBufferBytes",new Class<?>[]{int.class},targetBytes);}
         call(builder,"setLoadControl",new Class<?>[]{Class.forName("androidx.media3.exoplayer.LoadControl")},call(policy,"build"));
     }catch(Throwable error){Log.w("SpicyMemory","Media buffer policy unavailable",error);}}
     public static void bind(View view,Object player){try{com.music.spotui.stream.PlaybackVideo.bind(view,player);}catch(Throwable ignored){}Video previous=VIDEOS.remove(player);if(previous!=null)MAIN.removeCallbacks(previous);Video video=new Video(view,player);VIDEOS.put(player,video);MAIN.post(video);}

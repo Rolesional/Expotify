@@ -36,6 +36,10 @@ class BoundPluginSession internal constructor(
     val lyricsProvider: ILyricsProvider?,
     val connectPlugin: IConnectPlugin?,
     val settingsProvider: IPluginSettingsProvider?,
+    /** API 1.5 live radio directory, fetched only with the "radio" capability. */
+    val radioProvider: com.music.spotui.plugin.api.v1.IRadioProvider? = null,
+    /** API 1.6 music library, fetched only with the "library" capability. */
+    val libraryProvider: com.music.spotui.plugin.api.v1.IMusicLibraryProvider? = null,
 ) {
     /** Returns `true` when [capabilityFlag] is both approved and reported by the bound plugin. */
     fun hasEffectiveCapability(capabilityFlag: Int): Boolean =

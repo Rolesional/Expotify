@@ -68,9 +68,9 @@ import androidx.core.content.ContextCompat
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.DecodeHintType
-import com.google.zxing.MultiFormatReader
 import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.HybridBinarizer
+import com.google.zxing.qrcode.QRCodeReader
 import com.music.spotui.tvsync.TvPairingUri
 import com.music.spotui.ui.theme.AppPalette
 import com.music.spotui.ui.theme.ZiroBackground
@@ -247,14 +247,13 @@ private class CameraScannerHolder(
     private var previewSurface: Surface? = null
     private var lastDecodeMs = 0L
 
-    private val reader = MultiFormatReader().apply {
-        setHints(
-            mapOf(
-                DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
-                DecodeHintType.TRY_HARDER to true,
-            ),
-        )
-    }
+    // Only QR codes are read, so the QR reader is used directly; MultiFormatReader would also
+    // pull every other barcode decoder into the APK.
+    private val reader = QRCodeReader()
+    private val hints = mapOf(
+        DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
+        DecodeHintType.TRY_HARDER to true,
+    )
 
     @SuppressLint("MissingPermission")
     fun start(surfaceTexture: SurfaceTexture) {
@@ -300,7 +299,7 @@ private class CameraScannerHolder(
                         false,
                     )
                     val bitmap = BinaryBitmap(HybridBinarizer(source))
-                    val result = runCatching { reader.decodeWithState(bitmap) }.getOrNull()
+                    val result = runCatching { reader.decode(bitmap, hints) }.getOrNull()
                     reader.reset()
                     val parsed = TvPairingUri.parse(result?.text)
                     if (parsed != null && delivered.compareAndSet(false, true)) {

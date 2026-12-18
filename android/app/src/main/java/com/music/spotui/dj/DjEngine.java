@@ -51,6 +51,7 @@ final class DjEngine {
         String reasonForTalk = "";
         String caption = "";
         volatile int voiceState;
+        int voiceVersion = -1;
         File voice;
 
         Planned(DjPlanner.Pick pick, int segment, boolean segmentStart) {
@@ -78,6 +79,7 @@ final class DjEngine {
     private final ExecutorService net = Executors.newSingleThreadExecutor(r -> named(r, "SpotishitDJ-net"));
     private final ExecutorService ai = Executors.newSingleThreadExecutor(r -> named(r, "SpotishitDJ-ai"));
     private final ExecutorService voiceExec = Executors.newSingleThreadExecutor(r -> named(r, "SpotishitDJ-voice"));
+    private volatile int voiceVersion;
     private int skipStreak;
     private long listenStart;
     private Planned awaitingVoice;
@@ -150,6 +152,7 @@ final class DjEngine {
     void changed() {
         MAIN.post(() -> {
             DjMini.setLive(active);
+            DjWidgetBridge.engineChanged();
             List<Listener> copy;
             synchronized (listeners) {
                 copy = new ArrayList<Listener>(listeners);
@@ -1390,6 +1393,9 @@ final class DjEngine {
         if (!p.segmentStart) {
             return;
         }
+        if (p.voiceState >= 2) {
+            refreshPreparedVoice(p);
+        }
         if (p.voiceState == 2 && p.voice != null && p.voice.isFile() && talks()) {
             startTalk(p);
             return;
@@ -1437,7 +1443,10 @@ final class DjEngine {
     }
 
     private void voiceReady(Planned p) {
-        if (awaitingVoice != p || current != p) {
+        if (awaitingVoice != p || current != p || p.voiceState == 1) {
+            return;
+        }
+        if (refreshPreparedVoice(p)) {
             return;
         }
         awaitingVoice = null;
@@ -1449,6 +1458,28 @@ final class DjEngine {
             caption = DjLlm.stripDirections(p.line);
             changed();
         }
+    }
+
+    void voiceChanged() {
+        voiceVersion++;
+    }
+
+    private boolean refreshPreparedVoice(Planned p) {
+        if (p.voiceVersion < 0 || p.voiceVersion == voiceVersion || !talks()) {
+            return false;
+        }
+        p.voiceState = 1;
+        voiceExec.execute(() -> {
+            try {
+                renderVoice(p);
+                p.voiceState = p.voice != null ? 2 : 3;
+            } catch (Exception error) {
+                Log.w(TAG, "Could not refresh prepared DJ narration", error);
+                p.voiceState = 3;
+            }
+            MAIN.post(() -> voiceReady(p));
+        });
+        return true;
     }
 
     private String pivotLine() {
@@ -1600,11 +1631,7 @@ final class DjEngine {
                     p.line = line;
                     p.caption = DjLlm.stripDirections(line);
                     if (talks()) {
-                        File out = new File(store.file("voice"), "line_" + Math.abs(p.pick.track.sid.hashCode()) + "_" + (System.currentTimeMillis() % 100000) + ".wav");
-                        cleanVoice();
-                        if (DjVoice.render(context, settings, line, out)) {
-                            p.voice = out;
-                        }
+                        renderVoice(p);
                     }
                     p.voiceState = p.voice != null ? 2 : 3;
                 } catch (Throwable error) {
@@ -1616,6 +1643,17 @@ final class DjEngine {
             }
             changed();
         });
+    }
+
+    private void renderVoice(Planned p) {
+        p.voiceVersion = voiceVersion;
+        p.voice = null;
+        File out = new File(store.file("voice"), "line_" + Math.abs(p.pick.track.sid.hashCode())
+                + "_" + (System.currentTimeMillis() % 100000) + ".wav");
+        cleanVoice();
+        if (DjVoice.render(context, settings, p.line, out)) {
+            p.voice = out;
+        }
     }
 
     private void cleanVoice() {

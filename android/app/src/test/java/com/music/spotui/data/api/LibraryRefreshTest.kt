@@ -45,12 +45,32 @@ class LibraryRefreshTest {
     }
 
     @Test
+    fun invalidationReleasesTheSharedResult() = runBlocking {
+        val refresh = LibraryRefresh<Int>()
+        assertEquals(1, refresh.load("a", false, {}) { 1 })
+        assertTrue(refresh.holdsResultForTest())
+        // A sign-out does not keep the previous account's library in memory until the next refresh.
+        refresh.invalidate()
+        assertFalse(refresh.holdsResultForTest())
+    }
+
+    @Test
     fun invalidationDiscardsAnInFlightResponse() = runBlocking {
         val refresh = LibraryRefresh<Int>()
         assertNull(refresh.load("a", false, { error("Invalidated response was saved") }) {
             refresh.invalidate()
             1
         })
+    }
+
+    @Test
+    fun invalidationDuringTheSaveKeepsNothing() = runBlocking {
+        // Review L3: an account change while the result is being saved neither returns the
+        // result nor keeps it for sharing.
+        val refresh = LibraryRefresh<Int>()
+        assertNull(refresh.load("a", false, { refresh.invalidate() }) { 1 })
+        assertFalse(refresh.holdsResultForTest())
+        assertEquals(2, refresh.load("a", false, {}) { 2 })
     }
 
     @Test

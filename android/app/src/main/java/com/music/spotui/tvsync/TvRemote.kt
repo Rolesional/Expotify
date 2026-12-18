@@ -127,7 +127,9 @@ object TvRemote {
                     if (songs.isNotEmpty() && c != null) {
                         val index = command.optInt("index", 0).coerceIn(0, songs.lastIndex)
                         val position = command.optLong("positionMs", 0L)
-                        if (position > 0L) SongPlayer.setRestorePoint(songs[index].url, position)
+                        // The handoff names its start position, the beginning included, so an
+                        // earlier position for the same song is not reused.
+                        SongPlayer.handOverStart(songs[index].url, position)
                         c.playQueue(songs, index, command.optString("context"))
                         c.openNowPlaying()
                     }

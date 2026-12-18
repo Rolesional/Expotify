@@ -16,7 +16,7 @@ import android.media.AudioManager;
 import androidx.media3.common.AudioAttributes;
 import androidx.media3.exoplayer.DecoderCounters;
 import androidx.media3.exoplayer.ExoPlayer;
-import com.music.spotui.desk.DeskVolume;
+import com.music.spotui.audio.PlayerVolume;
 
 final class ProtectedAudioOutput {
     static boolean outputConfirmed(boolean z, long j, long j2, int i, int i2) {
@@ -31,10 +31,10 @@ final class ProtectedAudioOutput {
         if (audioAttributes == null) {
             audioAttributes = new AudioAttributes.Builder().setUsage(1).setContentType(2).build();
         }
-        exoPlayer.setAudioAttributes(audioAttributes, true);
+        exoPlayer.setAudioAttributes(audioAttributes, com.music.spotui.audio.PlayAlongside.focus(true));
         exoPlayer.setHandleAudioBecomingNoisy(true);
         exoPlayer.setWakeMode(1);
-        DeskVolume.exo(exoPlayer, 1.0f);
+        PlayerVolume.exo(exoPlayer, 1.0f);
     }
 
     static int rendered(ExoPlayer exoPlayer) {

@@ -21,7 +21,6 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
-import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -178,7 +177,7 @@ class LockGlowActivity : ComponentActivity() {
     }
 
     private fun toast(message: String) {
-        Toast.makeText(applicationContext, message, Toast.LENGTH_LONG).show()
+        com.music.spotui.update.AppNotice.show(this, message, durationMs = com.music.spotui.update.AppNotice.LONG_MS)
     }
 
     companion object {

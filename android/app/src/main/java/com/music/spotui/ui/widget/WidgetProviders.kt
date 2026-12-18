@@ -17,14 +17,16 @@ import android.content.Context
 import android.os.Bundle
 
 /**
- * The compact player widget: one row with artwork, title, artist, previous, play or pause, next
- * and the app icon. The launcher calls [onUpdate] when the widget is placed, after a reboot and when
- * the app or the device refreshes it; the widget is never refreshed on a timer.
+ * Shared behaviour of the three widget providers. The launcher calls [onUpdate] when a widget is
+ * placed, after a reboot and when the app is updated, and [onAppWidgetOptionsChanged] after the
+ * user resizes one; both redraw with the layout that fits the new size.
  */
-class CompactWidget : AppWidgetProvider() {
+abstract class SpotishitWidgetProvider : AppWidgetProvider() {
     override fun onUpdate(context: Context, manager: AppWidgetManager, widgetIds: IntArray) {
-        widgetIds.forEach { SpotishitWidgets.render(context, manager, it, large = false) }
-        SpotishitWidgets.loadCurrentArtwork(context)
+        // The broadcast is kept open until the widgets are drawn, so the process is not
+        // stopped halfway, for example right after a reboot.
+        val pending = goAsync()
+        SpotishitWidgets.refresh(context) { runCatching { pending.finish() } }
     }
 
     override fun onAppWidgetOptionsChanged(
@@ -33,29 +35,26 @@ class CompactWidget : AppWidgetProvider() {
         widgetId: Int,
         newOptions: Bundle,
     ) {
-        SpotishitWidgets.render(context, manager, widgetId, large = false)
+        SpotishitWidgets.render(context, widgetId)
+    }
+
+    override fun onDeleted(context: Context, widgetIds: IntArray) {
+        SpotishitWidgets.removed(context, widgetIds)
     }
 }
 
 /**
- * The player widget with library shortcuts: the compact player above a grid of tiles that starts
- * with Liked Songs, followed by pinned and recently opened Library items. The grid shows one row,
- * or two when the widget is tall enough.
+ * The player widget. One row high it shows the artwork, title and the playback buttons; two rows
+ * high it adds the progress bar, shuffle, repeat and the DJ; taller it lists what plays next, or
+ * places to jump back into while nothing plays. Narrow and tall, it shows the cover.
  */
-class LibraryWidget : AppWidgetProvider() {
-    override fun onUpdate(context: Context, manager: AppWidgetManager, widgetIds: IntArray) {
-        widgetIds.forEach { SpotishitWidgets.render(context, manager, it, large = true) }
-        SpotishitWidgets.loadCurrentArtwork(context)
-        SpotishitWidgets.loadShortcutArt(context)
-    }
+class CompactWidget : SpotishitWidgetProvider()
 
-    override fun onAppWidgetOptionsChanged(
-        context: Context,
-        manager: AppWidgetManager,
-        widgetId: Int,
-        newOptions: Bundle,
-    ) {
-        SpotishitWidgets.render(context, manager, widgetId, large = true)
-        SpotishitWidgets.loadShortcutArt(context)
-    }
-}
+/**
+ * The For you widget: a greeting with the DJ, the current track, places to jump back into, songs
+ * picked for the time of day, the account's Made For You mixes and the Library, as its size allows.
+ */
+class LibraryWidget : SpotishitWidgetProvider()
+
+/** The cover widget: the current track's artwork across the whole widget, with the controls on it. */
+class CoverWidget : SpotishitWidgetProvider()

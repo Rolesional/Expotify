@@ -12,92 +12,57 @@
 package com.music.spotui.ui.widget
 
 import android.app.Activity
-import android.content.ComponentName
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
-import android.util.Log
-import androidx.core.content.ContextCompat
-import androidx.media3.common.Player
-import androidx.media3.session.MediaController
-import androidx.media3.session.SessionCommand
-import androidx.media3.session.SessionToken
-import com.music.spotui.ui.notification.PlaybackService
+import android.view.WindowManager
 
 /**
- * Carries out the widget's play, previous and next taps, then finishes without showing anything.
+ * Carries out a widget tap while PlaybackService is not running, then finishes without showing
+ * anything.
  *
  * It is an activity rather than a broadcast receiver because Android does not deliver widget
- * broadcasts to a force-stopped app, while a widget tap that starts an activity still works. The
- * activity connects to the media session of [PlaybackService] (starting the service when it is not
- * running), sends the command and disconnects, so the buttons also work after a force-stop or a
- * reboot, when the last session is restored from storage.
+ * broadcasts to a force-stopped app, and because a service may only be started in the foreground
+ * from a visible component on recent Android versions. The activity connects to the media session
+ * of PlaybackService (which starts the service and restores the last session), sends the command
+ * from the tap and finishes once playback has started. Its window is transparent and does not take
+ * touches, so the home screen stays usable meanwhile.
  */
 class WidgetControl : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val action = intent?.action
-        val app = applicationContext
-        val handler = Handler(Looper.getMainLooper())
-        val connecting = MediaController.Builder(
-            app,
-            SessionToken(app, ComponentName(app, PlaybackService::class.java)),
-        ).buildAsync()
-        var released = false
-
-        fun release() {
-            if (released) return
-            released = true
-            handler.removeCallbacksAndMessages(null)
-            MediaController.releaseFuture(connecting)
+        window?.addFlags(WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE)
+        val args = intent?.extras?.takeIf { it.containsKey(WidgetCommands.EXTRA_ACTION) } ?: legacyArgs()
+        if (args == null) {
             finish()
+            return
         }
+        // The activity stays (invisible and untouchable) until playback has started, because a
+        // foreground service may only be started while a component of the app is visible.
+        WidgetCommands.viaSession(applicationContext, args, done = { finishQuietly() })
+    }
 
-        connecting.addListener({
-            try {
-                val controller = connecting.get()
-                when (action) {
-                    ACTION_PLAY_PAUSE -> {
-                        // Playback of a restored session starts asynchronously. The connection stays
-                        // open until the player reports playing, or until the bound below, so the
-                        // service is not stopped while it is still starting.
-                        controller.addListener(object : Player.Listener {
-                            override fun onIsPlayingChanged(isPlaying: Boolean) {
-                                if (isPlaying) release()
-                            }
-                        })
-                        controller.sendCustomCommand(
-                            SessionCommand(SpotishitWidgets.TOGGLE_COMMAND, Bundle.EMPTY),
-                            Bundle.EMPTY,
-                        )
-                        handler.postDelayed({ release() }, MAX_START_WAIT_MS)
-                        return@addListener
-                    }
-                    ACTION_PREVIOUS -> controller.seekToPreviousMediaItem()
-                    ACTION_NEXT -> controller.seekToNextMediaItem()
-                }
-            } catch (error: Exception) {
-                Log.w(TAG, "The widget control could not reach playback", error)
-            }
-            // The connection stays open briefly so the command is delivered before it is released.
-            handler.postDelayed({ release() }, RELEASE_DELAY_MS)
-        }, ContextCompat.getMainExecutor(app))
+    /** The command of a tap on a widget drawn by an earlier version, from the intent action. */
+    private fun legacyArgs(): Bundle? = when (intent?.action) {
+        ACTION_PLAY_PAUSE -> WidgetCommands.args(WidgetCommands.TOGGLE)
+        ACTION_PREVIOUS -> WidgetCommands.args(WidgetCommands.PREVIOUS)
+        ACTION_NEXT -> WidgetCommands.args(WidgetCommands.NEXT)
+        else -> null
+    }
+
+    private fun finishQuietly() {
+        if (isFinishing) return
+        finish()
+        @Suppress("DEPRECATION")
+        overridePendingTransition(0, 0)
     }
 
     companion object {
-        /** Action of the play or pause button. */
+        /** Action of the play or pause button in widgets drawn by earlier versions. */
         const val ACTION_PLAY_PAUSE = "com.music.spotui.widget.PLAY_PAUSE"
 
-        /** Action of the previous button. */
+        /** Action of the previous button in widgets drawn by earlier versions. */
         const val ACTION_PREVIOUS = "com.music.spotui.widget.PREVIOUS"
 
-        /** Action of the next button. */
+        /** Action of the next button in widgets drawn by earlier versions. */
         const val ACTION_NEXT = "com.music.spotui.widget.NEXT"
-
-        private const val TAG = "WidgetControl"
-        private const val RELEASE_DELAY_MS = 1000L
-
-        /** Longest time a play tap keeps the connection open while a restored session starts. */
-        private const val MAX_START_WAIT_MS = 30000L
     }
 }

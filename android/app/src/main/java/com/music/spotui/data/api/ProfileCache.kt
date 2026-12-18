@@ -19,11 +19,11 @@ import com.metrolist.spotify.Spotify
 import com.metrolist.spotify.models.SpotifyUser
 import com.music.spotui.data.entity.AccountModel
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import java.util.Locale
-import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Display name and avatar of the signed-in Spotify account, shown in the Home
@@ -45,50 +45,99 @@ object ProfileCache {
     var imageUrl by mutableStateOf<String?>(null)
         private set
 
-    /** True while the displayed values come from the saved copy and not from a live profile request. */
+    /**
+     * True while the displayed values come from the saved copy and not from a live profile
+     * request. Like [name] and [imageUrl], it changes only under the account data lock
+     * ([Api.HomeCache.underAccountLock]), so a change for the previous account cannot interleave
+     * with an account change.
+     */
     @Volatile
     private var restoredFromSnapshot = false
 
-    private val fetching = AtomicBoolean(false)
+    private val fetchLock = Any()
+
+    /** The account data generation the running profile request started under, or [NO_FETCH]. */
+    private var fetchingFor = NO_FETCH
+    private const val NO_FETCH = -1L
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     /**
      * Makes sure the header has a profile. A live request runs when no name is
      * known yet or when the displayed values are only the restored copy, and no
-     * other request is already running.
+     * other request for the same session is already running. The answer is shown
+     * and saved only while the account that started the request is still signed in.
+     * Returns the background job, which callers may ignore.
      */
-    fun ensure(context: Context) {
-        hydrate()
-        if ((name == null || restoredFromSnapshot) && fetching.compareAndSet(false, true)) {
-            scope.launch {
-                try {
-                    if (SpotifyTokenProvider.ensureToken(context)) {
-                        Spotify.me().onSuccess { user ->
-                            val account = user.toAccountModel()
-                            name = account.name
-                            imageUrl = account.imageUrl
-                            restoredFromSnapshot = false
-                            Api.HomeCache.saveAccount(context, account)
-                        }
+    fun ensure(context: Context): Job {
+        val app = context.applicationContext
+        // The account key reads stored values (and, the first time, the language table), so it
+        // is read on a background thread rather than on the caller's, which is often the main one.
+        return scope.launch {
+            hydrate()
+            if (name != null && !restoredFromSnapshot) return@launch
+            // The key is read (and the in-memory data checked against it) before the generation,
+            // so the generation already counts a drop caused by a language change.
+            val accountKey = Api.HomeCache.scopedAccountKey(app)
+            val generation = Api.HomeCache.generation()
+            synchronized(fetchLock) {
+                if (fetchingFor == generation) return@launch
+                fetchingFor = generation
+            }
+            fetch(app, accountKey, generation)
+        }
+    }
+
+    /** Reads the profile and shows and saves it only for the account and generation given. */
+    private suspend fun fetch(context: Context, accountKey: String, generation: Long) {
+        try {
+            if (SpotifyTokenProvider.ensureToken(context)) {
+                profileSource().onSuccess { user ->
+                    val account = user.toAccountModel()
+                    Api.HomeCache.saveAccount(context, accountKey, generation, account) {
+                        name = account.name
+                        imageUrl = account.imageUrl
+                        restoredFromSnapshot = false
                     }
-                } finally {
-                    fetching.set(false)
                 }
+            }
+        } finally {
+            synchronized(fetchLock) {
+                if (fetchingFor == generation) fetchingFor = NO_FETCH
             }
         }
     }
 
     /**
-     * Copies the saved account record into the displayed values. Nothing changes
-     * when no record exists or when both saved fields are blank.
+     * Forgets the displayed profile. Called only by [Api.HomeCache.retireAccount], with the
+     * account data lock held, whenever the account data is retired (sign-in, sign-out, account
+     * switch, language change), so the header never shows the previous account.
+     */
+    internal fun resetLocked() {
+        name = null
+        imageUrl = null
+        restoredFromSnapshot = false
+    }
+
+    /**
+     * Copies the saved account record into the displayed values. Nothing changes when a
+     * profile is already shown, when no record exists, or when both saved fields are blank.
+     * The record is read and copied under the account data lock, so a copy cannot land after
+     * the account data was retired.
      */
     fun hydrate() {
-        val account = Api.HomeCache.account ?: return
-        if (account.name.isBlank() && account.imageUrl.isBlank()) return
-        name = account.name
-        imageUrl = account.imageUrl
-        restoredFromSnapshot = true
+        Api.HomeCache.underAccountLock {
+            if (name != null) return@underAccountLock
+            val account = Api.HomeCache.account ?: return@underAccountLock
+            if (account.name.isBlank() && account.imageUrl.isBlank()) return@underAccountLock
+            name = account.name
+            imageUrl = account.imageUrl
+            restoredFromSnapshot = true
+        }
     }
+
+    /** The request that reads the signed-in profile; tests replace it. */
+    @Volatile
+    internal var profileSource: suspend () -> Result<SpotifyUser> = { Spotify.me() }
 
     /**
      * Maps a profile response to the saved account record. The name falls back

@@ -115,6 +115,19 @@ internal object PlaybackRecoveryPolicy {
     }
 
     /**
+     * Returns true when a plugin host error says that the source receives too many requests: a
+     * pinned source that refused for that reason, or a request where every source asked refused
+     * for it. The song may play a moment later, so such a failure does not move the queue on.
+     */
+    fun isRateLimitPluginError(error: PluginHostError): Boolean = when (error) {
+        is PluginHostError.PluginReported -> error.pluginError.code == PluginContract.ErrorCode.ERROR_RATE_LIMITED
+        is PluginHostError.PinnedUnavailable -> error.causeError?.let(::isRateLimitPluginError) == true
+        is PluginHostError.AllProvidersFailed ->
+            error.attempts.isNotEmpty() && error.attempts.all { isRateLimitPluginError(it.error) }
+        else -> false
+    }
+
+    /**
      * Whether a failed playback request may advance to the next queue track.
      *
      * Network outages, poor/limited connections, and timeouts must never skip tracks; skipping is

@@ -174,6 +174,9 @@ public final class DirectSave {
             } catch (Throwable ignored) {
                 // Cover prefetch is optional.
             }
+            if (!PlaybackDownloadAuth.awaitSession(context, epoch)) {
+                throw new IOException(epochCurrent(epoch) ? "Spotify session unavailable; open Spotishit again" : "Cancelled");
+            }
             wav = decrypt(context, track, trackId, durationMs, epoch, workspace, started);
             File target = new File(workspace, trackId + "-" + System.nanoTime() + ".m4a");
             File encoded = encode(wav, target, durationMs);

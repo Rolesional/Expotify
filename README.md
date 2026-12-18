@@ -89,6 +89,9 @@ GitHub does not host release builds. To use your own build, see
   queue, sleep timer with fade-out, and auto-skip for songs you always skip.
 - **Track checks.** Spotishit compares each stream with the catalog length of the song and skips
   wrong recordings.
+- **Lossless check.** A FLAC stream is analysed while it plays, and Now Playing labels it
+  "Lossless verified", "Hi-Res verified", "Lossy source", "Upsampled", "16-bit audio" or "Not
+  confirmed" ("Checking" until the result is known).
 
 ### Sound
 - 10-band equalizer with a draggable curve and presets, saved per output device (headphones, speaker, car).
@@ -137,9 +140,17 @@ devices. Spotishit hosts three kinds:
 | **Orpheon extensions** | JavaScript extensions in the Orpheon format, installed from a GitHub, GitLab or Codeberg address or a `.zip` file and run in an embedded engine. |
 
 Every extension appears in **Settings → Extensions**. The user decides the order in which extensions
-are asked for each quality tier and network, and can pin an extension to a single song. A
-failing or slow extension never blocks the player: the next one in the order is asked in parallel
-after a short delay.
+are asked for each quality tier and network (any number of them), and can pin an extension to a
+single song. A failing or slow extension never blocks the player: the next one in the order is
+asked in parallel after a short delay, and at Lossless the lossless extensions are asked together
+and share the background caching, so no single one receives every request.
+
+The extension store's **Top charts** order extensions by how many Spotishit installations listed
+them as installed in the last 30 days. To be counted, the app sends the ids of its installed
+extensions, a random installation id made on the device and the app version to
+`obeliskbots.us/spotishit/api/extensions/inventory`, at most once a day or a minute after the list
+changes. No account, song or device details are sent. **Count my extensions in Top charts** in the
+store's settings turns the report off; the charts are still shown.
 
 Spotishit does not bundle any content extension in its source. Extensions are separate software,
 developed and distributed by their authors under their own licences and terms.
@@ -211,6 +222,27 @@ Uninstall the official release before you install your own build, or the other w
 | `-Pspotishit.bundleDjVoice=true` | Bundles the on-device KittenTTS 2 Pico DJ voice into the `mobile` flavor. The voice files are not part of this repository; see [`android/README.md`](android/README.md). |
 
 More build notes, including targeted test runs, are in [`android/README.md`](android/README.md).
+
+## Credits and inspiration
+
+Many of Spotishit's newer features started as ideas from two other open-source music players.
+People love the experience they offer, so if you like these features, try the projects they
+came from:
+
+- **[BitChord](https://github.com/kushagrasinghx/BitChord)** by Kushagra Singh and contributors
+  (GPL-3.0), a YouTube Music client. The Studio lyrics view adapts BitChord's synced-lyrics panel
+  (word growth, sweep and glow drawing, pause dots, duet lanes and the lyric clock), and Replay
+  (listening statistics, the charts page, story cards, the year story and share posters) is a
+  port of BitChord's Replay. The LyricsPlus, BetterLyrics and KuGou lyrics sources follow
+  BitChord's providers. BitChord is also the reference for Last.fm and ListenBrainz
+  scrobbling, Automix, stats for nerds and casting.
+- **[Revera](https://github.com/caruno-git/Revera)** by caruno-git and contributors (GPL-3.0).
+  Spotishit's podcasts (show pages, episodes and episode audio) and complete artist
+  discographies adapt Revera's catalog requests and show page layout, and lyrics translation
+  adapts its whole-song translation request. Revera is also the reference for queue tools.
+
+Code adapted from either project keeps its original credit; the details are in
+[NOTICE.md](NOTICE.md) and [`licenses/UPSTREAM.txt`](licenses/UPSTREAM.txt).
 
 ## Contributing
 

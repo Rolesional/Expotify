@@ -9,17 +9,20 @@
   the project root. Spotishit is not affiliated with, endorsed by, or
   sponsored by any music streaming service.
 -->
+<!-- Player widget. It is redrawn when playback changes, never on a timer, and fits any size from two cells by one upward. -->
 <appwidget-provider
     xmlns:android="http://schemas.android.com/apk/res/android"
     android:description="@string/widget_compact_description"
     android:previewImage="@drawable/widget_preview_compact"
-    android:initialLayout="@layout/widget_compact"
+    android:initialLayout="@layout/widget_player_strip"
     android:minWidth="250dp"
-    android:minHeight="58dp"
-    android:minResizeWidth="180dp"
-    android:minResizeHeight="48dp"
+    android:minHeight="40dp"
+    android:minResizeWidth="110dp"
+    android:minResizeHeight="40dp"
     android:targetCellWidth="4"
     android:targetCellHeight="1"
     android:resizeMode="horizontal|vertical"
+    android:configure="com.music.spotui.ui.widget.WidgetConfigureActivity"
+    android:widgetFeatures="reconfigurable|configuration_optional"
     android:widgetCategory="home_screen"
     android:updatePeriodMillis="0" />

@@ -78,6 +78,11 @@ data class CatalogEntry(
     val hostAccounts: List<String> = emptyList(),
     val category: String? = null,
     val origin: String? = null,
+    /**
+     * Whether the extension returns lossless audio (FLAC, ALAC or WAV), from the entry's
+     * `lossless` key or a `lossless` feature token. Null when the catalog does not say.
+     */
+    val lossless: Boolean? = null,
 ) {
     val isAvailable: Boolean get() = bundleUrl.isNotBlank()
 }
@@ -261,6 +266,11 @@ object ExtensionCatalogClient {
                 origin = obj.optString("origin").trim()
                     .ifEmpty { obj.optString("credit").trim() }
                     .takeIf { it.isNotEmpty() },
+                lossless = when {
+                    obj.has("lossless") && !obj.isNull("lossless") -> obj.optBoolean("lossless")
+                    readStringList(obj.optJSONArray("features")).any { it.equals("lossless", ignoreCase = true) } -> true
+                    else -> null
+                },
             )
         }
         return CatalogIndex(

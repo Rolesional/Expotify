@@ -265,6 +265,8 @@ final class LyricsRemote {
             synchronized (FRAMES) { FRAMES.put(id, this); }
             setChildSurfacePackage(surface);
             if (getWidth() > 0 && getHeight() > 0) send(LyricsHost.RESIZE, getWidth(), getHeight(), null);
+            // A pause requested before the remote page existed is sent now that it has an id.
+            if (!activeState || sheetHidden) applyShown();
         }
 
         private void fail() {
@@ -283,9 +285,30 @@ final class LyricsRemote {
 
         void eval(String script) { if (id > 0) send(LyricsHost.EVAL, 0, 0, script); }
 
+        /** Whether the lyrics view that owns this surface is active. */
+        boolean activeState = true;
+        /** Whether an in-window sheet of the app currently hides this surface. */
+        boolean sheetHidden;
+
         void active(boolean value) {
-            setVisibility(value ? VISIBLE : INVISIBLE);
-            if (id > 0) send(LyricsHost.ACTIVE, value ? 1 : 0, 0, null);
+            activeState = value;
+            applyShown();
+        }
+
+        /**
+         * Hides this surface while an in-window sheet is open ({@code value} true). The surface is
+         * placed above the app's window, so it would otherwise be drawn over the sheet and its scrim.
+         * The page is paused but kept, so the lyrics show again at once when the sheet closes.
+         */
+        void hideForSheet(boolean value) {
+            sheetHidden = value;
+            applyShown();
+        }
+
+        private void applyShown() {
+            boolean shown = activeState && !sheetHidden;
+            setVisibility(shown ? VISIBLE : INVISIBLE);
+            if (id > 0) send(LyricsHost.ACTIVE, shown ? 1 : 0, 0, null);
         }
 
         void close() {

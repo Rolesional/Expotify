@@ -80,6 +80,20 @@ public final class SpeedCard {
         return scope;
     }
 
+    static String status(int scope, int saved, String contextName, boolean podcast) {
+        return status(scope, saved, contextName, podcast, false);
+    }
+
+    /** The status line; [book] is true for a free audiobook, which keeps one speed per book. */
+    static String status(int scope, int saved, String contextName, boolean podcast, boolean book) {
+        if (podcast) {
+            String what = book ? "this book" : "this episode";
+            if (scope == 2) return saved == 2 ? "Remembered for " + what : "Changes are remembered for " + what;
+            return book ? "Applies to all podcasts and books" : "Applies to all podcasts";
+        }
+        return status(scope, saved, contextName);
+    }
+
     static String status(int scope, int saved, String contextName) {
         String where = scope == 2 ? "this song" : scope == 1 ? contextName : "all music";
         if (saved == scope && scope > 0) return "Remembered for " + where;
@@ -92,10 +106,16 @@ public final class SpeedCard {
         private final TextView big, info, forget;
         private final SeekBar bar;
         private final TextView minus, plus;
-        private final LinearLayout scopes, link;
+        private final LinearLayout scopes;
+        /** The chips under the speed bar; they wrap to a second line on narrow screens. */
+        private final FlowRow link;
         private final Runnable poll = this::poll;
         private String track, context, contextName = "this playlist";
         private int scope;
+        /** True while a podcast episode is on screen: its speed is kept apart from music. */
+        private boolean podcast;
+        /** True while a free audiobook is on screen; it follows the podcast rules, per book. */
+        private boolean book;
         /** The mode picked by hand for the song on screen, or -1 to follow what is saved. */
         private int picked = -1;
         private float speed = 1f, pitch = 1f;
@@ -123,7 +143,9 @@ public final class SpeedCard {
             LinearLayout.LayoutParams ip = new LinearLayout.LayoutParams(-1, -2); ip.topMargin = dp(c, 4); titles.addView(info, ip);
             head.addView(titles, new LinearLayout.LayoutParams(0, -2, 1));
             big = PlaybackSettingsUi.text(c, "1.00×", 26, 2, WHITE);
-            head.addView(big);
+            // A gap keeps the speed apart from the status line, which wraps beside it.
+            LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(-2, -2); bp.leftMargin = dp(c, 12);
+            head.addView(big, bp);
             addView(head);
 
             LinearLayout row = new LinearLayout(c); row.setGravity(Gravity.CENTER_VERTICAL);
@@ -137,8 +159,11 @@ public final class SpeedCard {
             row.addView(plus, new LinearLayout.LayoutParams(dp(c, 44), dp(c, 44)));
             LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(-1, -2); rp.topMargin = dp(c, 14); addView(row, rp);
 
-            link = new LinearLayout(c);
+            link = new FlowRow(c, dp(c, 8));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2); lp.topMargin = dp(c, 10); addView(link, lp);
+
+            // AI karaoke sits with speed and pitch, as another way to listen to the song that is playing.
+            addView(new KaraokeRow(c), new LinearLayout.LayoutParams(-1, -2));
 
             addView(new NowLayout.FxCard(c, this::storeFx));
 
@@ -224,11 +249,16 @@ public final class SpeedCard {
             SoundFx.Now now = SoundFx.now();
             if (!same(now.track, track)) picked = -1;
             track = now.track; context = now.context;
+            podcast = SoundFx.episode(track);
+            book = track != null && track.startsWith(SoundFx.AUDIOBOOK);
+            // An episode has no playlist mode: its speed is for all podcasts or for itself.
+            if (podcast) context = null;
             scene = SoundFx.fx;
             contextName = now.contextKind == null ? "this playlist" : now.contextKind.startsWith("This ") ? "t" + now.contextKind.substring(1) : now.contextKind;
             int saved = SoundFx.speedScope(c, track, context);
             int mode = prefs().getInt("np_scope", 2);
-            scope = mode == 0 ? 0 : picked > 0 ? usable(picked) : scopeFor(saved, mode, context != null, track != null);
+            if (podcast) scope = picked >= 0 ? (picked == 2 ? 2 : 0) : saved;
+            else scope = mode == 0 ? 0 : picked > 0 ? usable(picked) : scopeFor(saved, mode, context != null, track != null);
             float[] v = SoundFx.speedFor(c, track, context);
             speed = v[0]; pitch = v[1];
             linked = prefs().getBoolean("pitch_link", false);
@@ -270,7 +300,7 @@ public final class SpeedCard {
             minus.setAlpha(speed > 0.5f ? 1f : 0.35f); minus.setEnabled(speed > 0.5f);
             plus.setAlpha(speed < 2f ? 1f : 0.35f); plus.setEnabled(speed < 2f);
             int saved = SoundFx.speedScope(c, track, context);
-            Lang.setText(info, SoundSettings.pitchText(speed, pitch).substring(0, 1).toUpperCase() + SoundSettings.pitchText(speed, pitch).substring(1) + " · " + status(scope, saved, contextName));
+            Lang.setText(info, SoundSettings.pitchText(speed, pitch).substring(0, 1).toUpperCase() + SoundSettings.pitchText(speed, pitch).substring(1) + " · " + status(scope, saved, contextName, podcast, book));
 
             link.removeAllViews();
             TextView follow = chip(linked ? "Pitch follows speed: on" : "Pitch follows speed: off", linked, () -> {
@@ -278,11 +308,18 @@ public final class SpeedCard {
             });
             SoundIcons glyph = new SoundIcons(SoundIcons.PITCH, linked ? 0xff101418 : WHITE, dp(c, 18)); glyph.setBounds(0, 0, dp(c, 18), dp(c, 18));
             follow.setCompoundDrawables(glyph, null, null, null); follow.setCompoundDrawablePadding(dp(c, 8));
-            link.addView(follow, new LinearLayout.LayoutParams(-2, -2));
+            link.addView(follow, new ViewGroup.LayoutParams(-2, -2));
+            // The full Speed and pitch page (separate pitch, steps, presets) is no longer listed in Settings; it opens
+            // from here.
+            TextView more = chip("More options", false, () -> SettingsHome.openAt(SoundSettings.SPEED));
+            SoundIcons gear = new SoundIcons(SoundIcons.GEAR, WHITE, dp(c, 18)); gear.setBounds(0, 0, dp(c, 18), dp(c, 18));
+            more.setCompoundDrawables(gear, null, null, null); more.setCompoundDrawablePadding(dp(c, 8));
+            link.addView(more, new ViewGroup.LayoutParams(-2, -2));
 
             scopes.removeAllViews();
             boolean[] enabled = {true, context != null, track != null};
-            String[] labels = {SCOPES[0], context == null ? SCOPES[1] : shortName(), SCOPES[2]};
+            String[] labels = podcast ? new String[] {book ? "All spoken" : "All podcasts", SCOPES[1], book ? "This book" : "This episode"}
+                    : new String[] {SCOPES[0], context == null ? SCOPES[1] : shortName(), SCOPES[2]};
             for (int i = 0; i < 3; i++) {
                 final int pick = i;
                 boolean on = scope == i;
@@ -294,13 +331,18 @@ public final class SpeedCard {
                 seg.setFocusable(true); seg.setClickable(true);
                 Lang.describe(seg, "Remember for " + labels[i] + (on ? ", selected" : "") + (enabled[i] ? "" : ", unavailable"));
                 seg.setOnClickListener(v -> {
-                    if (!enabled[pick]) { SoundSettings.toast(c, pick == 2 ? "Play a song first" : "Play a playlist, album or Liked Songs first"); return; }
+                    if (!enabled[pick]) {
+                        SoundSettings.toast(c, podcast ? "Podcasts use one speed or a speed for each episode"
+                                : pick == 2 ? "Play a song first" : "Play a playlist, album or Liked Songs first");
+                        return;
+                    }
                     v.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
                     // Changing the mode keeps every saved choice: "All music" plays everything
                     // with the all-songs setting, and picking a song or playlist again brings
                     // back what was saved for them.
                     picked = pick;
-                    prefs().edit().putInt("np_scope", pick).apply();
+                    // The music mode is not changed while an episode is on screen.
+                    if (!podcast) prefs().edit().putInt("np_scope", pick).apply();
                     SoundFx.poke();
                     bind();
                 });
@@ -309,11 +351,12 @@ public final class SpeedCard {
 
             if (saved > 0) {
                 forget.setVisibility(VISIBLE);
-                Lang.setText(forget, saved == 2 ? "Forget this song's speed" : "Forget the speed for " + contextName);
+                Lang.setText(forget, podcast ? (book ? "Forget this book's speed" : "Forget this episode's speed") : saved == 2 ? "Forget this song's speed" : "Forget the speed for " + contextName);
                 Lang.describe(forget, forget.getText());
                 forget.setOnClickListener(v -> {
                     SoundFx.clearSpeed(c, saved, track, context);
-                    SoundSettings.toast(c, saved == 2 ? "This song uses your usual speed again" : "Back to your usual speed");
+                    SoundSettings.toast(c, podcast ? (book ? "This book uses your podcast speed again" : "This episode uses your podcast speed again")
+                            : saved == 2 ? "This song uses your usual speed again" : "Back to your usual speed");
                     bind();
                 });
             } else forget.setVisibility(GONE);

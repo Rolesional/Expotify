@@ -31,6 +31,9 @@ object ConnectManager {
     private const val PREFS_NAME = "spotishit_connect"
     private const val PLAYING_SAMPLE_INTERVAL_MS = 1_000L
 
+    /** How long after a playback change the loop keeps sampling while nothing plays yet. */
+    private const val CHANGE_WINDOW_MS = 5_000L
+
     private val lock = Any()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scheduler = Executors.newSingleThreadScheduledExecutor { runnable ->
@@ -50,11 +53,31 @@ object ConnectManager {
     private var playerBridge: ConnectPlayerBridge? = null
 
     private var tickFuture: ScheduledFuture<*>? = null
+
+    @Volatile
+    private var sampleIntervalMs = 0L
+
+    /** Written on the main thread by each snapshot, read by the sample loop's thread. */
+    @Volatile
     private var lastReportedPlaying: Boolean = false
     private var lastReportedTrackId: String? = null
 
+    /** Monotonic time of the last [notifyPlaybackChanged]; guarded by [lock] when written. */
+    @Volatile
+    private var lastPlaybackChangeAtMs = 0L
+
     private val queueListener = PlaybackQueue.Listener {
         notifyPlaybackChanged()
+    }
+
+    /**
+     * Forgets the previous account's devices when the account data is retired (see [init]): the
+     * coordinator's cluster and chosen device, and the Connect output shown in the app, without
+     * sending a command.
+     */
+    private val forgetAccountDevices = Runnable {
+        coordinator?.forgetAccountState()
+        ConnectState.forgetAccountRemote()
     }
 
     @JvmStatic
@@ -78,11 +101,13 @@ object ConnectManager {
                 tokenProvider = tokenProvider,
                 clientTokenClient = clientToken,
                 softwareVersion = BuildConfig.VERSION_NAME,
+                displayName = ConnectDeviceName.of(app),
                 isModeEnabled = { SpotifyMode.enabled(app) },
                 mirrorHolds = { com.music.spotui.playcount.PlayCountMirror.holds },
                 mirrorDeviceIds = { com.music.spotui.playcount.PlayCountMirror.deviceIds },
             )
             coordinator = coord
+            com.music.spotui.data.api.Api.HomeCache.addRetireListener(forgetAccountDevices)
             ConnectState.init(app)
             PlaybackQueue.listen(queueListener, true)
             coord.initialize(control = bridge) {
@@ -198,8 +223,11 @@ object ConnectManager {
 
     @JvmStatic
     fun watchPlayer(player: Player) {
+        // One player is watched at a time: the listener on the previous player is removed, so
+        // a parked or released player does not keep a listener that leads back to the service.
+        unwatchPlayer()
         playbackSpeed = runCatching { player.playbackParameters.speed }.getOrDefault(1f)
-        player.addListener(object : Player.Listener {
+        val listener = object : Player.Listener {
             override fun onPlaybackParametersChanged(playbackParameters: androidx.media3.common.PlaybackParameters) {
                 playbackSpeed = playbackParameters.speed
                 notifyPlaybackChanged()
@@ -225,13 +253,33 @@ object ConnectManager {
             ) {
                 onPositionDiscontinuity(newPosition.positionMs, player.duration.coerceAtLeast(0L))
             }
-        })
+        }
+        watchedPlayer = player
+        watchedListener = listener
+        player.addListener(listener)
+    }
+
+    private var watchedPlayer: Player? = null
+    private var watchedListener: Player.Listener? = null
+
+    /** Removes the listener that [watchPlayer] registered, when there is one. Main thread. */
+    @JvmStatic
+    fun unwatchPlayer() {
+        val player = watchedPlayer
+        val listener = watchedListener
+        watchedPlayer = null
+        watchedListener = null
+        if (player != null && listener != null) runCatching { player.removeListener(listener) }
     }
 
     @JvmStatic
     fun notifyPlaybackChanged() {
         val bridge = playerBridge ?: return
         val coord = coordinator ?: return
+        synchronized(lock) {
+            lastPlaybackChangeAtMs = android.os.SystemClock.elapsedRealtime()
+            if (sampleIntervalMs != PLAYING_SAMPLE_INTERVAL_MS) scheduleSamples(PLAYING_SAMPLE_INTERVAL_MS)
+        }
         mainHandler.post {
             val state = SongPlayer.currentState()
             if (state != null) {
@@ -249,20 +297,76 @@ object ConnectManager {
     @JvmStatic
     fun logsSnapshot(): List<String> = coordinator?.logsSnapshot().orEmpty()
 
-    private fun startActiveSampleLoop() {
-        tickFuture?.cancel(false)
-        tickFuture = scheduler.scheduleWithFixedDelay({
-            val coord = coordinator ?: return@scheduleWithFixedDelay
-            val bridge = playerBridge ?: return@scheduleWithFixedDelay
-            if (SongPlayer.isPlaying() || lastReportedPlaying) {
-                mainHandler.post {
-                    val snap = bridge.currentSnapshot()
-                    lastReportedPlaying = snap.state == ConnectPlaybackState.PLAYING
-                    lastReportedTrackId = snap.spotifyTrackId
-                    com.music.spotui.playcount.PlayCountMirror.onLocal(snap)
-                    coord.onPlaybackSnapshot(snap)
+    private fun startActiveSampleLoop() = scheduleSamples(PLAYING_SAMPLE_INTERVAL_MS)
+
+    /**
+     * Samples the player every [intervalMs]. While nothing plays a sample sends nothing, so the
+     * loop stops once nothing has played for [CHANGE_WINDOW_MS] after the last change. A playback
+     * change ([notifyPlaybackChanged]) or a change of the shared playing state, which also covers
+     * a paired TV or speaker ([wakeSamples]), starts it again at the one-second rate.
+     */
+    private fun scheduleSamples(intervalMs: Long) {
+        synchronized(lock) {
+            if (sampleIntervalMs == intervalMs && tickFuture?.isDone == false) return
+            tickFuture?.cancel(false)
+            sampleIntervalMs = intervalMs
+            tickFuture = scheduler.scheduleWithFixedDelay({
+                // This thread may not touch the player (Media3 refuses calls from other threads),
+                // so it reads what the last main-thread snapshot reported, and a paired TV or
+                // speaker's own state, which are plain fields.
+                if (lastReportedPlaying || castPlaying() || changedRecently()) {
+                    val coord = coordinator ?: return@scheduleWithFixedDelay
+                    val bridge = playerBridge ?: return@scheduleWithFixedDelay
+                    if (sampleIntervalMs != PLAYING_SAMPLE_INTERVAL_MS) scheduleSamples(PLAYING_SAMPLE_INTERVAL_MS)
+                    mainHandler.post {
+                        val snap = bridge.currentSnapshot()
+                        lastReportedPlaying = snap.state == ConnectPlaybackState.PLAYING
+                        lastReportedTrackId = snap.spotifyTrackId
+                        com.music.spotui.playcount.PlayCountMirror.onLocal(snap)
+                        coord.onPlaybackSnapshot(snap)
+                    }
+                } else {
+                    synchronized(lock) {
+                        // Checked again under the lock: a playback change that arrived since the
+                        // check above keeps the one-second rate.
+                        if (!lastReportedPlaying && !changedRecently() && !castPlaying()) {
+                            tickFuture?.cancel(false)
+                            tickFuture = null
+                            sampleIntervalMs = 0L
+                        }
+                    }
                 }
-            }
-        }, PLAYING_SAMPLE_INTERVAL_MS, PLAYING_SAMPLE_INTERVAL_MS, TimeUnit.MILLISECONDS)
+            }, intervalMs, intervalMs, TimeUnit.MILLISECONDS)
+        }
     }
+
+    /** True for [CHANGE_WINDOW_MS] after a playback change, while a start may still be loading. */
+    private fun changedRecently(): Boolean =
+        android.os.SystemClock.elapsedRealtime() - lastPlaybackChangeAtMs < CHANGE_WINDOW_MS
+
+    /**
+     * Starts the sample loop again after the shared playing state changed, without sending a
+     * snapshot itself. The loop then reports a paired TV or speaker that started to play, which
+     * does not pass through the local player's listener. Safe to call from any thread.
+     */
+    @JvmStatic
+    fun wakeSamples() {
+        if (!connectReady()) return
+        synchronized(lock) {
+            lastPlaybackChangeAtMs = android.os.SystemClock.elapsedRealtime()
+            if (sampleIntervalMs != PLAYING_SAMPLE_INTERVAL_MS || tickFuture == null) {
+                scheduleSamples(PLAYING_SAMPLE_INTERVAL_MS)
+            }
+        }
+    }
+
+    /** Whether Connect is set up, so samples have somewhere to go. Replaced in tests. */
+    internal var connectReady: () -> Boolean = { coordinator != null && playerBridge != null }
+
+    /** True while the sample loop is scheduled. For tests. */
+    internal val isSampling: Boolean get() = synchronized(lock) { tickFuture?.isDone == false }
+
+    /** True while a paired TV or a speaker is the output and reports that it plays. */
+    private fun castPlaying(): Boolean =
+        com.music.spotui.tvsync.TvCast.isPlaying() == true || com.music.spotui.cast.SpeakerCast.isPlaying() == true
 }

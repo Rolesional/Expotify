@@ -48,14 +48,23 @@ kotlin {
     }
 }
 
+// The tests run in several JVMs at once; each starts its own Robolectric runtime, so the count
+// stays well below the number of cores.
+tasks.withType<Test>().configureEach {
+    maxParallelForks = (Runtime.getRuntime().availableProcessors() / 4).coerceIn(1, 4)
+    maxHeapSize = "2g"
+}
+
 dependencies {
-    api("com.music.spotui:spotishit-plugin-api:1.4.2")
+    api("com.music.spotui:spotishit-plugin-api:1.6.0")
     api("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
     api("androidx.media3:media3-common:1.10.1")
     api("androidx.media3:media3-datasource:1.10.1")
 
     implementation("androidx.annotation:annotation:1.8.2")
     implementation("androidx.core:core-ktx:1.18.0")
+    // WebDAV listing (PROPFIND) for library extensions; HttpURLConnection refuses that method.
+    implementation("com.squareup.okhttp3:okhttp:5.3.2")
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")

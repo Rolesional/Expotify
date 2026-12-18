@@ -10,7 +10,10 @@
  */
 package com.music.spotui.extensions
 
-import com.music.spotui.plugin.host.registry.ProviderDefaults.RETIRED_OCTAVE_ID
+import com.music.spotui.plugin.host.registry.ProviderCapability
+import com.music.spotui.plugin.host.registry.ProviderDefaults
+import com.music.spotui.stream.Lang
+import com.music.spotui.ui.plugins.ProviderQualityTiers
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Context
@@ -19,7 +22,6 @@ import android.net.ConnectivityManager
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
-import android.widget.Toast
 import com.music.spotui.plugin.api.PluginContract
 import com.music.spotui.plugin.api.sandbox.ExtensionStorage
 import com.music.spotui.plugin.api.v1.PluginStatus
@@ -51,6 +53,7 @@ import com.music.spotui.plugin.host.trust.PluginApprovalState
 import com.music.spotui.plugins.SpotishitPlugins
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -88,6 +91,8 @@ class BundleExtensionStore(
         ExtensionCatalogClient.fetchAndVerifyHttps(url = url, catalogKeys = keys)
     },
     private val compatibilityChecker: ApiCompatibilityChecker = ApiCompatibilityChecker(),
+    /** Whether Top charts counts are fetched and the installed list is reported (off in unit tests). */
+    private val chartsEnabled: Boolean = true,
 ) : ExtensionStore {
 
     private val appContext = context.applicationContext
@@ -155,6 +160,7 @@ class BundleExtensionStore(
                             installBundledExtension(host, it, isUpdate = true)
                         }
                     }
+                    updateFromNewerBundledCopies(host)
                 }
             }
             publishNow()
@@ -191,12 +197,15 @@ class BundleExtensionStore(
             val lastFetch = prefs.getLong(KEY_LAST_FETCH_MS, 0L)
             if (!force && localFile == null && currentCatalog != null && (now - lastFetch) < CATALOG_TTL_MS) {
                 publishNow()
+                if (chartsEnabled) ExtensionCharts.refresh(appContext) { publishNow() }
                 return
             }
 
             // Stale-while-revalidate: keep publishing any cached catalog entries while refreshing.
             catalogStatus = CatalogStatus.Loading
             publishNow()
+            // Top charts follow the install counts of the last 30 days.
+            if (chartsEnabled) ExtensionCharts.refresh(appContext, force) { publishNow() }
 
             val result = withContext(Dispatchers.IO) {
                 runCatching {
@@ -246,15 +255,30 @@ class BundleExtensionStore(
     }
 
     override suspend fun install(id: String) {
-        performInstallOrUpdate(id = id, isUpdate = false)
+        runToCompletion { performInstallOrUpdate(id = id, isUpdate = false) }
     }
 
     override suspend fun update(id: String) {
-        performInstallOrUpdate(id = id, isUpdate = true)
+        runToCompletion { performInstallOrUpdate(id = id, isUpdate = true) }
+    }
+
+    /**
+     * Runs a user-started install or update to the end. The screens start these in their own
+     * coroutine scopes; leaving the screen, or the release of the hidden main screen, would otherwise
+     * cancel the work part-way, after the bundle may already be on disk, and leave the extension shown
+     * as installing. The hidden main screen is also kept while the work runs, so the result notice
+     * still appears.
+     */
+    private suspend fun <T> runToCompletion(block: suspend () -> T): T {
+        com.music.spotui.ui.HiddenUiRelease.hold("extension install")
+        try {
+            return withContext(NonCancellable) { block() }
+        } finally {
+            com.music.spotui.ui.HiddenUiRelease.unhold("extension install")
+        }
     }
 
     private suspend fun performInstallOrUpdate(id: String, isUpdate: Boolean): Boolean {
-        if (id == RETIRED_OCTAVE_ID) return false
         val host = hostProvider() ?: return false
         val catalog = currentCatalog ?: run {
             refreshCatalog(force = true)
@@ -294,7 +318,8 @@ class BundleExtensionStore(
                 runCatching {
                     val tempZip = File(appContext.cacheDir, "orpheon-catalog-${UUID.randomUUID()}.zip")
                     try {
-                        val client = okhttp3.OkHttpClient.Builder().followRedirects(true).build()
+                        // The shared client follows redirects by default.
+                        val client = com.music.spotui.net.SharedHttp.base
                         val req = okhttp3.Request.Builder()
                             .url(entry.bundleUrl)
                             .header("User-Agent", "Spotishit/${BuildConfig.VERSION_NAME}")
@@ -318,7 +343,7 @@ class BundleExtensionStore(
                             val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
                             require(actualSha == expectedSha) { "Downloaded package checksum mismatch." }
                         }
-                        OrpheonRuntime.install(tempZip).getOrThrow()
+                        OrpheonRuntime.install(tempZip, OrpheonRuntime.catalogSource(id)).getOrThrow()
                     } finally {
                         tempZip.delete()
                     }
@@ -401,9 +426,29 @@ class BundleExtensionStore(
         val entry = catalog?.extensions?.firstOrNull { it.id == id && it.isAvailable }
         val bundled = BundledExtensions.findAvailable(appContext, id) ?: return null
         if (catalog?.isBundleRevoked("bundled:${bundled.sha256}", bundled.sha256) == true) return null
+        // The copy in the app is used when the catalog does not list the extension, or lists an
+        // older version than the one the app carries.
         return bundled.takeIf {
-            entry == null || (id == BundledExtensions.YOUTUBE.id &&
+            entry == null || isNewerVersion(bundled.version, entry.version) || (id == BundledExtensions.YOUTUBE.id &&
                 entry.version in BundledExtensions.previousYouTubeVersions)
+        }
+    }
+
+    /**
+     * Updates each installed official extension for which this APK carries a newer bundled copy,
+     * when automatic updates are on and the extension is not revoked. A fix shipped inside the
+     * app (for example a new audio address in an extension's allowed sites) then takes effect
+     * when the app starts, instead of waiting for the daily catalog update on an unmetered network.
+     */
+    private suspend fun updateFromNewerBundledCopies(host: PluginHost) {
+        if (!prefs.getBoolean(KEY_AUTO_UPDATE, true)) return
+        for (spec in BundledExtensions.available(appContext)) {
+            val installed = host.bundleRepository.findInstalled(spec.id) ?: continue
+            if (installed.publisherKind != KIND_TOKEN_OFFICIAL) continue
+            if (!isNewerVersion(spec.version, installed.activeVersion)) continue
+            if (isBundleCurrentlyRevoked(host, spec.id)) continue
+            Log.i(TAG, "updating ${spec.id} from ${installed.activeVersion} to the bundled ${spec.version}")
+            installBundledExtension(host, spec, isUpdate = true)
         }
     }
 
@@ -475,6 +520,10 @@ class BundleExtensionStore(
             enabled = enabled,
         )
         host.bindingManager.clearStatus(id)
+        if (id == ProviderDefaults.JIOSAAVN_ID) placeInSavedOrders(host, id)
+        if (id == ProviderDefaults.SPOTIFLAC_ID && "download" in installed.manifest.capabilities) {
+            placeFirstForLosslessDownloads(host, id)
+        }
         withContext(Dispatchers.IO) { host.refreshDiscoveryAndReconcile() }
         Log.i(TAG, "Installed sandboxed extension $id v${installed.activeVersion}")
         publishNow()
@@ -493,9 +542,54 @@ class BundleExtensionStore(
                 if (warm is com.music.spotui.plugin.host.PluginHostResult.Failure) {
                     Log.w(TAG, "Warm start failed for $id: $warm")
                 }
+                // An extension whose sign-in is a browser check gets it right after installing,
+                // so its first song does not wait for it.
+                val checkStatus = (warm as? com.music.spotui.plugin.host.PluginHostResult.Success<PluginStatus>)?.value
+                if (checkStatus != null && !checkStatus.authenticated && AutomaticChecks.applies(discovered)) {
+                    AutomaticChecks.runQuietly(appContext, id)
+                }
                 publishNow()
             }
         }
+    }
+
+    /**
+     * Puts a newly installed [id] after Direct and before YouTube in every saved play and download
+     * order that does not list it yet. Orders that already list it, or from which the listener
+     * removed it, keep the listener's arrangement. An order holds any number of sources.
+     */
+    private fun placeInSavedOrders(host: PluginHost, id: String) {
+        val tiers = ProviderQualityTiers.all.map { it.value }
+        for (capability in listOf(ProviderCapability.STREAM, ProviderCapability.DOWNLOAD)) {
+            val changed = host.orderingStore.placeNewProvider(
+                capability = capability,
+                providerId = id,
+                after = ProviderDefaults.DIRECT_ID,
+                before = ProviderDefaults.YOUTUBE_ID,
+                qualityTiers = tiers,
+            )
+            if (changed > 0) Log.i(TAG, "Placed $id in $changed saved ${capability.name} orders")
+        }
+    }
+
+    /**
+     * Puts [id] first in the download order of the lossless, Hi-Res and Atmos tiers, once, when a
+     * version that saves downloads is installed: it saves the lossless FLAC file, which is what a
+     * listener who chose a lossless download quality asks for. The rest of each order is kept, and
+     * the listener can move it afterwards; it is not moved again.
+     */
+    private fun placeFirstForLosslessDownloads(host: PluginHost, id: String) {
+        val key = "download_first_$id"
+        if (prefs.getBoolean(key, false)) return
+        val tiers = listOf(PluginContract.Quality.LOSSLESS, PluginContract.Quality.HIRES, PluginContract.Quality.ATMOS)
+        for (tier in tiers) {
+            // A source the listener took out of this order stays where it is.
+            if (id in host.orderingStore.getLeftOut(ProviderCapability.DOWNLOAD, tier)) continue
+            val order = host.orderingStore.getPreferredOrder(ProviderCapability.DOWNLOAD, tier).orEmpty()
+            host.orderingStore.setProviderOrder(ProviderCapability.DOWNLOAD, listOf(id) + order.filter { it != id }, tier)
+        }
+        prefs.edit().putBoolean(key, true).apply()
+        Log.i(TAG, "Placed $id first in the lossless download orders")
     }
 
     override suspend fun uninstall(id: String) {
@@ -507,11 +601,16 @@ class BundleExtensionStore(
         val host = hostProvider() ?: return
         val bundle = host.bundleRepository.findInstalled(id)
         if (bundle != null) {
+            // The approval is revoked before the session is released. A bind that starts or waits
+            // during the release then fails its approval check instead of loading the extension
+            // that is being removed.
+            host.trustStore.revokeApproval(bundle.packageName)
             host.bindingManager.unbind(id)
             host.bindingManager.clearStatus(id)
-            host.trustStore.revokeApproval(bundle.packageName)
             withContext(Dispatchers.IO) {
                 host.bundleRepository.uninstall(id)
+                // Servers the listener added for the extension go with it.
+                com.music.spotui.plugin.host.bundle.ListenerSites.clear(appContext, id)
                 host.refreshDiscoveryAndReconcile()
             }
             brokenMessages.remove(id)
@@ -522,8 +621,9 @@ class BundleExtensionStore(
             return
         }
         val plugin = host.catalog.findById(id) ?: return
-        host.bindingManager.unbind(id)
+        // As above: the extension is disabled before its session is released.
         host.trustStore.setEnabled(plugin.packageName, false)
+        host.bindingManager.unbind(id)
         publishNow()
     }
 
@@ -573,7 +673,7 @@ class BundleExtensionStore(
         cleanupExternalTempFiles()
         pendingExternalAction = null
         val cleanId = id.trim()
-        if (cleanId.isEmpty() || cleanId == RETIRED_OCTAVE_ID) {
+        if (cleanId.isEmpty()) {
             _externalInstallState.value = ExternalInstallState.Refused(
                 name = null,
                 reason = "This extension link is invalid.",
@@ -696,9 +796,6 @@ class BundleExtensionStore(
             }
             is ExternalBundleDecision.Allowed -> {
                 val manifest = decision.inspection.manifest
-                if (manifest.id == RETIRED_OCTAVE_ID) {
-                    return ExternalInstallState.Refused(name = null, reason = "This extension is unavailable.")
-                }
                 val catalogEntry = decision.catalogEntry
                 val iconUrl = writePreviewIcon(decision.inspection.iconBytes, catalogEntry?.iconUrl)
                 val publisherKind = when (decision.publisherKind) {
@@ -850,9 +947,18 @@ class BundleExtensionStore(
     override fun startSignIn(id: String): Boolean {
         val host = hostProvider() ?: return false
         val plugin = host.catalog.findById(id)
+        // A sign-in page that only hosts a verification widget runs out of sight and is shown
+        // only when the widget asks the listener for an action.
+        if (AutomaticChecks.applies(plugin)) return AutomaticChecks.run(appContext, id)
         if (plugin != null && plugin.isSandboxedBundle) {
             val catalogEntry = currentCatalog?.extensions?.firstOrNull { it.id == id }
-            val url = plugin.signInUrl ?: catalogEntry?.signInUrl ?: return false
+            // Extensions without a static sign-in address can prepare a short-lived one in their
+            // private storage (for example a fresh device-verification challenge).
+            val runtimeUrl = runCatching {
+                host.bundleRepository.storageBrokerFor(id)
+                    .getString(AutomaticChecks.KEY_AUTH_START_URL, null)?.trim()
+            }.getOrNull()?.takeIf { it.startsWith("https://") }
+            val url = plugin.signInUrl ?: catalogEntry?.signInUrl ?: runtimeUrl ?: return false
             val donePrefix = plugin.signInDoneUrlPrefix ?: catalogEntry?.signInDoneUrlPrefix
             val intent = ExtensionSignInActivity.createIntent(
                 context = appContext,
@@ -860,6 +966,8 @@ class BundleExtensionStore(
                 extensionName = plugin.displayName,
                 signInUrl = url,
                 doneUrlPrefix = donePrefix,
+                capture = plugin.signInCapture,
+                hint = plugin.signInHint,
             )
             return runCatching {
                 appContext.startActivity(intent)
@@ -884,6 +992,7 @@ class BundleExtensionStore(
             val storage = host.bundleRepository.storageBrokerFor(id)
             storage.remove(ExtensionStorage.KEY_AUTH_COOKIES)
             storage.remove(ExtensionStorage.KEY_AUTH_ACCOUNT_NAME)
+            storage.remove(ExtensionStorage.KEY_AUTH_DONE_URL)
             storage.remove("yt_cookie")
             storage.remove("yt_visitor_data")
             storage.remove("yt_data_sync_id")
@@ -918,6 +1027,7 @@ class BundleExtensionStore(
             val targetVersion = preferredBundledExtension(installed.manifest.id, index)?.version ?: entry?.version
             entry != null && entry.isAvailable && !targetVersion.isNullOrBlank() &&
                 targetVersion != installed.activeVersion &&
+                !isNewerVersion(installed.activeVersion, targetVersion) &&
                 index.isEntryValid(entry, officialKeys)
         }
         prefs.edit().putLong(KEY_LAST_AUTO_UPDATE_MS, now).apply()
@@ -942,7 +1052,7 @@ class BundleExtensionStore(
         publishNow()
         mainHandler.post {
             runCatching {
-                Toast.makeText(appContext, plainMessage, Toast.LENGTH_LONG).show()
+                com.music.spotui.update.AppNotice.show(appContext, plainMessage, durationMs = com.music.spotui.update.AppNotice.LONG_MS)
             }
         }
     }
@@ -1120,6 +1230,10 @@ class BundleExtensionStore(
         }
     }
 
+    /** The Top charts count of [id], or the catalog's figure while the charts are unknown or off. */
+    private fun chartInstalls(id: String, catalogCount: Long): Long =
+        if (chartsEnabled) ExtensionCharts.installs(appContext, id, catalogCount) else catalogCount
+
     private fun publishNow() {
         val host = hostProvider()
         if (host != null) {
@@ -1127,7 +1241,7 @@ class BundleExtensionStore(
         } else {
             val catalog = currentCatalog
             val officialKeys = effectiveOfficialKeys(catalog?.sourceBaseDir)
-            val catalogEntries = catalog?.extensions.orEmpty().filter { it.id != RETIRED_OCTAVE_ID && catalog?.isEntryValid(it, officialKeys) == true }
+            val catalogEntries = catalog?.extensions.orEmpty().filter { catalog?.isEntryValid(it, officialKeys) == true }
             val discover = if (catalogEntries.isNotEmpty()) {
                 catalogEntries.map {
                     catalogToListing(
@@ -1158,7 +1272,7 @@ class BundleExtensionStore(
     ) {
         val catalog = currentCatalog
         val officialKeys = effectiveOfficialKeys(catalog?.sourceBaseDir)
-        val validCatalogEntries = catalog?.extensions.orEmpty().filter { it.id != RETIRED_OCTAVE_ID && catalog?.isEntryValid(it, officialKeys) == true }
+        val validCatalogEntries = catalog?.extensions.orEmpty().filter { catalog?.isEntryValid(it, officialKeys) == true }
         val catalogById = validCatalogEntries.associateBy { it.id }
         val previewById = PREVIEW_CATALOG.associateBy { it.id }
         val installedBundlesById = host.bundleRepository.listInstalled().associateBy { it.manifest.id }
@@ -1191,6 +1305,8 @@ class BundleExtensionStore(
         val orpheonById = orpheonListings.associateBy { it.id }
 
         val installed = bundleListings + orpheonListings + apkListings.filter { it.enabled }
+        // Counts this installation's extensions in the store's Top charts (see ExtensionCharts).
+        if (chartsEnabled) ExtensionCharts.noteInstalled(appContext, installed.map { it.id })
 
         val baseDiscover = if (validCatalogEntries.isNotEmpty()) {
             validCatalogEntries.map { entry ->
@@ -1245,7 +1361,13 @@ class BundleExtensionStore(
         val features = buildSet {
             if (manifest.hasAction("audio.source")) add(ExtensionFeature.Play)
             if (manifest.hasAction("download.source")) add(ExtensionFeature.Download)
-            if (manifest.hasAction("lyrics.provide")) add(ExtensionFeature.Lyrics)
+            if (manifest.hasAction("lyrics.provide") || manifest.hasAction("lyrics.romanize")) add(ExtensionFeature.Lyrics)
+            if (listOf("home.sections", "search.provide", "menu.items", "player.buttons", "trackinfo.provide", "webview.page")
+                    .any { manifest.hasAction(it) }
+            ) {
+                add(ExtensionFeature.Blocks)
+            }
+            if (manifest.hasAction("ui.style")) add(ExtensionFeature.Look)
         }
         val iconUri = OrpheonRuntime.iconFile(pkg)?.toURI()?.toString()
         val tagline = manifest.description.lineSequence().firstOrNull()?.take(90)
@@ -1275,8 +1397,15 @@ class BundleExtensionStore(
             },
             hasSettings = manifest.settings.isNotEmpty(),
             publisherName = manifest.author.ifBlank { "Orpheon" },
-            publisherKind = ExtensionPublisherKind.Community,
+            // Only packages from the signed catalog have been reviewed; one installed from an
+            // address is shown as unverified.
+            publisherKind = if (OrpheonRuntime.installedFromCatalog(pkg)) {
+                ExtensionPublisherKind.Community
+            } else {
+                ExtensionPublisherKind.Unverified
+            },
             origin = "Orpheon extension (${manifest.id})",
+            lossless = ProviderDefaults.returnsLossless(providerId),
         )
     }
 
@@ -1294,16 +1423,27 @@ class BundleExtensionStore(
         val enabled = if (revokedMsg != null) false else host.trustStore.isPluginEnabled(plugin)
         val inFlight = inFlightPhases[plugin.pluginId]
         val broken = brokenMessages[plugin.pluginId]
-        val bundledUpdate = if (plugin.pluginId == BundledExtensions.YOUTUBE.id && installedBundle != null &&
-            plugin.versionName in BundledExtensions.previousYouTubeVersions
-        ) preferredBundledExtension(plugin.pluginId, catalog) else null
+        val bundledUpdate = when {
+            installedBundle == null -> null
+            plugin.pluginId == BundledExtensions.YOUTUBE.id ->
+                if (plugin.versionName in BundledExtensions.previousYouTubeVersions) {
+                    preferredBundledExtension(plugin.pluginId, catalog)
+                } else {
+                    null
+                }
+            else -> preferredBundledExtension(plugin.pluginId, catalog)
+                ?.takeIf { isNewerVersion(it.version, plugin.versionName) }
+        }
         val latestVersion = bundledUpdate?.version ?: catalogEntry?.version?.takeIf {
             it.isNotBlank() && !(plugin.pluginId == BundledExtensions.YOUTUBE.id &&
                 plugin.versionName !in BundledExtensions.previousYouTubeVersions && it in BundledExtensions.previousYouTubeVersions)
         }
+        // A catalog version older than the installed one (for example a newer copy from the app)
+        // is not offered as an update.
         val hasUpdate = revokedMsg == null &&
             (bundledUpdate != null || catalogEntry?.isAvailable == true) &&
-            latestVersion != null && latestVersion != plugin.versionName
+            latestVersion != null && latestVersion != plugin.versionName &&
+            !isNewerVersion(plugin.versionName, latestVersion)
 
         val phase = when {
             revokedMsg != null -> ExtensionPhase.Broken(revokedMsg)
@@ -1336,20 +1476,28 @@ class BundleExtensionStore(
         val baseFeatures = catalogEntry?.features?.let { featuresForTokens(it) }
             ?: featuresForMask(plugin.capabilities)
         val manifestFeatures = installedBundle?.manifest?.features?.let { featuresForTokens(it) }.orEmpty()
+        // When the installed copy is newer than the catalog's (a copy carried in the app), its own
+        // texts and size describe it; the catalog's describe the older version.
+        val catalogBehind = installedBundle != null && catalogEntry != null &&
+            isNewerVersion(plugin.versionName, catalogEntry.version)
+        val ownSize = installedBundle?.dexFiles?.sumOf { it.length() }?.takeIf { it > 0L }
         return ExtensionListing(
             id = plugin.pluginId,
             name = catalogEntry?.name ?: plugin.displayName,
-            tagline = catalogEntry?.tagline?.ifBlank { null }
+            tagline = installedBundle?.manifest?.tagline?.ifBlank { null }?.takeIf { catalogBehind }
+                ?: catalogEntry?.tagline?.ifBlank { null }
                 ?: previewEntry?.tagline
                 ?: plugin.description.ifBlank { plugin.author },
-            description = catalogEntry?.description?.ifBlank { null }
+            description = plugin.description.ifBlank { null }?.takeIf { catalogBehind }
+                ?: catalogEntry?.description?.ifBlank { null }
                 ?: plugin.description.ifBlank { previewEntry?.description.orEmpty() },
             author = publisherName,
             iconUrl = catalogEntry?.iconUrl ?: installedBundle?.iconFile?.toURI()?.toString(),
             brandColor = catalogEntry?.brandColor ?: previewEntry?.brandColor,
             version = plugin.versionName.ifBlank { null },
-            latestVersion = latestVersion,
-            sizeBytes = catalogEntry?.sizeBytes?.takeIf { it > 0L } ?: previewEntry?.sizeBytes,
+            latestVersion = latestVersion?.takeIf { !isNewerVersion(plugin.versionName, it) },
+            sizeBytes = (if (catalogBehind) ownSize else null)
+                ?: catalogEntry?.sizeBytes?.takeIf { it > 0L } ?: previewEntry?.sizeBytes ?: ownSize,
             features = (baseFeatures + manifestFeatures).ifEmpty {
                 if (installedBundle?.manifest?.uiStyle != null) setOf(ExtensionFeature.Look)
                 else if (installedBundle?.manifest?.declarativeBlocks != null) setOf(ExtensionFeature.Blocks)
@@ -1366,10 +1514,15 @@ class BundleExtensionStore(
             publisherKind = publisherKind,
             screenshots = catalogEntry?.screenshots.orEmpty(),
             updatedAt = catalogEntry?.updatedAt,
-            installs = catalogEntry?.installs ?: 0L,
+            installs = chartInstalls(plugin.pluginId, catalogEntry?.installs ?: 0L),
             hostAccounts = plugin.hostAccounts.ifEmpty { catalogEntry?.hostAccounts.orEmpty() },
             origin = catalogEntry?.origin ?: installedBundle?.manifest?.origin,
             category = catalogEntry?.category ?: installedBundle?.manifest?.category,
+            lossless = ProviderDefaults.returnsLossless(
+                plugin.pluginId,
+                installedBundle?.manifest?.lossless ?: plugin.declaresLossless ?: catalogEntry?.lossless,
+            ),
+            browserCheck = AutomaticChecks.applies(plugin),
         )
     }
 
@@ -1468,6 +1621,7 @@ class BundleExtensionStore(
             hasSettings = plugin.hasCapability(PluginContract.Capability.CAP_SETTINGS_SCHEMA),
             publisherName = publisherName,
             publisherKind = ExtensionPublisherKind.Unverified,
+            lossless = ProviderDefaults.returnsLossless(plugin.pluginId, plugin.declaresLossless),
         )
     }
 
@@ -1486,7 +1640,15 @@ class BundleExtensionStore(
             pluginApiVersion = maxOf(checker.hostApiVersion, minApi),
             pluginMinHostApiVersion = minApi,
         ) is CompatibilityResult.Compatible
-        val phase = inFlight ?: ExtensionPhase.NotInstalled(available = entry.isAvailable && hostSupportsApi)
+        // A newer copy carried in the app is what Install uses, so the listing shows its details.
+        val bundled = preferredBundledExtension(entry.id, catalog)
+        val bundledSupported = bundled != null && checker.check(
+            pluginApiVersion = maxOf(checker.hostApiVersion, bundled.minHostApi),
+            pluginMinHostApiVersion = bundled.minHostApi,
+        ) is CompatibilityResult.Compatible
+        val phase = inFlight ?: ExtensionPhase.NotInstalled(
+            available = if (bundled != null) bundledSupported else entry.isAvailable && hostSupportsApi,
+        )
         val pub = catalog?.publisherFor(entry)
         val publisherName = pub?.name ?: entry.author.ifBlank { CatalogIndex.OFFICIAL_PUBLISHER_NAME }
         val publisherKind = when (pub?.kind) {
@@ -1496,16 +1658,16 @@ class BundleExtensionStore(
         return ExtensionListing(
             id = entry.id,
             name = entry.name,
-            tagline = entry.tagline.ifBlank { preview?.tagline.orEmpty() },
-            description = entry.description.ifBlank { entry.tagline },
+            tagline = bundled?.tagline ?: entry.tagline.ifBlank { preview?.tagline.orEmpty() },
+            description = bundled?.description ?: entry.description.ifBlank { entry.tagline },
             author = publisherName,
             iconUrl = entry.iconUrl,
-            brandColor = entry.brandColor ?: preview?.brandColor,
+            brandColor = entry.brandColor ?: preview?.brandColor ?: bundled?.brandColor,
             version = installedPlugin?.versionName,
-            latestVersion = entry.version.ifBlank { null },
-            sizeBytes = entry.sizeBytes.takeIf { it > 0L } ?: preview?.sizeBytes,
-            features = featuresForTokens(entry.features),
-            sites = entry.sites,
+            latestVersion = bundled?.version ?: entry.version.ifBlank { null },
+            sizeBytes = bundled?.sizeBytes ?: entry.sizeBytes.takeIf { it > 0L } ?: preview?.sizeBytes,
+            features = bundled?.features ?: featuresForTokens(entry.features),
+            sites = bundled?.sites ?: entry.sites,
             kind = ExtensionKind.Sandboxed,
             phase = phase,
             enabled = enabled,
@@ -1516,10 +1678,11 @@ class BundleExtensionStore(
             publisherKind = publisherKind,
             screenshots = entry.screenshots,
             updatedAt = entry.updatedAt,
-            installs = entry.installs,
+            installs = chartInstalls(entry.id, entry.installs),
             hostAccounts = entry.hostAccounts.ifEmpty { preview?.hostAccounts.orEmpty() },
             origin = entry.origin,
             category = entry.category,
+            lossless = ProviderDefaults.returnsLossless(entry.id, entry.lossless),
         )
     }
 
@@ -1528,7 +1691,8 @@ class BundleExtensionStore(
         plugin: DiscoveredPlugin,
         status: PluginStatus?,
     ): ExtensionAccount {
-        if (plugin.signInRequirement == PluginContract.SignIn.NONE) {
+        // A browser check is not an account: the app runs it when the extension asks for it.
+        if (plugin.signInRequirement == PluginContract.SignIn.NONE || AutomaticChecks.applies(plugin)) {
             return ExtensionAccount.NotNeeded
         }
         val storedCookies = if (plugin.isSandboxedBundle) {
@@ -1701,6 +1865,23 @@ class BundleExtensionStore(
             publisherName = CatalogIndex.OFFICIAL_PUBLISHER_NAME,
             publisherKind = ExtensionPublisherKind.Official,
             hostAccounts = hostAccounts,
+            lossless = ProviderDefaults.returnsLossless(id),
         )
     }
+}
+
+/**
+ * True when [candidate] is a later dotted version than [current] ("1.0.10" is later than
+ * "1.0.9"). Parts that are not numbers compare as 0; a missing value is never later.
+ */
+internal fun isNewerVersion(candidate: String?, current: String?): Boolean {
+    if (candidate.isNullOrBlank() || current.isNullOrBlank()) return false
+    val a = candidate.trim().removePrefix("v").split('.', '-', '+')
+    val b = current.trim().removePrefix("v").split('.', '-', '+')
+    for (i in 0 until maxOf(a.size, b.size)) {
+        val x = a.getOrNull(i)?.toIntOrNull() ?: 0
+        val y = b.getOrNull(i)?.toIntOrNull() ?: 0
+        if (x != y) return x > y
+    }
+    return false
 }

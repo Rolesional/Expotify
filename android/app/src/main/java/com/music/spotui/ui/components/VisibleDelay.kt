@@ -26,3 +26,12 @@ suspend fun visibleDelay(millis: Long) {
     delay(millis)
     suspendCoroutineUninterceptedOrReturn<Any?> { continuation -> MiniPlayerDelay.awaitShown(continuation) }
 }
+
+/**
+ * Returns at once when the app is visible on an interactive screen, and otherwise suspends until
+ * it is. Animation loops call it instead of polling with [delay] while the app is hidden, so a
+ * hidden app is not woken several times a second to check whether it is visible again.
+ */
+suspend fun awaitVisible() {
+    suspendCoroutineUninterceptedOrReturn<Any?> { continuation -> MiniPlayerDelay.awaitShown(continuation) }
+}

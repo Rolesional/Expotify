@@ -172,6 +172,8 @@ public final class PlaybackOfflineWait {
         }
         try {
             Object owner = stat("INSTANCE");
+            // The start continues the request that waited for the connection, with its start position.
+            com.music.spotui.di.SongPlayer.continueCurrentRequest();
             owner.getClass().getMethod("playSong", String.class, Context.class).invoke(owner, query, app);
         } catch (Throwable ignored) {
         }

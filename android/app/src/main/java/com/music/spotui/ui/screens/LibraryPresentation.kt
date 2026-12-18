@@ -57,6 +57,7 @@ fun buildLibraryUiItems(
                     matchesOwnerFilter(entry, playlistOwnerFilter, accountName)
                 LibraryFilter.ALBUMS -> !entry.isPlaylist
                 LibraryFilter.ARTISTS -> false
+                LibraryFilter.PODCASTS -> false
                 LibraryFilter.ON_THIS_PHONE -> false
             }
         }

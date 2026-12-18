@@ -20,6 +20,7 @@ import android.content.Context
 object PlayCountSettings {
     private const val PREFS = "spotishit_playcount"
     private const val KEY_ENABLED = "enabled"
+    private const val KEY_LEAVE_OUT_ADS = "leave_out_ads"
 
     @JvmStatic
     fun enabled(context: Context): Boolean =
@@ -34,5 +35,25 @@ object PlayCountSettings {
             .putBoolean(KEY_ENABLED, value)
             .apply()
         PlayCountMirror.settingChanged(context.applicationContext)
+    }
+
+    /**
+     * "Leave out advertisements": the hidden page declines advertising and tracker requests where
+     * that is safe and ends advertisement items that are scheduled anyway quickly, muted
+     * ([PageAdFilter], `assets/playcount/page.js`). On by default.
+     */
+    @JvmStatic
+    fun leaveOutAds(context: Context): Boolean =
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_LEAVE_OUT_ADS, true)
+
+    /** Saves "Leave out advertisements" and applies it to the page if it is open. */
+    @JvmStatic
+    fun setLeaveOutAds(context: Context, value: Boolean) {
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_LEAVE_OUT_ADS, value)
+            .apply()
+        PlayCountMirror.adsSettingChanged(context.applicationContext)
     }
 }

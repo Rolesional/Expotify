@@ -385,7 +385,9 @@ public final class DownloadRecognitionRules {
             return query.isrc.equals(candidate.isrc) ? MatchKind.ISRC : MatchKind.NONE;
         }
         String qTitle = normalizeTitle(query.title);
-        String cTitle = normalizeTitle(candidate.title);
+        // Both title rules below need a query title, so the candidate's title is normalized only
+        // then. Lookups by source url carry no title and compare against every saved file.
+        String cTitle = qTitle.isEmpty() ? "" : normalizeTitle(candidate.title);
         boolean durationMatches = durationWithinTolerance(query.durationMs, candidate.durationMs);
         if (!qTitle.isEmpty() && candidate.spotifyTrackId.isEmpty() && query.songId > 0
                 && (durationMatches || query.durationMs <= 0 || candidate.durationMs <= 0)) {

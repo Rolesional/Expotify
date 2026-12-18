@@ -35,7 +35,6 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
@@ -81,11 +80,14 @@ import kotlinx.coroutines.withContext
 private val SpotifyGreen = AppPalette
 
 /**
- * The user's playlists, kept for the whole process. The sheet shows this list at once and
- * fetches again only when it is older than [PLAYLIST_CACHE_MS], as the shipped sheet does.
+ * The user's playlists, kept while the same account data generation is current (see
+ * [com.music.spotui.data.api.Api.HomeCache.generation]), so another account never sees them.
+ * The sheet shows this list at once and fetches again only when it is older than
+ * [PLAYLIST_CACHE_MS], as the shipped sheet does.
  */
 private var playlistCache: List<SpotifyPlaylist>? = null
 private var playlistCacheUpdatedAt: Long = 0L
+private var playlistCacheGeneration: Long = -1L
 private const val PLAYLIST_CACHE_MS = 300_000L
 
 /**
@@ -114,7 +116,10 @@ fun SavedInSheet(
     var newName by remember { mutableStateOf("") }
 
     LaunchedEffect(Unit) {
-        val cached = playlistCache
+        // Playlists read under an earlier account data generation belong to another account and
+        // are neither shown nor kept (M44).
+        val generation = com.music.spotui.data.api.Api.HomeCache.generation()
+        val cached = playlistCache.takeIf { playlistCacheGeneration == generation }
         if (cached != null) {
             playlists = cached
             if (System.currentTimeMillis() - playlistCacheUpdatedAt < PLAYLIST_CACHE_MS) return@LaunchedEffect
@@ -122,8 +127,10 @@ fun SavedInSheet(
         val fresh = withContext(Dispatchers.IO) {
             Spotify.myPlaylists().getOrNull()?.items?.filter { it.id.isNotBlank() } ?: emptyList()
         }
+        if (com.music.spotui.data.api.Api.HomeCache.generation() != generation) return@LaunchedEffect
         playlistCache = fresh
         playlistCacheUpdatedAt = System.currentTimeMillis()
+        playlistCacheGeneration = generation
         playlists = fresh
     }
 
@@ -135,7 +142,7 @@ fun SavedInSheet(
         onDismiss()
     }
 
-    ModalBottomSheet(
+    AppModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         containerColor = ZiroSurface,

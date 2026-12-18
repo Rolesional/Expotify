@@ -18,7 +18,6 @@ import android.os.Handler
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
-import android.widget.Toast
 import com.music.spotui.di.SpotifyWebPlayer
 import com.music.spotui.plugin.api.PluginContract
 import com.music.spotui.plugin.api.dangerous.EngineTransportHost
@@ -113,7 +112,11 @@ internal class SpotishitDangerousHostImpl(application: Application) : SpotishitD
             main.post { (view.parent as? ViewGroup)?.removeView(view) }
         }
         override fun requestToast(message: String) {
-            main.post { Toast.makeText(app, message, Toast.LENGTH_SHORT).show() }
+            // Shown only while the listener is on an extension page or just left one; see
+            // ExtensionAttention. Background status messages are not shown.
+            com.music.spotui.extensions.ExtensionAttention.offerUnattributed {
+                com.music.spotui.update.NoticeTranslator.show(app, message)
+            }
         }
     }
 

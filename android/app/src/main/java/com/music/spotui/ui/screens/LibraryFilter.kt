@@ -21,5 +21,6 @@ enum class LibraryFilter(val label: String) {
     PLAYLISTS("Playlists"),
     ALBUMS("Albums"),
     ARTISTS("Artists"),
+    PODCASTS("Podcasts"),
     ON_THIS_PHONE("Local"),
 }

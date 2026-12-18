@@ -37,6 +37,7 @@ object OrpheonTrackVerifier {
     private const val TAG = "OrpheonVerify"
     private const val DURATION_TOLERANCE_MS = 5_000L
     private const val MIN_NON_FLAC_BYTES = 16 * 1024L
+    private const val MAX_PLAYLIST_BYTES = 256 * 1024
     const val DEFAULT_PROBE_BYTES = 32 * 1024
     const val PREFETCH_PROBE_BYTES = 1024 * 1024
     private const val MIN_AUDIO_AFTER_METADATA_BYTES = 512 * 1024
@@ -116,6 +117,9 @@ object OrpheonTrackVerifier {
             client.newCall(reqBuilder.build()).execute().use { response ->
                 if (!response.isSuccessful) {
                     return Result.Rejected("HTTP ${response.code}")
+                }
+                if (com.music.spotui.plugin.host.media.PluginStreamBridge.isHlsStream(url, reported.mimeType)) {
+                    return verifyPlaylist(response, track, reported, reportedDurationMs)
                 }
                 val contentType = response.header("Content-Type").orEmpty().lowercase(Locale.ROOT)
                 if (contentType.startsWith("text/") || contentType.contains("json") || contentType.contains("xml")) {
@@ -225,6 +229,46 @@ object OrpheonTrackVerifier {
     }
 
     /** Parses FLAC `STREAMINFO` and optional `VORBIS_COMMENT` blocks from [bytes]. */
+    /**
+     * Checks an HLS playlist answer: it must be an M3U8 playlist, and the lengths it states (the
+     * extension's `durationMs`, or the sum of a media playlist's `#EXTINF` values) must match the
+     * song. The playlist is not kept as an intro, because the player reads its segments.
+     */
+    private fun verifyPlaylist(
+        response: okhttp3.Response,
+        track: TrackDescriptor,
+        reported: AudioMetadata,
+        reportedDurationMs: Long,
+    ): Result {
+        val bytes = response.body?.byteStream()?.use { input ->
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(16 * 1024)
+            while (out.size() < MAX_PLAYLIST_BYTES) {
+                val read = input.read(buf, 0, minOf(buf.size, MAX_PLAYLIST_BYTES - out.size()))
+                if (read <= 0) break
+                out.write(buf, 0, read)
+            }
+            out.toByteArray()
+        } ?: return Result.Rejected("empty playlist")
+        val text = String(bytes, Charsets.UTF_8).trimStart('\uFEFF', ' ', '\n', '\r', '\t')
+        if (!text.startsWith("#EXTM3U")) return Result.Rejected("not an HLS playlist")
+        if (track.durationMs > 0L && reportedDurationMs > 0L &&
+            abs(reportedDurationMs - track.durationMs) > DURATION_TOLERANCE_MS
+        ) {
+            return Result.Rejected("reported duration ${reportedDurationMs}ms differs from Spotify ${track.durationMs}ms")
+        }
+        // A media playlist lists every segment with its length; a master playlist only names
+        // other playlists, so its total is not known here.
+        val segments = Regex("""#EXTINF:\s*([0-9.]+)""").findAll(text).mapNotNull { it.groupValues[1].toDoubleOrNull() }.toList()
+        if (segments.isNotEmpty() && text.contains("#EXT-X-ENDLIST") && track.durationMs > 0L) {
+            val totalMs = (segments.sum() * 1000).toLong()
+            if (abs(totalMs - track.durationMs) > DURATION_TOLERANCE_MS) {
+                return Result.Rejected("playlist length ${totalMs}ms differs from Spotify ${track.durationMs}ms")
+            }
+        }
+        return Result.Verified(reported.copy(contentLengthBytes = -1L), ByteArray(0))
+    }
+
     fun parseFlacHeader(bytes: ByteArray, size: Int = bytes.size): FlacHeader? {
         if (size < 42 || size > bytes.size) return null
         if (bytes[0] != 'f'.code.toByte() ||

@@ -23,7 +23,9 @@ import java.util.concurrent.atomic.AtomicLong
  * Queue offers (urgent) go to up to [maxProvidersPerOffer] extensions, so a fallback is warm for
  * the songs that play next. Screen offers go to [maxVisibleProvidersPerOffer] extensions only:
  * each sandboxed extension runs in its own process, and starting every fallback extension for
- * every scrolled row costs memory and battery for songs that may never be played.
+ * every scrolled row costs memory and battery for songs that may never be played. On an
+ * unmetered connection screen offers go to [maxProvidersPerOffer] extensions as well, so the
+ * source after the first is also ready when the first one cannot play a tapped song.
  */
 class ExtensionPrefetchScheduler(
     private val maxTracksPerOffer: Int = DEFAULT_MAX_TRACKS_PER_OFFER,
@@ -50,19 +52,26 @@ class ExtensionPrefetchScheduler(
 
     /**
      * Evaluates an incoming prefetch batch against [orderedCandidates], returning null if
-     * no eligible external `CAP_PREFETCH` provider or unbudgeted track remains.
+     * no eligible external `CAP_PREFETCH` provider or unbudgeted track remains. [unmetered]
+     * lets a screen offer reach as many extensions as a queue offer.
      */
     fun plan(
         tracks: List<TrackDescriptor>,
         orderedCandidates: List<ProviderCandidate>,
         urgent: Boolean,
+        unmetered: Boolean = false,
     ): Plan? {
         if (tracks.isEmpty()) return null
+        val providerLimit = if (urgent || unmetered) {
+            maxProvidersPerOffer
+        } else {
+            minOf(maxProvidersPerOffer, maxVisibleProvidersPerOffer)
+        }
         val eligibleProviders = orderedCandidates
             .asSequence()
             .filterIsInstance<ProviderCandidate.External>()
             .filter { (it.approvedCapabilities and PluginContract.Capability.CAP_PREFETCH) != 0 }
-            .take((if (urgent) maxProvidersPerOffer else minOf(maxProvidersPerOffer, maxVisibleProvidersPerOffer)).coerceAtLeast(1))
+            .take(providerLimit.coerceAtLeast(1))
             .toList()
         if (eligibleProviders.isEmpty()) return null
 

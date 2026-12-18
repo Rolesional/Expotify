@@ -52,6 +52,16 @@ data class DiscoveredPlugin(
     val signInRequirement: String = PluginContract.SignIn.NONE,
     val signInUrl: String? = null,
     val signInDoneUrlPrefix: String? = null,
+    /** True when the extension writes its sign-in start address to `spotishit.auth.start_url` at runtime. */
+    val signInRuntimeUrl: Boolean = false,
+    /** How the sign-in window hands the page's result to the extension (manifest `signInCapture`). */
+    val signInCapture: String? = null,
+    /** One line the sign-in window shows above the page (manifest `signInHint`). */
+    val signInHint: String? = null,
+    /** API 1.6: the bundle may reach servers the listener adds (manifest `listenerSites`). */
+    val listenerSites: Boolean = false,
+    /** Whether the bundle declared that it returns lossless audio (manifest `lossless`); null when not declared. */
+    val declaresLossless: Boolean? = null,
 ) {
     /** Android service [ComponentName] used for explicit binding. */
     val componentName: ComponentName

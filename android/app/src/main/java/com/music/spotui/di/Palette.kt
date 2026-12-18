@@ -16,6 +16,7 @@ import android.graphics.Bitmap
 import android.graphics.drawable.Drawable
 import androidx.compose.ui.graphics.Color
 import com.bumptech.glide.Glide
+import com.bumptech.glide.load.resource.bitmap.DownsampleStrategy
 import com.bumptech.glide.request.target.CustomTarget
 import com.bumptech.glide.request.transition.Transition
 import com.music.spotui.lyrics.SpicyArt
@@ -69,7 +70,9 @@ class Palette {
             .asBitmap()
             .load(com.music.spotui.stream.PlaybackArtwork.model(imageUrl, null))
             .diskCacheStrategy(com.bumptech.glide.load.engine.DiskCacheStrategy.ALL)
-            .into(object : CustomTarget<Bitmap>() {
+            .disallowHardwareConfig()
+            .downsample(DownsampleStrategy.CENTER_INSIDE)
+            .into(object : CustomTarget<Bitmap>(SOURCE_PX, SOURCE_PX) {
                 override fun onResourceReady(resource: Bitmap, transition: Transition<in Bitmap>?) {
                     val scaled = Bitmap.createScaledBitmap(resource, 64, 64, true)
                     androidx.palette.graphics.Palette.from(scaled).generate { palette ->
@@ -102,7 +105,9 @@ class Palette {
             .asBitmap()
             .load(com.music.spotui.stream.PlaybackArtwork.model(imageUrl, null))
             .diskCacheStrategy(com.bumptech.glide.load.engine.DiskCacheStrategy.ALL)
-            .into(object : CustomTarget<Bitmap>() {
+            .disallowHardwareConfig()
+            .downsample(DownsampleStrategy.CENTER_INSIDE)
+            .into(object : CustomTarget<Bitmap>(SOURCE_PX, SOURCE_PX) {
                 override fun onResourceReady(resource: Bitmap, transition: Transition<in Bitmap>?) {
                     SpicyArt.offer(imageUrl, resource)
                     SpicyPalette.animate(onColorExtracted, SpicyPalette.fromBitmap(resource))
@@ -116,4 +121,13 @@ class Palette {
 
     /** Converts a 24-bit RGB value from a swatch to an opaque Compose colour. */
     private fun opaque(rgb: Int): Color = Color(rgb or (0xFF shl 24))
+
+    private companion object {
+        /**
+         * Largest side the cover is decoded at. The colour helpers sample a 12 x 12 grid or a
+         * 64 x 64 copy, and [SpicyArt] stores at most 512 px, so a larger decode only costs
+         * memory. The bitmap stays in software memory because its pixels are read directly.
+         */
+        const val SOURCE_PX = 512
+    }
 }

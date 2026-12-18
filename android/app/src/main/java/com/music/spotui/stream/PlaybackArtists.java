@@ -104,7 +104,6 @@ public final class PlaybackArtists {
         if (Looper.myLooper() != Looper.getMainLooper()) { MAIN.post(() -> show(trackId, names, callback)); return true; }
         try { View focused = owner.getCurrentFocus(); android.view.inputmethod.InputMethodManager keyboard = (android.view.inputmethod.InputMethodManager) owner.getSystemService(android.content.Context.INPUT_METHOD_SERVICE); if (focused != null && keyboard != null) { keyboard.hideSoftInputFromWindow(focused.getWindowToken(), 0); } } catch (Throwable ignored) { }
         Dialog previous = active.get(); if (previous != null) { previous.dismiss(); }
-        if (com.music.spotui.desk.Desk.artistPopup(names, callback)) { return true; }
         Dialog dialog = new Dialog(owner); dialog.requestWindowFeature(Window.FEATURE_NO_TITLE); dialog.setCanceledOnTouchOutside(true);
         LinearLayout panel = new LinearLayout(owner); panel.setOrientation(LinearLayout.VERTICAL); panel.setPadding(dp(owner, 16), dp(owner, 10), dp(owner, 16), dp(owner, 18));
         GradientDrawable fill = background(ThemeStore.map(0xff202b2f), dp(owner, 26), false); float radius = dp(owner, 26); fill.setCornerRadii(new float[]{radius, radius, radius, radius, 0, 0, 0, 0}); panel.setBackground(fill);

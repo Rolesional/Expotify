@@ -27,7 +27,7 @@ public final class PlaybackQueue {
     public interface Listener { void changed(); }
     public static final class Entry {
         public final long ticket;
-        public final Object song;
+        public volatile Object song;
         Entry(Object song) { this.song = song; ticket = TICKETS.incrementAndGet(); }
     }
     public static final class Snapshot {
@@ -101,6 +101,25 @@ public final class PlaybackQueue {
         if (accepted) { changed(); }
         return accepted;
     }
+    /**
+     * Adds [songs] to the end of the hand-added queue in one step, for Add to queue on a whole
+     * playlist, album or Liked Songs. Returns how many songs were added. The queue is rebuilt
+     * once, and no per-song notice is shown; the caller reports the result.
+     */
+    public static int enqueueAll(Object owner, List<?> songs) {
+        int added = 0;
+        try {
+            if (songs == null || songs.isEmpty()) { return 0; }
+            Object state = state(owner); if (state == null) { return 0; }
+            synchronized (SESSIONS) {
+                Session value = session(state); int before = value.pending.size();
+                for (Object song : songs) { if (song != null) { value.pending.addLast(new Entry(song)); added++; } }
+                try { project(value); } catch (Throwable error) { while (value.pending.size() > before) { value.pending.removeLast(); } added = 0; throw error; }
+            }
+        } catch (Throwable error) { Context context = PlaybackAccounts.context(); if (context != null) { ProtectedDiagnostics.record(context, "Queue add all failed=" + error.getClass().getSimpleName()); } }
+        if (added > 0) { changed(); }
+        return added;
+    }
     public static Object rowKey(int index, Object song) {
         try { return "queue:" + index + ":" + id(song); }
         catch (Throwable ignored) { return "queue:" + index; }
@@ -157,9 +176,11 @@ public final class PlaybackQueue {
             changed(); return true;
         } catch (Throwable ignored) { return false; }
     }
-    public static void clearManual() {
+    public static void clearManual() { clearManual(null); }
+    /** Clear queue for the playback state of [owner] (the bound state when null). */
+    public static void clearManual(Object owner) {
         try {
-            Object state = state(null);
+            Object state = state(owner);
             synchronized (SESSIONS) {
                 Session value = SESSIONS.get(state); if (value == null) { return; } value = session(state); value.pending.clear();
                 if (value.current == null) { PlaybackReflect.call(state, "updateQueue", value.base, value.context); SESSIONS.remove(state); } else { project(value); }
@@ -174,9 +195,71 @@ public final class PlaybackQueue {
                 Session value = SESSIONS.get(state); if (value == null) { return false; } value = session(state); int skip = -1; int at = 0;
                 for (Entry entry : value.pending) { if (entry.ticket == ticket) { skip = at; break; } at++; }
                 if (skip < 0) { return false; } for (int i = 0; i < skip; i++) { value.pending.removeFirst(); } project(value);
-                return next(state, PlaybackAccounts.context());
+                boolean started = next(state, PlaybackAccounts.context());
+                // A hand-added row the listener tapped is a choice, so a pick that is still
+                // loading its list does not replace it. Automatic advance is not counted.
+                if (started && state instanceof com.music.spotui.di.CurrentSongState) {
+                    ((com.music.spotui.di.CurrentSongState) state).noteUserSelection();
+                }
+                return started;
             }
         } catch (Throwable ignored) { return false; }
+    }
+    /**
+     * Takes a metadata-only replacement of the queue this class projected, such as a filled cover
+     * or duration: the same songs at the same places, some of them in new copies. The session
+     * keeps its membership and points at the new list, so the next rebuild does not take the
+     * projected list as a new base and add the hand-added songs a second time. When the list
+     * still has the projected layout, each new copy replaces the stored entry at its own place, so
+     * two copies of one song can carry different details (such as the date each was added); a
+     * list with another layout is matched by song id.
+     */
+    public static void replacedList(Object state, List<?> before, List<?> after) {
+        if (state == null || before == null || after == null || before == after || before.size() != after.size()) { return; }
+        synchronized (SESSIONS) {
+            try {
+                Session value = SESSIONS.get(state);
+                if (value == null || value.projection != before) { return; }
+                if (replacedInPlace(value, before, after)) {
+                    @SuppressWarnings("unchecked") List<Object> list = (List<Object>) after;
+                    value.projection = list; return;
+                }
+                Map<Integer, Object> copies = new java.util.HashMap<>();
+                for (int i = 0; i < after.size(); i++) { if (before.get(i) != after.get(i)) { copies.put(id(after.get(i)), after.get(i)); } }
+                if (value.base != null) { for (int i = 0; i < value.base.size(); i++) { Object copy = copies.get(id(value.base.get(i))); if (copy != null) { value.base.set(i, copy); } } }
+                for (Entry entry : value.pending) { Object copy = copies.get(id(entry.song)); if (copy != null) { entry.song = copy; } }
+                for (Entry entry : value.history) { Object copy = copies.get(id(entry.song)); if (copy != null) { entry.song = copy; } }
+                if (value.current != null) { Object copy = copies.get(id(value.current.song)); if (copy != null) { value.current.song = copy; } }
+                @SuppressWarnings("unchecked") List<Object> list = (List<Object>) after;
+                value.projection = list;
+            } catch (Throwable ignored) { }
+        }
+    }
+    /**
+     * Replaces session entries slot by slot when [before] has the layout [project] builds: base up
+     * to the anchor, history, current, pending, then the rest of the base. Returns false, with
+     * nothing changed, when the sizes or the song ids do not match that layout.
+     */
+    private static boolean replacedInPlace(Session value, List<?> before, List<?> after) throws Exception {
+        if (value.base == null) { return false; }
+        int split = Math.max(0, Math.min(value.base.size(), value.anchor + 1));
+        List<Object> slots = new ArrayList<>(before.size());
+        slots.addAll(value.base.subList(0, split));
+        for (Entry entry : value.history) { slots.add(entry.song); }
+        if (value.current != null) { slots.add(value.current.song); }
+        for (Entry entry : value.pending) { slots.add(entry.song); }
+        slots.addAll(value.base.subList(split, value.base.size()));
+        if (slots.size() != before.size()) { return false; }
+        for (int p = 0; p < slots.size(); p++) {
+            if (id(slots.get(p)) != id(before.get(p)) || id(before.get(p)) != id(after.get(p))) { return false; }
+        }
+        int p = 0;
+        for (int i = 0; i < split; i++, p++) { if (before.get(p) != after.get(p)) { value.base.set(i, after.get(p)); } }
+        for (Entry entry : value.history) { if (before.get(p) != after.get(p)) { entry.song = after.get(p); } p++; }
+        if (value.current != null) { if (before.get(p) != after.get(p)) { value.current.song = after.get(p); } p++; }
+        for (Entry entry : value.pending) { if (before.get(p) != after.get(p)) { entry.song = after.get(p); } p++; }
+        for (int i = split; i < value.base.size(); i++, p++) { if (before.get(p) != after.get(p)) { value.base.set(i, after.get(p)); } }
+        return true;
     }
     public static boolean active(Object state) {
         synchronized (SESSIONS) { Session value = SESSIONS.get(state); return value != null && (!value.pending.isEmpty() || value.current != null); }
@@ -326,11 +409,17 @@ public final class PlaybackQueue {
                 if (value.base.isEmpty()) { SESSIONS.remove(state); return false; }
                 List<Object> base = value.base; int anchor = value.anchor; Object originalContext = value.context;
                 SESSIONS.remove(state); PlaybackReflect.call(state, "updateQueue", base, originalContext);
-                // At the end of the queue the list starts again from its first track. Recommendation
-                // radio is started by the player view model, which owns that setting. Placeholder rows
-                // are passed over; when no row in the list can play, nothing is started.
+                // Placeholder rows are passed over; when no row in the list can play, nothing is
+                // started. A row at or before the anchor means the list has ended: it starts again
+                // only with Repeat list on. Otherwise ListEnd continues with Autoplay or, for an
+                // automatic advance, stops with the first row selected; a Next the listener
+                // pressed plays the first row.
                 int index = nextPlayable(base, anchor, automatic);
                 if (index < 0) { return false; }
+                if (index <= anchor && state instanceof com.music.spotui.di.CurrentSongState && context != null) {
+                    com.music.spotui.di.CurrentSongState songState = (com.music.spotui.di.CurrentSongState) state;
+                    if (!songState.getRepeatList() && com.music.spotui.play.ListEnd.reachedEnd(songState, context, automatic)) { return true; }
+                }
                 play(vm, context, base.get(index), index); return true;
             }
         } catch (Throwable error) { Context app = PlaybackAccounts.context(); if (app != null) { ProtectedDiagnostics.record(app, "Queue next failed=" + error.getClass().getSimpleName()); } return false; }

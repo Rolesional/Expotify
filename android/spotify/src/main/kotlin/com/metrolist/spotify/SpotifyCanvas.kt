@@ -48,11 +48,15 @@ object SpotifyCanvas {
 
     /**
      * Returns the canvas video URL (…cnvs.mp4) for a track, or null when the
-     * track has no canvas / the request fails. [accessToken] is Spotify's
-     * web-player Bearer token (see [Spotify.accessToken]).
+     * service answers that the track has no canvas. A request that fails (no
+     * token, an HTTP error status or a transport error) throws
+     * [java.io.IOException], so a caller can tell a failure from a confirmed
+     * absence. [accessToken] is Spotify's web-player Bearer token (see
+     * [Spotify.accessToken]).
      */
     suspend fun canvasUrl(trackId: String, accessToken: String): String? {
-        if (trackId.isBlank() || accessToken.isBlank()) return null
+        if (trackId.isBlank()) return null
+        if (accessToken.isBlank()) throw java.io.IOException("canvas($trackId): no access token")
         val uri = "spotify:track:$trackId"
         val body = encodeRequest(uri)
         return try {
@@ -63,15 +67,16 @@ object SpotifyCanvas {
             }
             Spotify.hooks.recordNetworkRequest("canvas", trackId, resp.status.value)
             if (resp.status.value !in 200..299) {
-                log("D", "canvas($trackId) HTTP ${resp.status.value}")
-                return null
+                throw java.io.IOException("canvas($trackId) HTTP ${resp.status.value}")
             }
             val url = decodeFirstUrl(resp.readBytes())
             log("D", "canvas($trackId) -> ${url ?: "none"}")
             url
+        } catch (e: kotlin.coroutines.cancellation.CancellationException) {
+            throw e
         } catch (e: Exception) {
             log("W", "canvas($trackId) failed: ${e.message}")
-            null
+            throw e as? java.io.IOException ?: java.io.IOException(e.message, e)
         }
     }
 

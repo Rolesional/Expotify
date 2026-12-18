@@ -43,7 +43,6 @@ final class SoundProcessor extends BaseAudioProcessor {
     private long flushedAt;
     private boolean awaiting = true;
     private float known = Float.NaN, album = Float.NaN;
-    static final int[] COMBS = {1116, 1188, 1277, 1356, 1422, 1491, 1557, 1617}, PASSES = {556, 441, 341, 225};
     private SoundFx.Fx fx = SoundFx.Fx.OFF;
     private boolean fxOn;
     private int revision = -1;
@@ -54,19 +53,30 @@ final class SoundProcessor extends BaseAudioProcessor {
     private final double[][] fxCoefficients = new double[3][5];
     private final double[][] fx1 = new double[3][2], fx2 = new double[3][2];
     private int fxFilters;
-    private float[][] combLine, passLine;
-    private int[] combAt, passAt;
-    private float[] combStore;
-    private float feedback, damp, wet, dry, widen, feed, vocal, drive, driveNorm, feedLow, vocalLow, lowCoefficient;
+    /** The Sound effects reverb (mix, decay, pre-delay, damping, width). */
+    private final Reverb reverb = new Reverb();
+    private float widen, feed, vocal, drive, driveNorm, feedLow, vocalLow, lowCoefficient;
     private double panPhase, panStep, compEnv, compGain = 1, compAttack, compRelease, compThreshold, compSlope, compMakeup;
     private int compCount;
     private boolean compress;
+    /** The equalizer's Bass boost slider and the Extra bass effect (see {@link BassBoost}). */
+    private final BassBoost eqBass = new BassBoost(), fxBass = new BassBoost();
+    /** Measures each song for Automix while it is on (see {@link com.music.spotui.automix.Automix}). */
+    final com.music.spotui.automix.AutomixMeter meter = new com.music.spotui.automix.AutomixMeter();
 
     void tag(SoundFx.Tag tag) {
         SoundFx.Tag old = wanted;
         if (old == null || !old.same(tag)) wanted = tag;
         confirmed = System.nanoTime();
     }
+
+    /**
+     * The effect for the song on this processor's player. During a crossfade the two players
+     * play different songs, so each processor keeps its own; null uses the shared value.
+     */
+    private volatile SoundFx.Fx own;
+
+    void fx(SoundFx.Fx value) { own = value; }
 
     SoundFx.Tag currentTag() { return current; }
 
@@ -92,19 +102,26 @@ final class SoundProcessor extends BaseAudioProcessor {
             release = Math.exp(-1.0 / (0.12 * rate));
             slew = Math.pow(10, 6.0 / 20 / rate);
             masterStep = 1.0 / (0.7 * rate);
-            combLine = null; passLine = null;
             fx = null;
         } else {
             clearStates();
         }
         flushedAt = System.nanoTime();
         awaiting = true;
+        meter.flush(rate);
+        com.music.spotui.karaoke.Karaoke.flushed(this);
         SoundFx.poke();
+    }
+
+    @Override
+    protected void onQueueEndOfStream() {
+        meter.end();
     }
 
     @Override
     protected void onReset() {
         save();
+        meter.reset();
         rate = 0; channels = 0; encoding = 0; applied = null; current = null; awaiting = true;
         clearMeasure();
     }
@@ -121,10 +138,9 @@ final class SoundProcessor extends BaseAudioProcessor {
     private void clearFx() {
         for (double[] row : fx1) java.util.Arrays.fill(row, 0);
         for (double[] row : fx2) java.util.Arrays.fill(row, 0);
-        if (combLine != null) for (float[] line : combLine) java.util.Arrays.fill(line, 0);
-        if (passLine != null) for (float[] line : passLine) java.util.Arrays.fill(line, 0);
-        if (combStore != null) java.util.Arrays.fill(combStore, 0);
+        reverb.clear();
         feedLow = 0; vocalLow = 0; compEnv = 0; compGain = 1; compCount = 0;
+        eqBass.reset(); fxBass.reset();
     }
 
     private void clearMeasure() {
@@ -142,8 +158,13 @@ final class SoundProcessor extends BaseAudioProcessor {
         if (channels == 0) { output.put(input); output.flip(); return; }
         SoundFx.Config config = SoundFx.config;
         if (config != applied) configure(config);
-        SoundFx.Fx effects = SoundFx.fx;
+        SoundFx.Fx assigned = own;
+        SoundFx.Fx effects = assigned != null ? assigned : SoundFx.fx;
         if (effects != fx) effects(effects);
+        // The bass stages use their phone speaker tuning while the built-in speaker plays.
+        boolean onSpeaker = SoundFx.route().kind == SoundFx.SPEAKER;
+        eqBass.speaker(onSpeaker);
+        fxBass.speaker(onSpeaker);
         follow(config);
         if (revision != SoundFx.revision) { revision = SoundFx.revision; trackGain = current == null ? 1 : Math.pow(10, SoundFx.trackGainDb(current.track) / 20); }
         double fade = SoundFx.master;
@@ -152,10 +173,18 @@ final class SoundProcessor extends BaseAudioProcessor {
         if (frameBuf.length < channels) frameBuf = new float[channels];
         float[] frame = frameBuf;
         boolean measure = config.level != 0 && !awaiting;
+        boolean metering = com.music.spotui.automix.Automix.metering;
+        if (metering) {
+            SoundFx.Tag want = wanted;
+            meter.wanted(want == null ? null : want.track);
+        }
+        com.music.spotui.karaoke.KaraokeStage karaoke = com.music.spotui.karaoke.Karaoke.stageFor(this);
+        if (karaoke != null) karaoke.begin(rate);
         boolean quiet = neutral && !fxOn && trackGain == 1 && fade == 1 && master == 1 && Math.abs(goal - 1) < 1e-4 && Math.abs(gain - 1) < 1e-4;
-        if (quiet && !measure) {
+        if (quiet && !measure && karaoke == null) {
             // Nothing changes the samples: copy whole frames instead of converting each sample to
             // float and back, which gives the same bytes at a fraction of the CPU time.
+            if (metering) meter.feed(input, input.position(), frames, channels, width == 4);
             int whole = frames * width * channels;
             int limit = input.limit();
             input.limit(input.position() + whole);
@@ -167,7 +196,9 @@ final class SoundProcessor extends BaseAudioProcessor {
         }
         for (int f = 0; f < frames; f++) {
             for (int c = 0; c < channels; c++) frame[c] = width == 4 ? input.getFloat() : input.getShort() / 32768f;
+            if (metering) meter.add(frame, channels);
             if (measure) measure(frame);
+            if (karaoke != null) karaoke.process(frame, channels);
             process(frame);
             if (master != fade) master = master < fade ? Math.min(fade, master + masterStep) : Math.max(fade, master - masterStep);
             if (master != 1) for (int c = 0; c < channels; c++) frame[c] *= (float) master;
@@ -198,6 +229,14 @@ final class SoundProcessor extends BaseAudioProcessor {
             }
             frame[c] = (float) x;
         }
+        if (eqBass.active() || fxBass.active()) {
+            // The bass stages leave room for their added bass according to the level that
+            // reaches the output after the gains below.
+            double after = gain * preamp * trackGain;
+            eqBass.outputGain(after);
+            fxBass.outputGain(after);
+        }
+        if (eqBass.active()) eqBass.process(frame, Math.min(channels, 2));
         if (fxOn) effect(frame);
         if (gain < goal) gain = Math.min(goal, gain * slew);
         else if (gain > goal) gain = Math.max(goal, gain / slew);
@@ -228,20 +267,12 @@ final class SoundProcessor extends BaseAudioProcessor {
         if (rate > 0) {
             if (v[SoundFx.HIGHPASS] >= 20 && v[SoundFx.HIGHPASS] < rate * 0.45f) pass(v[SoundFx.HIGHPASS], true, rate, fxCoefficients[fxFilters++]);
             if (v[SoundFx.LOWPASS] >= 200 && v[SoundFx.LOWPASS] < rate * 0.45f) pass(v[SoundFx.LOWPASS], false, rate, fxCoefficients[fxFilters++]);
-            if (Math.abs(v[SoundFx.BASS]) >= 0.05f) shelf(90, v[SoundFx.BASS], rate, fxCoefficients[fxFilters++]);
+            // A cut stays a plain shelf; a boost uses the bass band processing in BassBoost.
+            if (v[SoundFx.BASS] <= -0.05f) shelf(90, v[SoundFx.BASS], rate, fxCoefficients[fxFilters++]);
         }
-        float amount = Math.max(0f, Math.min(1f, v[SoundFx.REVERB])), room = Math.max(0f, Math.min(1f, v[SoundFx.ROOM]));
-        wet = amount * 1.5f; dry = 1f - amount * 0.3f; feedback = 0.7f + room * 0.28f; damp = 0.2f + (1f - room) * 0.2f;
-        if (amount <= 0f) {
-            combLine = null; passLine = null; combAt = null; passAt = null; combStore = null;
-        } else if (rate > 0 && combLine == null) {
-            double scale = rate / 44100.0;
-            combLine = new float[16][]; passLine = new float[8][]; combAt = new int[16]; passAt = new int[8]; combStore = new float[16];
-            for (int side = 0; side < 2; side++) {
-                for (int i = 0; i < 8; i++) combLine[side * 8 + i] = new float[(int) Math.round((COMBS[i] + side * 23) * scale)];
-                for (int i = 0; i < 4; i++) passLine[side * 4 + i] = new float[(int) Math.round((PASSES[i] + side * 23) * scale)];
-            }
-        }
+        fxBass.configure(Math.max(0f, v[SoundFx.BASS]), rate);
+        float amount = Math.max(0f, Math.min(1f, v[SoundFx.REVERB]));
+        reverb.configure(rate, amount, v[SoundFx.ROOM], v[SoundFx.PREDELAY], v[SoundFx.DAMPING], v[SoundFx.REVERB_WIDTH]);
         widen = Math.max(-1f, Math.min(1f, v[SoundFx.WIDTH]));
         feed = Math.max(0f, Math.min(1f, v[SoundFx.CROSSFEED])) * 0.45f;
         vocal = Math.max(0f, Math.min(1f, v[SoundFx.VOCAL]));
@@ -255,13 +286,14 @@ final class SoundProcessor extends BaseAudioProcessor {
             compThreshold = -12 - 16 * squeeze; compSlope = 1 - 1 / (1.5 + 3.5 * squeeze); compMakeup = -compThreshold * compSlope * 0.55;
             compAttack = 1 - Math.exp(-1.0 / (0.008 * rate)); compRelease = 1 - Math.exp(-1.0 / (0.3 * rate));
         } else { compGain = 1; compEnv = 0; }
-        fxOn = fxFilters > 0 || amount > 0 || widen != 0 || feed > 0 || vocal > 0 || drive > 0 || panStep > 0 || compress;
+        fxOn = fxFilters > 0 || fxBass.active() || amount > 0 || widen != 0 || feed > 0 || vocal > 0 || drive > 0 || panStep > 0 || compress;
         for (double[] row : fx1) java.util.Arrays.fill(row, 0);
         for (double[] row : fx2) java.util.Arrays.fill(row, 0);
     }
 
     private void effect(float[] frame) {
         int count = Math.min(channels, 2);
+        if (fxBass.active()) fxBass.process(frame, count);
         for (int c = 0; c < count; c++) {
             double x = frame[c];
             for (int i = 0; i < fxFilters; i++) {
@@ -293,28 +325,10 @@ final class SoundProcessor extends BaseAudioProcessor {
                 l = a; r = b;
             }
         }
-        if (wet > 0 && combLine != null) {
-            float input = (l + r) * 0.015f, outL = 0, outR = 0;
-            for (int side = 0; side < 2; side++) {
-                float out = 0;
-                for (int i = 0; i < 8; i++) {
-                    int n = side * 8 + i; float[] line = combLine[n]; int at = combAt[n];
-                    float value = line[at];
-                    combStore[n] = value * (1 - damp) + combStore[n] * damp;
-                    line[at] = input + combStore[n] * feedback;
-                    combAt[n] = at + 1 == line.length ? 0 : at + 1;
-                    out += value;
-                }
-                for (int i = 0; i < 4; i++) {
-                    int n = side * 4 + i; float[] line = passLine[n]; int at = passAt[n];
-                    float buffered = line[at], next = buffered - out;
-                    line[at] = out + buffered * 0.5f;
-                    passAt[n] = at + 1 == line.length ? 0 : at + 1;
-                    out = next;
-                }
-                if (side == 0) outL = out; else outR = out;
-            }
-            l = l * dry + (outL * 0.85f + outR * 0.15f) * wet; r = r * dry + (outR * 0.85f + outL * 0.15f) * wet;
+        if (reverb.on()) {
+            reverb.run(l, r);
+            float keep = reverb.dry();
+            l = l * keep + reverb.outL; r = r * keep + reverb.outR;
         }
         if (panStep > 0 && count > 1) {
             panPhase += panStep; if (panPhase > 2 * Math.PI) panPhase -= 2 * Math.PI;
@@ -384,6 +398,7 @@ final class SoundProcessor extends BaseAudioProcessor {
         SoundFx.Tag tag = wanted;
         if (awaiting && tag != null && confirmed > flushedAt) {
             awaiting = false;
+            meter.track(tag.track);
             if (current == null || !current.same(tag)) {
                 save();
                 clearMeasure();
@@ -433,10 +448,11 @@ final class SoundProcessor extends BaseAudioProcessor {
                 if (Math.abs(g) < 0.05f || SoundFx.BANDS[i] >= rate * 0.45f) continue;
                 peaking(SoundFx.BANDS[i], g, 1.41, rate, coefficients[filters++]);
             }
-            if (Math.abs(config.bass) >= 0.05f && filters < MAX_FILTERS) shelf(105, config.bass, rate, coefficients[filters++]);
+            if (config.bass <= -0.05f && filters < MAX_FILTERS) shelf(105, config.bass, rate, coefficients[filters++]);
         }
+        eqBass.configure(config.eq ? Math.max(0f, config.bass) : 0f, rate);
         preamp = config.eq ? (float) Math.pow(10, config.preamp / 20) : 1f;
-        neutral = filters == 0 && !mono && left == 1f && right == 1f && preamp == 1f;
+        neutral = filters == 0 && !eqBass.active() && !mono && left == 1f && right == 1f && preamp == 1f;
         for (double[] row : state1) java.util.Arrays.fill(row, 0);
         for (double[] row : state2) java.util.Arrays.fill(row, 0);
     }

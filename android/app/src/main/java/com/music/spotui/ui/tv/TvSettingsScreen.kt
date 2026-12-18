@@ -59,7 +59,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.music.spotui.connect.ConnectManager
-import com.music.spotui.data.api.Api
 import com.music.spotui.data.api.SpotifySession
 import com.music.spotui.data.entity.AccountModel
 import com.music.spotui.orpheon.OrpheonRuntime
@@ -98,11 +97,12 @@ private enum class TvSettingsCategory(val label: String) {
  * - Adjust audio quality, Spotify Connect, or sign out.
  */
 @Composable
-fun TvSettingsScreen(
+internal fun TvSettingsScreen(
     account: AccountModel,
     onBack: () -> Unit,
     onOpenPairing: () -> Unit,
     onLoggedOut: () -> Unit,
+    accountScope: com.music.spotui.data.api.Api.HomeCache.Scope? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -467,12 +467,20 @@ fun TvSettingsScreen(
                             TvFocusableSurface(
                                 onClick = {
                                     // Clears the stored session and the sign-in pages' cookies, so
-                                    // signing in again asks for the account.
-                                    tvSignOut(context)
-                                    TvSyncStore.savePairedPhone(context, null)
-                                    PhoneDownloadCatalog.clear(context)
-                                    Api.HomeCache.clear(context)
-                                    onLoggedOut()
+                                    // signing in again asks for the account. Clearing the session
+                                    // also retires the account data held in memory; the login's
+                                    // offline catalog and queued like changes are removed as well
+                                    // (see tvSignOut). The Log out is for the account this card
+                                    // shows: when another session was installed since (a paired
+                                    // phone's update), nothing is cleared or unpaired (H37).
+                                    val expected = accountScope ?: com.music.spotui.data.api.Api.HomeCache.scope(context)
+                                    if (tvSignOut(context, expected) == null) {
+                                        statusBanner = "The account changed, or Log out could not be finished. Check the account and try again."
+                                    } else {
+                                        TvSyncStore.savePairedPhone(context, null)
+                                        PhoneDownloadCatalog.clear(context)
+                                        onLoggedOut()
+                                    }
                                 },
                                 shape = CircleShape,
                                 containerColor = ZiroRed.copy(alpha = 0.24f),

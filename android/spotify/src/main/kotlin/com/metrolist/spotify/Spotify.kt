@@ -14,6 +14,7 @@ package com.metrolist.spotify
 import com.metrolist.spotify.models.SpotifyAlbum
 import com.metrolist.spotify.models.SpotifyArtist
 import com.metrolist.spotify.models.SpotifyAudioAnalysis
+import com.metrolist.spotify.models.SpotifyCopyright
 import com.metrolist.spotify.models.SpotifyImage
 import com.metrolist.spotify.models.SpotifyPaging
 import com.metrolist.spotify.models.SpotifyPlaylist
@@ -37,9 +38,11 @@ import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.parameter
 import io.ktor.client.request.post
+import io.ktor.client.request.request
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
+import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.TextContent
 import io.ktor.serialization.kotlinx.json.json
@@ -159,10 +162,15 @@ object Spotify {
         }
     }
 
+    /**
+     * A failed request. [graphQlError] is set when the server answered with success but the
+     * GraphQL answer reported an error; [statusCode] is then 400 and does not come from the server.
+     */
     class SpotifyException(
         val statusCode: Int,
         override val message: String,
         val retryAfterSec: Long = 0,
+        val graphQlError: Boolean = false,
     ) : Exception(message)
 
     @Volatile
@@ -303,7 +311,7 @@ object Spotify {
         for (attempt in 0 until maxRetries) {
             log(
                 "D",
-                "GQL POST $operationName (token: ${token.take(8)}...)" +
+                "GQL POST $operationName" +
                     if (attempt > 0) " [retry $attempt]" else "",
             )
 
@@ -351,7 +359,7 @@ object Spotify {
                     return GqlResult(json = null, isPersistedQueryNotFound = true)
                 }
                 log("E", "GQL $operationName returned error: $errorMsg")
-                throw SpotifyException(400, "GraphQL: $errorMsg")
+                throw SpotifyException(400, "GraphQL: $errorMsg", graphQlError = true)
             }
 
             return GqlResult(json = responseJson, isPersistedQueryNotFound = false)
@@ -391,7 +399,7 @@ object Spotify {
             }
             log(
                 "D",
-                "REST GET $endpoint (token: ${token.take(8)}...)" +
+                "REST GET $endpoint" +
                     if (attempt > 0) " [retry $attempt]" else "",
             )
             val response =
@@ -501,6 +509,9 @@ object Spotify {
             durationMs = parseGqlTrackDurationMs(trackData),
             uri = uri.ifEmpty { null },
             isPlayable = trackData.obj("playability")?.bool("playable"),
+            // Album track lists (getAlbum) carry the position of each track on its release.
+            trackNumber = trackData.int("trackNumber")?.takeIf { it > 0 },
+            discNumber = trackData.int("discNumber")?.takeIf { it > 0 },
         )
     }
 
@@ -1369,6 +1380,24 @@ object Spotify {
         newDescription: String? = null,
     ): Result<Unit> =
         runCatching {
+            if (newName == null && newDescription == null) return@runCatching
+            // The playlist service's attribute change is tried first, as the web player uses it;
+            // the catalog mutation remains as a fallback.
+            val direct = runCatching {
+                val token = accessToken ?: throw SpotifyException(401, "Not authenticated")
+                postListAttributes(
+                    playlistId = playlistId,
+                    token = token,
+                    category = "playlist-details",
+                    values = playlistDetailValues(newName, newDescription),
+                    noValue = playlistDetailNoValue(newDescription),
+                )
+            }
+            if (direct.isSuccess) {
+                log("D", "editPlaylistAttributes: updated $playlistId through the playlist service")
+                return@runCatching
+            }
+            log("W", "editPlaylistAttributes: playlist service refused (${direct.exceptionOrNull()?.message}), trying the catalog mutation")
             val vars = buildJsonObject {
                 put("playlistUri", "spotify:playlist:$playlistId")
                 if (newName != null) put("newName", newName)
@@ -1379,6 +1408,445 @@ object Spotify {
                 variables = vars,
             )
             log("D", "editPlaylistAttributes: updated $playlistId (name=$newName)")
+        }
+
+    /**
+     * The attribute values for a name or description change. A blank description is not sent as
+     * a value; it is cleared through [playlistDetailNoValue] instead.
+     */
+    internal fun playlistDetailValues(name: String?, description: String?): JsonObject = buildJsonObject {
+        if (name != null) put("name", name)
+        if (!description.isNullOrEmpty()) put("description", description)
+        putJsonArray("formatAttributes") {}
+        putJsonArray("pictureSize") {}
+    }
+
+    /** The attributes to clear: the description (kind 2) when it is set to an empty text. */
+    internal fun playlistDetailNoValue(description: String?): List<Int> =
+        if (description != null && description.isEmpty()) listOf(2) else emptyList()
+
+    /**
+     * Applies one attribute change to [playlistId] through the playlist service's changes
+     * endpoint: an UPDATE_LIST_ATTRIBUTES operation (kind 6) with [values], clearing [noValue].
+     */
+    private suspend fun postListAttributes(
+        playlistId: String,
+        token: String,
+        category: String,
+        values: JsonObject,
+        noValue: List<Int>,
+    ) {
+        val changes = buildJsonObject {
+            putJsonArray("deltas") {
+                add(
+                    buildJsonObject {
+                        putJsonArray("ops") {
+                            add(
+                                buildJsonObject {
+                                    put("kind", 6)
+                                    putJsonObject("updateListAttributes") {
+                                        putJsonObject("newAttributes") {
+                                            put("values", values)
+                                            putJsonArray("noValue") { noValue.forEach { add(it) } }
+                                        }
+                                    }
+                                },
+                            )
+                        }
+                        putJsonObject("info") {
+                            putJsonObject("source") { put("client", 5) }
+                        }
+                    },
+                )
+            }
+            put("wantResultingRevisions", false)
+            put("wantSyncResult", false)
+            putJsonArray("nonces") {}
+        }
+        val changed = gqlClient.post("https://spclient.wg.spotify.com/playlist/v2/playlist/$playlistId/changes") {
+            header("Authorization", "Bearer $token")
+            setBody(TextContent(changes.toString(), ContentType.Application.Json.withParameter("charset", "UTF-8")))
+        }
+        hooks.recordNetworkRequest(category, playlistId, changed.status.value)
+        if (changed.status.value !in 200..299) {
+            throw SpotifyException(changed.status.value, "playlist attribute change HTTP ${changed.status.value}")
+        }
+    }
+
+    /** Who added one item of a playlist, as the playlist's contents report it. */
+    data class PlaylistAdder(
+        val itemUri: String,
+        val uid: String?,
+        val userUri: String,
+        val name: String,
+        val image: String,
+    )
+
+    /**
+     * Who added each item of [playlistId], read page by page from the playlist contents (up to
+     * [maxItems] items). Items without a user (for example those added by an automated
+     * playlist) are left out.
+     */
+    suspend fun playlistAdders(playlistId: String, maxItems: Int = 1000): Result<List<PlaylistAdder>> =
+        runCatching {
+            val out = ArrayList<PlaylistAdder>()
+            var offset = 0
+            while (offset < maxItems) {
+                val vars = buildJsonObject {
+                    put("uri", "spotify:playlist:$playlistId")
+                    put("offset", offset)
+                    put("limit", 100)
+                    put("enableWatchFeedEntrypoint", false)
+                }
+                val content = graphqlPost(operationName = "fetchPlaylist", variables = vars)
+                    .obj("data")?.obj("playlistV2")?.obj("content")
+                    ?: throw SpotifyException(500, "No content in fetchPlaylist response")
+                val items = content.arr("items") ?: break
+                out += parsePlaylistAdders(items)
+                val total = content.int("totalCount") ?: 0
+                offset += items.size
+                if (items.isEmpty() || offset >= total) break
+            }
+            log("D", "playlistAdders: ${out.size} items with a user in $playlistId")
+            out
+        }
+
+    /** What the signed-in user may do with a playlist, as the playlist itself reports it. */
+    data class PlaylistAccess(
+        val ownerId: String,
+        val canEditItems: Boolean,
+        val canEditMetadata: Boolean,
+        val canAdministratePermissions: Boolean,
+        val memberCount: Int,
+        /** The playlist's base permission ([PlaylistPermission]), or null when the answer has none. */
+        val basePermission: String? = null,
+    )
+
+    /**
+     * Reads the signed-in user's capabilities on [playlistId] with the user's own token, so the
+     * answer describes this user rather than an anonymous visitor.
+     */
+    suspend fun playlistAccess(playlistId: String): Result<PlaylistAccess> =
+        runCatching {
+            val vars = buildJsonObject {
+                put("uri", "spotify:playlist:$playlistId")
+                put("offset", 0)
+                put("limit", 1)
+                put("enableWatchFeedEntrypoint", false)
+            }
+            val playlist = graphqlPost(operationName = "fetchPlaylist", variables = vars, allowPublicToken = false)
+                .obj("data")?.obj("playlistV2")
+                ?: throw SpotifyException(500, "Invalid fetchPlaylist response")
+            parsePlaylistAccess(playlist)
+        }
+
+    /** Reads [PlaylistAccess] from a `playlistV2` object. Missing capabilities count as not allowed. */
+    internal fun parsePlaylistAccess(playlist: JsonObject): PlaylistAccess {
+        val caps = playlist.obj("currentUserCapabilities")
+        val members = playlist.obj("members")
+        return PlaylistAccess(
+            ownerId = playlist.obj("ownerV2")?.obj("data")?.str("uri").orEmpty().substringAfterLast(":"),
+            canEditItems = caps?.bool("canEditItems") == true,
+            canEditMetadata = caps?.bool("canEditMetadata") == true,
+            canAdministratePermissions = caps?.bool("canAdministratePermissions") == true,
+            memberCount = members?.int("totalCount") ?: members?.arr("items")?.size ?: 0,
+            basePermission = playlist.str("basePermission")?.takeIf { it.isNotBlank() },
+        )
+    }
+
+    /**
+     * The base permission levels of a playlist, as the playlist-permission service names them:
+     * who may open the playlist without being a member.
+     */
+    object PlaylistPermission {
+        /** Anyone with the link can open the playlist (a public playlist). */
+        const val PUBLIC = "VIEWER"
+
+        /** Only the owner and members can open it (a private playlist). */
+        const val PRIVATE = "BLOCKED"
+
+        /** Anyone with the link can add songs (a collaborative playlist). */
+        const val COLLABORATIVE = "CONTRIBUTOR"
+    }
+
+    /**
+     * Reads the base permission of [playlistId] ([PlaylistPermission]) with the signed-in user's
+     * token: from the playlist itself, else from the playlist-permission service. Null when
+     * neither reports it.
+     */
+    suspend fun playlistBasePermission(playlistId: String): Result<String?> =
+        runCatching {
+            playlistAccess(playlistId).getOrNull()?.basePermission?.let { return@runCatching it }
+            val token = accessToken ?: throw SpotifyException(401, "Not authenticated")
+            val response = gqlClient.get(
+                "https://spclient.wg.spotify.com/playlist-permission/v1/playlist/$playlistId/permission/base",
+            ) {
+                header("Authorization", "Bearer $token")
+                header("Accept", "application/json")
+            }
+            hooks.recordNetworkRequest("playlist-permission", playlistId, response.status.value)
+            if (response.status.value !in 200..299) return@runCatching null
+            parseBasePermission(response.bodyAsText())
+        }
+
+    /** The revision of [playlistId]'s current base permission, or null when it has none yet. */
+    private suspend fun baseRevision(token: String, url: String, playlistId: String): String? {
+        val response = gqlClient.get(url) {
+            header("Authorization", "Bearer $token")
+            header("Accept", "application/json")
+        }
+        hooks.recordNetworkRequest("playlist-permission", playlistId, response.status.value)
+        if (response.status.value !in 200..299) return null
+        return parseBaseRevision(response.bodyAsText())
+    }
+
+    /** Reads the revision from a playlist-permission answer, in the same places as [parseBasePermission]. */
+    internal fun parseBaseRevision(text: String): String? {
+        val root = runCatching { json.parseToJsonElement(text).jsonObject }.getOrNull() ?: return null
+        return sequenceOf(root, root.obj("permission"), root.obj("basePermission"), root.obj("resultingPermission"))
+            .filterNotNull()
+            .firstNotNullOfOrNull { it.str("revision")?.takeIf(String::isNotBlank) }
+    }
+
+    /**
+     * Reads a permission level from a playlist-permission answer: a bare permission
+     * (`{"permissionLevel":…}`) or one wrapped in `permission`, `basePermission` or
+     * `resultingPermission`.
+     */
+    internal fun parseBasePermission(text: String): String? {
+        val root = runCatching { json.parseToJsonElement(text).jsonObject }.getOrNull() ?: return null
+        val holder = sequenceOf(root, root.obj("permission"), root.obj("basePermission"), root.obj("resultingPermission"))
+            .filterNotNull()
+            .firstOrNull { !it.str("permissionLevel").isNullOrBlank() }
+        return holder?.str("permissionLevel")
+    }
+
+    /**
+     * Makes [playlistId] public or private as the web player's "Make public" and "Make private"
+     * do: the playlist-permission service sets the base permission to [PlaylistPermission.PUBLIC]
+     * or [PlaylistPermission.PRIVATE]. A playlist made private is also taken off the user's
+     * profile when the library lists it there; that second step is logged and does not fail the
+     * change. Only the owner may do this.
+     */
+    suspend fun setPlaylistPublic(playlistId: String, public: Boolean): Result<Unit> =
+        runCatching {
+            val token = accessToken ?: throw SpotifyException(401, "Not authenticated")
+            val level = if (public) PlaylistPermission.PUBLIC else PlaylistPermission.PRIVATE
+            val url = "https://spclient.wg.spotify.com/playlist-permission/v1/playlist/$playlistId/permission/base"
+            // Once a base permission has been set, the service accepts a change only with the
+            // revision it was read at (it answers 409 otherwise), so the current one is read first.
+            suspend fun send(revision: String?): io.ktor.client.statement.HttpResponse {
+                val body = buildJsonObject {
+                    put("permissionLevel", level)
+                    if (!revision.isNullOrBlank()) put("revision", revision)
+                }.toString()
+                var answer = gqlClient.request(url) {
+                    method = HttpMethod.Put
+                    header("Authorization", "Bearer $token")
+                    header("Accept", "application/json")
+                    setBody(TextContent(body, ContentType.Application.Json.withParameter("charset", "UTF-8")))
+                }
+                if (answer.status.value == 404 || answer.status.value == 405) {
+                    // The service has taken this change as a POST as well; try it once.
+                    answer = gqlClient.post(url) {
+                        header("Authorization", "Bearer $token")
+                        header("Accept", "application/json")
+                        setBody(TextContent(body, ContentType.Application.Json.withParameter("charset", "UTF-8")))
+                    }
+                }
+                return answer
+            }
+            var response = send(baseRevision(token, url, playlistId))
+            if (response.status.value == 409) {
+                log("W", "setPlaylistPublic($playlistId): 409, reading the revision again")
+                response = send(baseRevision(token, url, playlistId))
+            }
+            hooks.recordNetworkRequest("playlist-visibility", playlistId, response.status.value)
+            if (response.status.value !in 200..299) {
+                throw SpotifyException(response.status.value, "base permission HTTP ${response.status.value}: ${response.bodyAsText().take(160)}")
+            }
+            log("D", "setPlaylistPublic($playlistId, $public) OK")
+            if (!public) {
+                runCatching { removeFromProfile(token, playlistId) }
+                    .onFailure { log("W", "setPlaylistPublic($playlistId): profile listing kept: ${it.message}") }
+            }
+        }
+
+    /**
+     * Clears the "public" item attribute of [playlistId] in the user's rootlist, which is what
+     * lists a playlist on the profile. The rootlist is read first so the change names the
+     * playlist's current position and the revision it was read at; nothing is sent when the
+     * playlist is not listed on the profile.
+     */
+    private suspend fun removeFromProfile(token: String, playlistId: String) {
+        val user = java.net.URLEncoder.encode(currentUserId(), "UTF-8")
+        val uri = "spotify:playlist:$playlistId"
+        val listed = gqlClient.get(
+            "https://spclient.wg.spotify.com/playlist/v2/user/$user/rootlist?decorate=revision,attributes&from=0&length=10000",
+        ) {
+            header("Authorization", "Bearer $token")
+            header("Accept", "application/json")
+        }
+        hooks.recordNetworkRequest("playlist-rootlist-read", playlistId, listed.status.value)
+        if (listed.status.value !in 200..299) throw SpotifyException(listed.status.value, "rootlist read HTTP ${listed.status.value}")
+        val entry = profileEntry(listed.bodyAsText(), uri) ?: return
+        val changed = gqlClient.post("https://spclient.wg.spotify.com/playlist/v2/user/$user/rootlist/changes") {
+            header("Authorization", "Bearer $token")
+            setBody(TextContent(profileRemovalChanges(entry).toString(), ContentType.Application.Json.withParameter("charset", "UTF-8")))
+        }
+        hooks.recordNetworkRequest("playlist-unpublish", playlistId, changed.status.value)
+        if (changed.status.value !in 200..299) throw SpotifyException(changed.status.value, "rootlist change HTTP ${changed.status.value}")
+    }
+
+    /** Where a playlist listed on the profile sits in the rootlist, and the revision it was read at. */
+    internal data class ProfileEntry(val revision: String, val index: Int, val uri: String)
+
+    /**
+     * Finds [uri] in a rootlist answer and returns its position when its "public" item attribute
+     * is set. Null when the playlist is missing, not listed on the profile, or the answer has no
+     * revision to base a change on.
+     */
+    internal fun profileEntry(rootlist: String, uri: String): ProfileEntry? {
+        val root = runCatching { json.parseToJsonElement(rootlist).jsonObject }.getOrNull() ?: return null
+        val revision = root.str("revision")?.takeIf { it.isNotBlank() } ?: return null
+        val contents = root.obj("contents") ?: return null
+        val items = contents.arr("items") ?: return null
+        val at = items.indexOfFirst { runCatching { it.jsonObject.str("uri") }.getOrNull() == uri }
+        if (at < 0) return null
+        if (items[at].jsonObject.obj("attributes")?.bool("public") != true) return null
+        return ProfileEntry(revision, (contents.int("pos") ?: 0) + at, uri)
+    }
+
+    /** The rootlist change that clears the "public" item attribute at [entry]'s position. */
+    internal fun profileRemovalChanges(entry: ProfileEntry): JsonObject = buildJsonObject {
+        put("baseRevision", entry.revision)
+        putJsonArray("deltas") {
+            add(
+                buildJsonObject {
+                    putJsonArray("ops") {
+                        add(
+                            buildJsonObject {
+                                put("kind", 5)
+                                putJsonObject("updateItemAttributes") {
+                                    put("index", entry.index)
+                                    putJsonObject("newAttributes") {
+                                        putJsonObject("values") { put("public", false) }
+                                        putJsonArray("noValue") {}
+                                    }
+                                }
+                            },
+                        )
+                    }
+                    putJsonObject("info") {
+                        putJsonObject("source") { put("client", 5) }
+                    }
+                },
+            )
+        }
+        put("wantResultingRevisions", false)
+        put("wantSyncResult", false)
+        putJsonArray("nonces") {}
+    }
+
+    /**
+     * Reads the adding user of each playlist item in [items] (the `items` array of a
+     * fetchPlaylist content page). The smallest avatar picture is kept, since it is shown small.
+     */
+    internal fun parsePlaylistAdders(items: JsonArray): List<PlaylistAdder> =
+        items.mapNotNull { element ->
+            val item = runCatching { element.jsonObject }.getOrNull() ?: return@mapNotNull null
+            val user = item.obj("addedBy")?.obj("data") ?: return@mapNotNull null
+            if (user.str("__typename") != "User") return@mapNotNull null
+            val wrapper = item.obj("itemV2")
+            val itemUri = wrapper?.str("_uri") ?: wrapper?.obj("data")?.str("uri") ?: return@mapNotNull null
+            val name = user.str("name")?.takeIf { it.isNotBlank() } ?: user.str("username").orEmpty()
+            if (name.isBlank()) return@mapNotNull null
+            val avatar = user.obj("avatar")?.arr("sources")
+                ?.mapNotNull { runCatching { it.jsonObject }.getOrNull() }
+                ?.filter { !it.str("url").isNullOrBlank() }
+                ?.minByOrNull { it["width"]?.jsonPrimitive?.intOrNull ?: 10_000 }
+                ?.str("url").orEmpty()
+            PlaylistAdder(
+                itemUri = itemUri,
+                uid = item.str("uid"),
+                userUri = user.str("uri").orEmpty(),
+                name = name,
+                image = avatar,
+            )
+        }
+
+    /**
+     * Replaces the cover picture of [playlistId] with [jpeg], in the three steps the web player
+     * uses: the picture is uploaded to the image service, registered with the playlist, and
+     * then set as the playlist's picture attribute.
+     */
+    suspend fun setPlaylistCover(playlistId: String, jpeg: ByteArray): Result<Unit> =
+        runCatching {
+            val token = accessToken ?: throw SpotifyException(401, "Not authenticated")
+            val uploaded = gqlClient.post("https://image-upload.spotify.com/v4/playlist") {
+                header("Authorization", "Bearer $token")
+                setBody(io.ktor.http.content.ByteArrayContent(jpeg, ContentType.Image.JPEG))
+            }
+            hooks.recordNetworkRequest("playlist-image-upload", playlistId, uploaded.status.value)
+            val uploadText = uploaded.bodyAsText()
+            if (uploaded.status.value !in 200..299) {
+                throw SpotifyException(uploaded.status.value, "image upload HTTP ${uploaded.status.value}")
+            }
+            val uploadToken = runCatching { json.parseToJsonElement(uploadText).jsonObject.str("uploadToken") }.getOrNull()
+                ?: throw SpotifyException(500, "image upload returned no token")
+
+            val registerBody = buildJsonObject { put("uploadToken", uploadToken) }
+            val registered = gqlClient.post("https://spclient.wg.spotify.com/playlist/v2/playlist/$playlistId/register-image") {
+                header("Authorization", "Bearer $token")
+                setBody(TextContent(registerBody.toString(), ContentType.Application.Json.withParameter("charset", "UTF-8")))
+            }
+            hooks.recordNetworkRequest("playlist-image-register", playlistId, registered.status.value)
+            val registerText = registered.bodyAsText()
+            if (registered.status.value !in 200..299) {
+                throw SpotifyException(registered.status.value, "image register HTTP ${registered.status.value}")
+            }
+            val picture = runCatching { json.parseToJsonElement(registerText).jsonObject.str("picture") }.getOrNull()
+                ?: throw SpotifyException(500, "image register returned no picture")
+
+            postListAttributes(
+                playlistId = playlistId,
+                token = token,
+                category = "playlist-image-set",
+                values = buildJsonObject {
+                    put("picture", picture)
+                    putJsonArray("formatAttributes") {}
+                    putJsonArray("pictureSize") {}
+                },
+                noValue = emptyList(),
+            )
+            log("D", "setPlaylistCover: updated $playlistId (${jpeg.size} bytes)")
+        }
+
+    /**
+     * A link that invites people to add songs to [playlistId]: a contributor grant from the
+     * playlist permission service, valid for seven days, appended to the playlist's address.
+     */
+    suspend fun playlistInviteLink(playlistId: String): Result<String> =
+        runCatching {
+            val token = accessToken ?: throw SpotifyException(401, "Not authenticated")
+            val body = buildJsonObject {
+                putJsonObject("permission") { put("permissionLevel", "CONTRIBUTOR") }
+                put("ttlMs", 604_800_000L)
+            }
+            val response = gqlClient.post(
+                "https://spclient.wg.spotify.com/playlist-permission/v1/playlist/$playlistId/permission-grant",
+            ) {
+                header("Authorization", "Bearer $token")
+                setBody(TextContent(body.toString(), ContentType.Application.Json.withParameter("charset", "UTF-8")))
+            }
+            hooks.recordNetworkRequest("playlist-invite", playlistId, response.status.value)
+            val text = response.bodyAsText()
+            if (response.status.value !in 200..299) {
+                throw SpotifyException(response.status.value, "permission grant HTTP ${response.status.value}")
+            }
+            val grant = runCatching { json.parseToJsonElement(text).jsonObject.str("token") }.getOrNull()
+                ?: throw SpotifyException(500, "permission grant returned no token")
+            "https://open.spotify.com/playlist/$playlistId?pt=" + java.net.URLEncoder.encode(grant, "UTF-8")
         }
 
     /**
@@ -1504,6 +1972,127 @@ object Spotify {
             authenticatedGet<SpotifyTrack>("tracks/$trackId", allowPublicToken = true)
         }
 
+    // ── Track metadata in batches (GQL: decorateContextTracks) ──────────
+
+    /**
+     * Name, artists (with ids), album (with id, name and cover art) and length of up to
+     * [TRACKS_PER_DECORATE] tracks in one catalog request. This is the query the web player uses
+     * to fill in the rows of a context. It answers for the anonymous catalog token too, so it can
+     * be used before or without a sign-in. Ids that Spotify does not return are left out of the
+     * result.
+     */
+    suspend fun tracksMetadata(trackIds: List<String>): Result<List<SpotifyTrack>> =
+        runCatching {
+            val ids = trackIds.filter { it.isNotBlank() }.distinct()
+            require(ids.size <= TRACKS_PER_DECORATE) { "At most $TRACKS_PER_DECORATE tracks per request" }
+            if (ids.isEmpty()) return@runCatching emptyList()
+            val response = graphqlPost(
+                operationName = "decorateContextTracks",
+                variables = buildJsonObject {
+                    putJsonArray("uris") { ids.forEach { add("spotify:track:$it") } }
+                },
+                allowPublicToken = true,
+            )
+            response.obj("data")?.arr("tracks").orEmpty().mapNotNull { element ->
+                val data = runCatching { element.jsonObject }.getOrNull() ?: return@mapNotNull null
+                if (data.str("__typename") != "Track") return@mapNotNull null
+                parseGqlTrack(data).takeIf { it.id.isNotBlank() }
+            }
+        }
+
+    /** The most tracks [tracksMetadata] sends in one request. */
+    const val TRACKS_PER_DECORATE = 50
+
+    // ── The account's top artists and tracks (GQL: userTopContent) ──────
+
+    /** The account's top artists and tracks for one time range, in Spotify's order. */
+    data class TopContent(
+        val artists: List<SpotifyArtist>,
+        val tracks: List<SpotifyTrack>,
+    )
+
+    /**
+     * The signed-in account's top artists and tracks, as the web player's profile page shows
+     * them. [timeRange] is `SHORT_TERM` (about four weeks), `MID_TERM` (about six months) or
+     * `LONG_TERM` (about a year). Spotify returns a ranking, not listening time or play counts.
+     *
+     * Needs the account's own token: the anonymous catalog token is refused for this query.
+     * When the catalog query fails for any reason other than a missing sign-in, the REST
+     * endpoints `me/top/artists` and `me/top/tracks` are asked instead.
+     */
+    suspend fun userTopContent(
+        timeRange: String,
+        artistLimit: Int = 10,
+        trackLimit: Int = 10,
+    ): Result<TopContent> =
+        runCatching {
+            try {
+                val response = graphqlPost(
+                    operationName = "userTopContent",
+                    variables = buildJsonObject {
+                        put("includeTopArtists", artistLimit > 0)
+                        putJsonObject("topArtistsInput") {
+                            put("offset", 0)
+                            put("limit", artistLimit.coerceAtLeast(1))
+                            put("sortBy", "AFFINITY")
+                            put("timeRange", timeRange)
+                        }
+                        put("includeTopTracks", trackLimit > 0)
+                        putJsonObject("topTracksInput") {
+                            put("offset", 0)
+                            put("limit", trackLimit.coerceAtLeast(1))
+                            put("sortBy", "AFFINITY")
+                            put("timeRange", timeRange)
+                        }
+                    },
+                )
+                val profile = response.obj("data")?.obj("me")?.obj("profile")
+                    ?: throw SpotifyException(401, "userTopContent returned no profile")
+                parseTopContent(profile)
+            } catch (e: SpotifyException) {
+                if (e.statusCode == 401) throw e
+                log("W", "GQL userTopContent failed, falling back to REST: ${e.message}")
+                val restRange = when (timeRange) {
+                    "SHORT_TERM" -> "short_term"
+                    "LONG_TERM" -> "long_term"
+                    else -> "medium_term"
+                }
+                TopContent(
+                    artists = if (artistLimit > 0) {
+                        topArtists(restRange, artistLimit).getOrThrow().items
+                    } else {
+                        emptyList()
+                    },
+                    tracks = if (trackLimit > 0) {
+                        topTracks(restRange, trackLimit).getOrThrow().items
+                    } else {
+                        emptyList()
+                    },
+                )
+            }
+        }
+
+    /** Reads the `topArtists` and `topTracks` pages of a `userTopContent` profile. */
+    private fun parseTopContent(profile: JsonObject): TopContent {
+        val artists = profile.obj("topArtists")?.arr("items").orEmpty().mapNotNull { element ->
+            val data = runCatching { element.jsonObject.obj("data") }.getOrNull() ?: return@mapNotNull null
+            if (data.str("__typename") != "Artist") return@mapNotNull null
+            val uri = data.str("uri") ?: return@mapNotNull null
+            SpotifyArtist(
+                id = uri.substringAfterLast(":"),
+                name = data.obj("profile")?.str("name") ?: "",
+                images = parseGqlImages(data.obj("visuals")?.obj("avatarImage")?.arr("sources")),
+                uri = uri,
+            )
+        }
+        val tracks = profile.obj("topTracks")?.arr("items").orEmpty().mapNotNull { element ->
+            val data = runCatching { element.jsonObject.obj("data") }.getOrNull() ?: return@mapNotNull null
+            if (data.str("__typename") != "Track") return@mapNotNull null
+            parseGqlTrack(data).takeIf { it.id.isNotBlank() }
+        }
+        return TopContent(artists, tracks)
+    }
+
     // ── Audio analysis (REST: GET audio-analysis/{id}) ──────────────────
     /**
      * Beat, bar, section, segment and loudness analysis for a track. The request fails on the first
@@ -1567,6 +2156,398 @@ object Spotify {
             }
         }
 
+    /**
+     * Shows matching [query] from the catalog search: podcasts, or audiobooks when [audiobooks]
+     * is true. Used for the Podcasts and Audiobooks home filters when the account's home feed
+     * offers no such filter.
+     */
+    suspend fun searchShows(
+        query: String,
+        audiobooks: Boolean,
+        limit: Int = 12,
+    ): Result<List<com.metrolist.spotify.models.SpotifyHomeFeedItem.Show>> =
+        runCatching {
+            val vars =
+                buildJsonObject {
+                    put("searchTerm", query)
+                    put("offset", 0)
+                    put("limit", limit)
+                    put("numberOfTopResults", 5)
+                    put("includeAudiobooks", true)
+                    put("includeArtistHasConcertsField", false)
+                    put("includePreReleases", false)
+                    put("includeLocalConcertsField", false)
+                    put("includeAuthors", false)
+                }
+            val searchData =
+                graphqlPost(operationName = "searchDesktop", variables = vars, allowPublicToken = true)
+                    .obj("data")?.obj("searchV2")
+                    ?: throw SpotifyException(500, "Invalid searchDesktop response")
+            val section = searchData.obj(if (audiobooks) "audiobooks" else "podcasts")
+            section?.arr("items").orEmpty().mapNotNull { element ->
+                val row = runCatching { element.jsonObject }.getOrNull() ?: return@mapNotNull null
+                val data = row.obj("data") ?: row.obj("item")?.obj("data") ?: return@mapNotNull null
+                parseHomeShow(data)?.let { if (audiobooks) it.copy(audiobook = true) else it }
+            }.distinctBy { it.id }
+        }
+
+    // ── Podcasts (GQL and soundfinder) ─────────────────────────────────
+    // The show page, its episode list, single episodes and the followed shows use the same catalog
+    // queries as the web player. The listening state (position, finished) comes with each episode.
+
+    /** A show's details: name, publisher, description, cover, rating, topics and follow state. */
+    suspend fun showDetails(showId: String): Result<com.metrolist.spotify.models.SpotifyShowDetails> =
+        runCatching {
+            val vars = buildJsonObject {
+                put("uri", "spotify:show:$showId")
+                put("includeContentCapabilityTrait", true)
+                put("includeEpisodeContentRatingsV2", true)
+            }
+            val response = graphqlPost("queryShowMetadataV2", vars, allowPublicToken = true)
+            val data = response.obj("data")?.obj("podcastUnionV2")
+                ?: throw SpotifyException(500, "Invalid queryShowMetadataV2 response")
+            parseGqlShow(data) ?: throw SpotifyException(404, "Show $showId not found")
+        }
+
+    /** One page of a show's episodes, newest first. */
+    suspend fun showEpisodePage(
+        showId: String,
+        offset: Int = 0,
+        limit: Int = 50,
+    ): Result<com.metrolist.spotify.models.SpotifyEpisodePage> =
+        runCatching {
+            val vars = buildJsonObject {
+                put("uri", "spotify:show:$showId")
+                put("offset", offset)
+                put("limit", limit)
+                put("includeEpisodeContentRatingsV2", true)
+            }
+            val response = graphqlPost("queryPodcastEpisodes", vars, allowPublicToken = true)
+            val episodes = response.obj("data")?.obj("podcastUnionV2")?.obj("episodesV2")
+                ?: throw SpotifyException(500, "Invalid queryPodcastEpisodes response")
+            val rows = episodes.arr("items").orEmpty()
+            val items = rows.mapNotNull { row ->
+                row.jsonObject.obj("entity")?.obj("data")?.let { parseGqlEpisode(it) }
+            }
+            val total = episodes.int("totalCount") ?: (offset + rows.size)
+            val next = episodes.obj("pagingInfo")?.int("nextOffset")
+                ?: (offset + rows.size).takeIf { rows.isNotEmpty() && it < total }
+            com.metrolist.spotify.models.SpotifyEpisodePage(items, total, next)
+        }
+
+    /** A single episode with its show and listening state. */
+    suspend fun episodeDetails(episodeId: String): Result<com.metrolist.spotify.models.SpotifyEpisodeDetails> =
+        runCatching {
+            val vars = buildJsonObject {
+                put("uri", "spotify:episode:$episodeId")
+                put("includeEpisodeContentRatingsV2", true)
+            }
+            val response = graphqlPost("getEpisodeOrChapter", vars, allowPublicToken = true)
+            val data = response.obj("data")?.obj("episodeUnionV2")
+                ?: throw SpotifyException(500, "Invalid getEpisodeOrChapter response")
+            parseGqlEpisode(data) ?: throw SpotifyException(404, "Episode $episodeId not found")
+        }
+
+    // ── Podcast Now Playing: transcript, chapters and comments ────────
+    // These calls return the service's JSON as received; the app module turns it into its own
+    // models. Field names follow the web player's Now Playing view for episodes.
+
+    /**
+     * The web player's Now Playing query for an episode (`queryNpvEpisode`): the show, the
+     * description with links and the list of transcripts.
+     */
+    suspend fun episodeNowPlaying(episodeId: String): Result<JsonObject> =
+        runCatching {
+            val vars = buildJsonObject { put("uri", "spotify:episode:$episodeId") }
+            graphqlPost("queryNpvEpisode", vars, allowPublicToken = true)
+        }
+
+    /**
+     * The read-along transcript of an episode from spclient's `transcript-read-along/v2`
+     * endpoint, as JSON text, with sentences of at most 100 characters as the web player asks
+     * for. Returns null when the episode has no transcript (HTTP 404). Needs the signed-in
+     * session; the anonymous catalog token is refused.
+     */
+    suspend fun episodeTranscript(episodeId: String): Result<String?> =
+        runCatching {
+            val token = accessToken ?: throw SpotifyException(401, "Not authenticated")
+            val response = gqlClient.get(
+                "https://spclient.wg.spotify.com/transcript-read-along/v2/episode/$episodeId" +
+                    "?format=json&maxSentenceLength=100&excludeCC=false",
+            ) {
+                header("Authorization", "Bearer $token")
+                header("Accept", "application/json")
+            }
+            hooks.recordNetworkRequest("transcript", episodeId, response.status.value)
+            when (response.status.value) {
+                in 200..299 -> response.bodyAsText()
+                404 -> null
+                else -> throw SpotifyException(response.status.value, "transcript HTTP ${response.status.value}")
+            }
+        }
+
+    /**
+     * The chapters of an episode, as the JSON of spclient's context resolver for the list
+     * `spotify:list:podcast-chapters:<episode uri>` that the web player reads. Returns null when
+     * the episode has no chapters (HTTP 404). Needs the signed-in session.
+     */
+    suspend fun episodeChapters(episodeId: String): Result<String?> =
+        runCatching {
+            val token = accessToken ?: throw SpotifyException(401, "Not authenticated")
+            val list = "spotify:list:podcast-chapters:" +
+                java.net.URLEncoder.encode("spotify:episode:$episodeId", "UTF-8")
+            val response = gqlClient.get(
+                "https://spclient.wg.spotify.com/context-resolve/v1/" + java.net.URLEncoder.encode(list, "UTF-8"),
+            ) {
+                header("Authorization", "Bearer $token")
+                header("Accept", "application/json")
+            }
+            hooks.recordNetworkRequest("chapters", episodeId, response.status.value)
+            when (response.status.value) {
+                in 200..299 -> response.bodyAsText()
+                404 -> null
+                else -> throw SpotifyException(response.status.value, "chapters HTTP ${response.status.value}")
+            }
+        }
+
+    /**
+     * One page of the listener comments on an episode (`getCommentsForEntity`). [pageToken] is
+     * the `nextPageToken` of the previous page, or null for the first. Needs the signed-in session.
+     */
+    suspend fun episodeComments(episodeId: String, pageToken: String? = null): Result<JsonObject> =
+        runCatching {
+            val vars = buildJsonObject {
+                put("uri", "spotify:episode:$episodeId")
+                put("token", pageToken)
+            }
+            graphqlPost("getCommentsForEntity", vars)
+        }
+
+    /** One page of the replies to a comment (`getReplies`). */
+    suspend fun commentReplies(commentUri: String, pageToken: String? = null): Result<JsonObject> =
+        runCatching {
+            val vars = buildJsonObject {
+                put("commentUri", commentUri)
+                put("pageToken", pageToken)
+            }
+            graphqlPost("getReplies", vars)
+        }
+
+    /**
+     * Publishes a comment by the signed-in account on an episode (`addComment`). Returns true
+     * when the service reports success. Called only when the listener sends a comment.
+     */
+    suspend fun addEpisodeComment(episodeId: String, text: String): Result<Boolean> =
+        runCatching {
+            val vars = buildJsonObject {
+                put("entityUri", "spotify:episode:$episodeId")
+                put("text", text)
+            }
+            val result = graphqlPost("addComment", vars).obj("data")?.obj("createComment")
+            result?.str("__typename") == "SuccessCreateComment" && result.bool("success") == true
+        }
+
+    /** Publishes a reply by the signed-in account to a comment (`addCommentReply`). */
+    suspend fun addCommentReply(commentUri: String, text: String): Result<Boolean> =
+        runCatching {
+            val vars = buildJsonObject {
+                put("commentUri", commentUri)
+                put("text", text)
+            }
+            val result = graphqlPost("addCommentReply", vars).obj("data")?.obj("createCommentReply")
+            result?.str("__typename") == "SuccessCreateCommentReply" && result.bool("success") == true
+        }
+
+    /**
+     * Sets the signed-in account's reaction on a comment to [reactionUnicode]
+     * (`addCommentReaction`), or removes it when null (`deleteCommentReaction`).
+     */
+    suspend fun setCommentReaction(commentUri: String, reactionUnicode: String?): Result<Boolean> =
+        runCatching {
+            if (reactionUnicode == null) {
+                val vars = buildJsonObject { put("commentUri", commentUri) }
+                graphqlPost("deleteCommentReaction", vars).obj("data")?.obj("deleteCommentReaction")
+                    ?.str("__typename") == "SuccessDeleteCommentReaction"
+            } else {
+                val vars = buildJsonObject {
+                    put("commentUri", commentUri)
+                    put("reactionUnicode", reactionUnicode)
+                }
+                val result = graphqlPost("addCommentReaction", vars).obj("data")?.obj("putCommentReaction")
+                result?.str("__typename") == "SuccessPutCommentReaction" && result.bool("success") == true
+            }
+        }
+
+    /**
+     * Where an episode's audio is published. The web player's soundfinder endpoint reports, per
+     * episode, whether the publisher's own file may be used and its address; an HTTP 404 means
+     * the episode has no audio there. Episodes without such a file return a null [url].
+     */
+    suspend fun episodeAudio(episodeId: String): Result<com.metrolist.spotify.models.SpotifyEpisodeAudio> =
+        runCatching {
+            val response = gqlClient.get(
+                "https://spclient.wg.spotify.com/soundfinder/v1/unauth/episode/$episodeId/com.widevine.alpha",
+            ) {
+                accessToken?.let { header("Authorization", "Bearer $it") }
+                header("Accept", "application/json")
+            }
+            hooks.recordNetworkRequest("spclient", "soundfinder", response.status.value)
+            if (response.status == HttpStatusCode.NotFound) {
+                return@runCatching com.metrolist.spotify.models.SpotifyEpisodeAudio()
+            }
+            if (response.status.value !in 200..299) {
+                throw SpotifyException(response.status.value, "soundfinder HTTP ${response.status.value}")
+            }
+            val root = json.parseToJsonElement(response.bodyAsText()).jsonObject
+            val pass = root.str("passthrough")?.uppercase().orEmpty().ifBlank { "NONE" }
+            val url = root.str("passthroughUrl")?.takeIf { it.startsWith("http") && pass != "NONE" }
+            com.metrolist.spotify.models.SpotifyEpisodeAudio(url, pass, root.str("format").orEmpty())
+        }
+
+    /**
+     * The shows in the listener's library, read page by page up to [maxItems]. When the library's
+     * podcast filter returns nothing (its name differs between accounts), the unfiltered library
+     * is read and its shows are kept.
+     */
+    suspend fun followedShows(maxItems: Int = 500): Result<List<com.metrolist.spotify.models.SpotifyShowDetails>> =
+        runCatching {
+            val filtered = libraryShows(listOf("Podcasts"), maxItems)
+            if (filtered.isNotEmpty()) filtered else libraryShows(emptyList(), maxItems)
+        }
+
+    private suspend fun libraryShows(filters: List<String>, maxItems: Int): List<com.metrolist.spotify.models.SpotifyShowDetails> {
+        val out = LinkedHashMap<String, com.metrolist.spotify.models.SpotifyShowDetails>()
+        var offset = 0
+        val pageSize = 50
+        while (offset < maxItems) {
+            val vars = buildJsonObject {
+                putJsonArray("filters") { filters.forEach { add(it) } }
+                put("order", null as String?)
+                put("textFilter", "")
+                putJsonArray("features") {
+                    add("LIKED_SONGS")
+                    add("YOUR_EPISODES_V2")
+                    add("PRERELEASES")
+                    add("EVENTS")
+                }
+                put("limit", pageSize)
+                put("offset", offset)
+                put("flatten", false)
+                putJsonArray("expandedFolders") {}
+                put("folderUri", null as String?)
+                put("includeFoldersWhenFlattening", true)
+            }
+            val library = graphqlPost("libraryV3", vars).obj("data")?.obj("me")?.obj("libraryV3")
+                ?: throw SpotifyException(500, "Invalid libraryV3 response")
+            val rows = library.arr("items").orEmpty()
+            for (row in rows) {
+                val wrapper = row.jsonObject.obj("item") ?: continue
+                val uri = wrapper.str("_uri") ?: wrapper.obj("data")?.str("uri") ?: continue
+                if (!uri.startsWith("spotify:show:")) continue
+                val data = wrapper.obj("data") ?: continue
+                parseGqlShow(data, uri)?.let { out[it.id] = it.copy(saved = true) }
+            }
+            val total = library.int("totalCount") ?: 0
+            val next = library.obj("pagingInfo")?.int("nextOffset")
+            offset = when {
+                rows.isEmpty() -> break
+                next != null && next > offset -> next
+                else -> offset + rows.size
+            }
+            if (offset >= total) break
+        }
+        return out.values.toList()
+    }
+
+    private fun parseGqlShow(data: JsonObject, uriOverride: String? = null): com.metrolist.spotify.models.SpotifyShowDetails? {
+        val uri = uriOverride ?: data.str("uri") ?: return null
+        val rating = data.obj("rating")?.obj("averageRating")?.get("average")
+            ?.takeIf { it !is JsonNull }?.jsonPrimitive?.contentOrNull?.toDoubleOrNull()
+        val audiobook = data.str("__typename") == "Audiobook" || data.str("mediaType") == "AUDIOBOOK"
+        val authors = gqlPeople(data, "authorsV2", "authors")
+        if (audiobook) log("D", "audiobook metadata fields: ${data.keys.sorted().joinToString(",")}")
+        return com.metrolist.spotify.models.SpotifyShowDetails(
+            id = uri.substringAfterLast(":"),
+            name = data.str("name").orEmpty(),
+            publisher = data.obj("publisher")?.str("name") ?: data.str("publisher") ?: authors.firstOrNull().orEmpty(),
+            // The HTML description keeps the paragraph breaks that the plain one runs together
+            // ("Read by …The most …").
+            description = (data.str("htmlDescription")?.let(::plainText)?.trim()?.takeIf { it.isNotEmpty() }
+                ?: data.str("description")?.trim()).orEmpty(),
+            images = parseGqlImages(data.obj("coverArt")?.arr("sources")),
+            saved = data.bool("saved") ?: false,
+            rating = rating?.takeIf { it > 0 },
+            topics = data.obj("topics")?.arr("items").orEmpty().mapNotNull { it.jsonObject.str("title") },
+            uri = uri,
+            audiobook = audiobook,
+            authors = authors,
+            narrators = gqlPeople(data, "narratorsV2", "narrators"),
+        )
+    }
+
+    /**
+     * The names in the first of [keys] that lists people. The catalog answers with an array of
+     * objects or with an object holding `items`; each entry carries `name`, or `data.name` or
+     * `profile.name`.
+     */
+    private fun gqlPeople(data: JsonObject, vararg keys: String): List<String> {
+        for (key in keys) {
+            val element = data[key]?.takeIf { it !is JsonNull } ?: continue
+            val rows = when (element) {
+                is JsonArray -> element
+                is JsonObject -> element.arr("items") ?: continue
+                else -> continue
+            }
+            val names = rows.mapNotNull { row ->
+                val item = runCatching { row.jsonObject }.getOrNull() ?: return@mapNotNull null
+                (item.str("name") ?: item.obj("data")?.str("name") ?: item.obj("profile")?.str("name"))
+                    ?.trim()?.takeIf { it.isNotEmpty() }
+            }.distinct()
+            if (names.isNotEmpty()) return names
+        }
+        return emptyList()
+    }
+
+    /**
+     * [html] as plain text: tags removed, common entities decoded and spaces collapsed. Block
+     * tags start a new line, and so does a bold lead-in at the very start ("<b>Read by …</b>The
+     * …"), which publishers use as a heading.
+     */
+    internal fun plainText(html: String): String =
+        html.replaceFirst(Regex("(?is)^\\s*<(b|strong)>(.{1,100}?)</\\1>"), "$2\n")
+            .replace(Regex("(?i)</(p|div|li)>\\s*<(p|div|li)\\b[^>]*>"), "\n")
+            .replace(Regex("(?i)<br\\s*/?>|</?p\\b[^>]*>|</?div\\b[^>]*>|</?li\\b[^>]*>|</h[1-6]>"), "\n")
+            .replace(Regex("<[^>]+>"), "")
+            .replace("&amp;", "&").replace("&quot;", "\"").replace("&#39;", "'").replace("&apos;", "'")
+            .replace("&lt;", "<").replace("&gt;", ">").replace("&nbsp;", " ")
+            .replace(Regex("[ \t]+"), " ")
+            .replace(Regex("\n{3,}"), "\n\n")
+
+    private fun parseGqlEpisode(data: JsonObject): com.metrolist.spotify.models.SpotifyEpisodeDetails? {
+        val uri = data.str("uri") ?: return null
+        if (!uri.startsWith("spotify:episode:")) return null
+        val show = data.obj("podcastV2")?.obj("data")
+        val played = data.obj("playedState")
+        fun JsonObject.long(key: String): Long? =
+            this[key]?.takeIf { it !is JsonNull }?.jsonPrimitive?.contentOrNull?.toDoubleOrNull()?.toLong()
+        return com.metrolist.spotify.models.SpotifyEpisodeDetails(
+            id = uri.substringAfterLast(":"),
+            name = data.str("name").orEmpty(),
+            description = data.str("description")?.trim().orEmpty(),
+            durationMs = data.obj("duration")?.long("totalMilliseconds") ?: 0L,
+            releaseDate = data.obj("releaseDate")?.str("isoString").orEmpty(),
+            images = parseGqlImages(data.obj("coverArt")?.arr("sources")),
+            showId = show?.str("uri")?.substringAfterLast(":").orEmpty(),
+            showName = show?.str("name").orEmpty(),
+            showImages = parseGqlImages(show?.obj("coverArt")?.arr("sources")),
+            playedPositionMs = played?.long("playPositionMilliseconds") ?: 0L,
+            played = played?.str("state") == "COMPLETED",
+            explicit = data.obj("contentRating")?.str("label") == "EXPLICIT",
+            playable = data.obj("playability")?.bool("playable") ?: true,
+            uri = uri,
+        )
+    }
+
     // ── Track radio (spclient inspiredby-mix — the web player's autoplay queue) ──
 
     /**
@@ -1578,9 +2559,23 @@ object Spotify {
      */
     suspend fun trackRadio(trackId: String, limit: Int = 50): Result<List<SpotifyTrack>> =
         runCatching {
+            val playlistId = trackRadioPlaylistId(trackId).getOrThrow()
+            val tracks = playlistTracks(playlistId, limit = limit).getOrThrow()
+                .items.mapNotNull { it.track }.filter { it.id.isNotEmpty() }
+            log("D", "trackRadio($trackId) OK — station $playlistId, ${tracks.size} tracks")
+            tracks
+        }
+
+    /**
+     * The id of the song radio station playlist for [trackId] (`37i9dQZF1E8…`), as returned by
+     * the `seed_to_playlist` endpoint. Used by [trackRadio] and by the "Go to song radio" row on
+     * Now Playing, which opens the station as a playlist page.
+     */
+    suspend fun trackRadioPlaylistId(trackId: String): Result<String> =
+        runCatching {
             val token =
                 accessToken ?: throw SpotifyException(401, "Not authenticated").also {
-                    log("E", "trackRadio($trackId) — no token")
+                    log("E", "trackRadioPlaylistId($trackId) — no token")
                 }
             val response = gqlClient.get(
                 "https://spclient.wg.spotify.com/inspiredby-mix/v2/seed_to_playlist/spotify:track:$trackId" +
@@ -1589,18 +2584,14 @@ object Spotify {
                 header("Authorization", "Bearer $token")
             }
             if (response.status.value !in 200..299) {
-                log("W", "trackRadio($trackId) seed_to_playlist HTTP ${response.status.value}")
+                log("W", "trackRadioPlaylistId($trackId) seed_to_playlist HTTP ${response.status.value}")
                 throw SpotifyException(response.status.value, "seed_to_playlist HTTP ${response.status.value}")
             }
             val root = json.parseToJsonElement(response.bodyAsText()).jsonObject
             val playlistUri =
                 root.arr("mediaItems")?.firstOrNull()?.jsonObject?.str("uri")
                     ?: throw SpotifyException(500, "No station playlist for $trackId")
-            val playlistId = playlistUri.substringAfterLast(":")
-            val tracks = playlistTracks(playlistId, limit = limit).getOrThrow()
-                .items.mapNotNull { it.track }.filter { it.id.isNotEmpty() }
-            log("D", "trackRadio($trackId) OK — station $playlistId, ${tracks.size} tracks")
-            tracks
+            playlistUri.substringAfterLast(":")
         }
 
     /**
@@ -1875,18 +2866,23 @@ object Spotify {
     // Release Radar, "Jump back in", "More like <artist>", daylist, etc.
     // Shape matches open.spotify.com landing page, one request for ~21 sections.
 
+    /**
+     * The home feed. [facet] is the id of one of the feed's chips ([SpotifyHomeFeed.chips]) to
+     * return only that kind of content, or empty for the whole feed.
+     */
     suspend fun home(
         sectionItemsLimit: Int = 10,
         timeZone: String = java.util.TimeZone.getDefault().id,
+        facet: String = "",
     ): Result<com.metrolist.spotify.models.SpotifyHomeFeed> =
         runCatching {
-            log("D", "spotifyHome: GQL home() request — timeZone=$timeZone limit=$sectionItemsLimit")
+            log("D", "spotifyHome: GQL home() request — timeZone=$timeZone limit=$sectionItemsLimit facet=$facet")
             val vars =
                 buildJsonObject {
                     put("homeEndUserIntegration", "INTEGRATION_WEB_PLAYER")
                     put("timeZone", timeZone)
                     put("sp_t", "")
-                    put("facet", "")
+                    put("facet", facet)
                     put("sectionItemsLimit", sectionItemsLimit)
                     put("includeEpisodeContentRatingsV2", false)
                 }
@@ -1905,7 +2901,8 @@ object Spotify {
                     }
 
             val greeting = homeData.obj("greeting")?.str("transformedLabel")
-            log("D", "spotifyHome: GQL home() OK greeting='$greeting'")
+            val chips = parseHomeChips(homeData)
+            log("D", "spotifyHome: GQL home() OK greeting='$greeting' chips=${chips.joinToString { it.label + "=" + it.id }}")
 
             val sectionElements =
                 homeData.obj("sectionContainer")
@@ -1916,6 +2913,7 @@ object Spotify {
                         return@runCatching com.metrolist.spotify.models.SpotifyHomeFeed(
                             greeting = greeting,
                             sections = emptyList(),
+                            chips = chips,
                         )
                     }
 
@@ -1929,8 +2927,34 @@ object Spotify {
             com.metrolist.spotify.models.SpotifyHomeFeed(
                 greeting = greeting,
                 sections = sections,
+                chips = chips,
             )
         }
+
+    /**
+     * The filter chips of a home response. Each chip names its facet id and its label; nested
+     * chips (sub-filters) are flattened after their parent. Unknown shapes give an empty list.
+     */
+    private fun parseHomeChips(homeData: JsonObject): List<com.metrolist.spotify.models.SpotifyHomeChip> {
+        val out = mutableListOf<com.metrolist.spotify.models.SpotifyHomeChip>()
+        fun label(chip: JsonObject): String? =
+            chip.obj("label")?.let { it.str("transformedLabel") ?: it.str("translatedBaseText") ?: it.str("text") }
+                ?: runCatching { chip.str("label") }.getOrNull()
+                ?: chip.obj("title")?.str("transformedLabel")
+        fun walk(items: JsonArray?) {
+            items?.forEach { element ->
+                val chip = runCatching { element.jsonObject }.getOrNull() ?: return@forEach
+                val id = chip.str("id") ?: chip.str("uri")
+                val text = label(chip)
+                if (!id.isNullOrBlank() && !text.isNullOrBlank()) {
+                    out += com.metrolist.spotify.models.SpotifyHomeChip(id = id, label = text)
+                }
+                walk(chip.arr("subChips"))
+            }
+        }
+        runCatching { walk(homeData.arr("homeChips")) }
+        return out.distinctBy { it.id }
+    }
 
     private fun parseHomeSection(sectionObj: JsonObject): com.metrolist.spotify.models.SpotifyHomeFeedSection? {
         val sectionData = sectionObj.obj("data") ?: return null
@@ -1969,8 +2993,31 @@ object Spotify {
             "PlaylistResponseWrapper" -> parseHomePlaylist(data)
             "AlbumResponseWrapper" -> parseHomeAlbum(data)
             "ArtistResponseWrapper" -> parseHomeArtist(data)
+            "PodcastOrAudiobookResponseWrapper", "PodcastResponseWrapper", "AudiobookResponseWrapper" ->
+                parseHomeShow(data)
+            "EpisodeOrChapterResponseWrapper", "EpisodeResponseWrapper", "ChapterResponseWrapper" ->
+                parseGqlEpisode(data)?.let { com.metrolist.spotify.models.SpotifyHomeFeedItem.Episode(it.uri, it) }
             else -> null
         }
+    }
+
+    private fun parseHomeShow(data: JsonObject): com.metrolist.spotify.models.SpotifyHomeFeedItem.Show? {
+        val uri = data.str("uri") ?: return null
+        val name = data.str("name") ?: return null
+        val publisher = data.obj("publisher")?.str("name")
+            ?: data.obj("authors")?.arr("items")?.firstOrNull()?.jsonObject?.str("name")
+            ?: data.arr("authors")?.firstOrNull()?.jsonObject?.str("name")
+            ?: ""
+        val imageUrl = SpotifyImages.largest(parseGqlImages(data.obj("coverArt")?.arr("sources")))
+        val audiobook = data.str("__typename") == "Audiobook" || data.str("mediaType") == "AUDIOBOOK"
+        return com.metrolist.spotify.models.SpotifyHomeFeedItem.Show(
+            uri = uri,
+            id = uri.substringAfterLast(":"),
+            name = name,
+            publisher = publisher,
+            imageUrl = imageUrl,
+            audiobook = audiobook,
+        )
     }
 
     private fun parseHomePlaylist(data: JsonObject): com.metrolist.spotify.models.SpotifyHomeFeedItem.Playlist? {
@@ -2088,6 +3135,14 @@ object Spotify {
                 totalTracks = tracksData?.int("totalCount") ?: 0,
                 tracks = SpotifyPaging(items = trackItems, total = tracksData?.int("totalCount") ?: 0),
                 uri = "spotify:album:$albumId",
+                releaseDatePrecision = albumData.obj("date")?.str("precision")?.lowercase(),
+                label = albumData.str("label")?.trim()?.takeIf { it.isNotEmpty() },
+                copyrights =
+                    albumData.obj("copyright")?.arr("items")?.mapNotNull { item ->
+                        val line = item.jsonObject
+                        val text = line.str("text")?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+                        SpotifyCopyright(text = text, type = line.str("type"))
+                    } ?: emptyList(),
             )
         }
 
@@ -2356,6 +3411,76 @@ object Spotify {
             )
         }
 
+    // ── Full discography (GQL: queryArtistDiscographyAll) ──────────────
+
+    /**
+     * The artist's complete discography, newest first. The overview query returns only the first
+     * page of each release group, so older albums, EPs and singles were missing from artist pages.
+     * This pages through `queryArtistDiscographyAll` ([pageSize] releases per request) until the
+     * reported total or [maxItems] is reached, de-duplicating by release id.
+     *
+     * [SpotifyAlbum.albumType] is the lower-case release kind (`album`, `single`, `ep`,
+     * `compilation`) and [SpotifyAlbum.releaseDate] the full ISO date when Spotify reports one.
+     */
+    suspend fun artistDiscography(
+        artistId: String,
+        maxItems: Int = 600,
+        pageSize: Int = 50,
+    ): Result<List<SpotifyAlbum>> =
+        runCatching {
+            val releases = LinkedHashMap<String, SpotifyAlbum>()
+            var offset = 0
+            var total = Int.MAX_VALUE
+            while (offset < total && offset < maxItems) {
+                val vars =
+                    buildJsonObject {
+                        put("uri", "spotify:artist:$artistId")
+                        put("offset", offset)
+                        put("limit", pageSize)
+                        put("order", "DATE_DESC")
+                    }
+                val response =
+                    graphqlPost(
+                        operationName = "queryArtistDiscographyAll",
+                        variables = vars,
+                        allowPublicToken = true,
+                    )
+                val all =
+                    response.obj("data")?.obj("artistUnion")?.obj("discography")?.obj("all")
+                        ?: throw SpotifyException(500, "Invalid queryArtistDiscographyAll response")
+                total = all.int("totalCount") ?: total
+                val rows = all.arr("items").orEmpty()
+                if (rows.isEmpty()) break
+                for (row in rows) {
+                    // Each row groups the editions of one release; the first is the main edition.
+                    val rel = row.jsonObject.obj("releases")?.arr("items")?.firstOrNull()?.jsonObject
+                        ?: row.jsonObject
+                    val uri = rel.str("uri") ?: continue
+                    val id = uri.substringAfterLast(":")
+                    if (id.isBlank() || releases.containsKey(id)) continue
+                    val date = rel.obj("date")
+                    releases[id] =
+                        SpotifyAlbum(
+                            id = id,
+                            name = rel.str("name") ?: "",
+                            albumType = rel.str("type")?.lowercase(),
+                            artists = rel.obj("artists")?.arr("items").orEmpty().mapNotNull {
+                                parseGqlSimpleArtist(it.jsonObject)
+                            },
+                            images = parseGqlImages(rel.obj("coverArt")?.arr("sources")),
+                            releaseDate = date?.str("isoString")?.take(10)?.takeIf { it.length >= 4 }
+                                ?: date?.int("year")?.toString(),
+                            totalTracks = rel.obj("tracks")?.int("totalCount") ?: 0,
+                            uri = uri,
+                        )
+                }
+                val next = all.obj("pagingInfo")?.int("nextOffset")
+                offset = if (next != null && next > offset) next else offset + rows.size
+            }
+            log("D", "artistDiscography($artistId): ${releases.size} releases (total=$total)")
+            releases.values.toList()
+        }
+
     // ── Related Artists (REST fallback) ─────────────────────────────────
 
     suspend fun relatedArtists(artistId: String): Result<RelatedArtistsResponse> =
@@ -2365,9 +3490,12 @@ object Spotify {
 
     fun isAuthenticated(): Boolean = accessToken != null
 
-    /** The looping Canvas video URL for a track, or null when it has none. */
+    /**
+     * The looping Canvas video URL for a track, or null when it has none. Throws
+     * [java.io.IOException] when the lookup fails, including when no token is held.
+     */
     suspend fun canvasUrl(trackId: String): String? {
-        val token = accessToken ?: return null
+        val token = accessToken ?: throw java.io.IOException("canvas($trackId): no access token")
         return SpotifyCanvas.canvasUrl(trackId, token)
     }
 }

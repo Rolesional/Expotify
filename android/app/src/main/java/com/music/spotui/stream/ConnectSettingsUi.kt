@@ -63,6 +63,17 @@ object ConnectSettingsUi {
         }
         countToggle.isChecked = PlayCountSettings.enabled(context)
         card.addView(countStatus)
+        PlaybackSettingsUi.divider(context, card)
+        val adsToggle: Switch = PlaybackSettingsUi.toggle(
+            context,
+            card,
+            Lang.t("Leave out advertisements"),
+            Lang.t("The Web Player used for counting declines requests to advertising and tracking hosts, and an advertisement it gets anyway is ended quickly, muted, so it moves on to your song."),
+            PlayCountSettings.leaveOutAds(context),
+        ) { _, checked ->
+            PlayCountSettings.setLeaveOutAds(context, checked)
+        }
+        adsToggle.isChecked = PlayCountSettings.leaveOutAds(context)
 
         val handler = Handler(Looper.getMainLooper())
         val refresh = object : Runnable {

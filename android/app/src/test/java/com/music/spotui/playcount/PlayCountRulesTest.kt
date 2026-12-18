@@ -74,4 +74,15 @@ class PlayCountRulesTest {
         assertFalse("a command from another device", PlayCountRules.wentOnByItself(other, want, ad = false, paused = false, inGrace = true))
         assertFalse("an episode", PlayCountRules.wentOnByItself("spotify:episode:x", want, ad = false, paused = false, inGrace = false))
     }
+
+    @Test
+    fun startWaitsForAnAdvertisementItem() {
+        assertTrue(PlayCountRules.waitForAd(adShowing = true, adSince = 1_000L, now = 10_000L))
+        assertFalse("no advertisement", PlayCountRules.waitForAd(adShowing = false, adSince = 1_000L, now = 10_000L))
+        assertFalse("start unknown", PlayCountRules.waitForAd(adShowing = true, adSince = 0L, now = 10_000L))
+        assertFalse(
+            "waited long enough",
+            PlayCountRules.waitForAd(adShowing = true, adSince = 1_000L, now = 1_000L + PlayCountRules.AD_WAIT_MS),
+        )
+    }
 }

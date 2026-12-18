@@ -47,6 +47,7 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -174,10 +175,13 @@ fun TvNowPlayingScreen(
     var lyricsOpen by remember { mutableStateOf(false) }
     var activePanel by remember { mutableStateOf(NowPlayingPanel.NONE) }
     var likeRevision by remember { mutableIntStateOf(0) }
+    // Every change of the liked state (a refusal, a confirmation, an account change) is read
+    // again, so the heart and the next requested state follow the stored value (M52).
+    val likeChanges by com.music.spotui.play.LikeBus.REVISION.collectAsState()
     var activeSource by remember { mutableStateOf(SongPlayer.currentSource) }
     var activeQuality by remember { mutableStateOf(SongPlayer.currentQuality) }
 
-    val isLiked = remember(songId, currentSong, likeRevision) { tvIsLiked(context, currentSong) }
+    val isLiked = remember(songId, currentSong, likeRevision, likeChanges) { tvIsLiked(context, currentSong) }
 
     LaunchedEffect(songId) {
         while (true) {

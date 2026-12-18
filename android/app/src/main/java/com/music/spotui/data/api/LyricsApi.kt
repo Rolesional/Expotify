@@ -11,6 +11,7 @@
 
 package com.music.spotui.data.api
 
+import android.content.Context
 import android.util.Log
 import com.music.spotui.data.entity.LyricLine
 import com.music.spotui.data.entity.Lyrics
@@ -60,11 +61,15 @@ object LyricsApi {
     // "Song - 2011 Remaster", "Song (feat. X)" or "Song [Bonus Track]".
     private val featTag = Regex("""\s*[(\[][^)\]]*(feat\.?|ft\.?|with )[^)\]]*[)\]]""", RegexOption.IGNORE_CASE)
     private val bracketTag = Regex("""\s*[(\[][^)\]]*(remaster|remastered|live|version|edit|mono|stereo|deluxe|bonus)[^)\]]*[)\]]""", RegexOption.IGNORE_CASE)
-    private fun cleanTitle(title: String) =
-        title.substringBefore(" - ")
+    private fun cleanTitle(title: String): String {
+        val base = title.substringBefore(" - ")
+        // Both patterns need an opening bracket; a title without one is returned as it is.
+        if ('(' !in base && '[' !in base) return base.trim()
+        return base
             .replace(featTag, "")
             .replace(bracketTag, "")
             .trim()
+    }
 
     // Maps a cache key to the Spotify track id of the matching queue entry. The
     // mapping is filled by [registerTracks] and bounded to 256 entries.
@@ -137,16 +142,26 @@ object LyricsApi {
      */
     suspend fun fromSpotify(key: String): Lyrics? {
         val trackId = trackIds[key] ?: return null
+        return fromSpotifyTrack(com.music.spotui.MyApplication.instance, trackId)
+    }
+
+    /** Fetches Spotify lyrics for Spicy's background worker using the selected track ID. */
+    @JvmStatic
+    fun spotifyForSpicy(context: Context, trackId: String): Lyrics? = kotlinx.coroutines.runBlocking {
+        kotlinx.coroutines.withTimeoutOrNull(20_000) { fromSpotifyTrack(context, trackId) }
+    }
+
+    private suspend fun fromSpotifyTrack(context: Context, trackId: String): Lyrics? {
         // The web token expires hourly — refresh before hitting color-lyrics.
         runCatching {
-            SpotifyTokenProvider.ensureToken(com.music.spotui.MyApplication.instance)
+            SpotifyTokenProvider.ensureToken(context)
         }
         return com.metrolist.spotify.Spotify.lyrics(trackId).fold(
             onSuccess = { sp ->
                 Lyrics(
                     lines = sp.lines.map { LyricLine(it.startMs, it.words) },
                     synced = sp.synced,
-                )
+                ).takeIf { it.lines.isNotEmpty() }
             },
             onFailure = {
                 Log.d("LyricsApi", "spotify lyrics miss for $trackId: ${it.message}")

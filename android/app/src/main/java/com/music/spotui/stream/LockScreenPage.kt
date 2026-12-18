@@ -34,24 +34,13 @@ object LockScreenPage {
      */
     private fun styleSection(context: Context, host: SoundSettings.Host, content: LinearLayout) {
         SoundSettings.group(context, content, "Lyrics style")
-        val intro = SoundSettings.label(
-            context,
-            "Fit the lyrics around your clock, notifications and shortcuts. Changes apply right away; Preview shows them over your wallpaper.",
-            13,
-            0,
-            SoundSettings.muted(),
-        )
-        intro.setPadding(SoundSettings.dp(context, 20f), 0, SoundSettings.dp(context, 20f), SoundSettings.dp(context, 4f))
-        content.addView(intro, LinearLayout.LayoutParams(-1, -2))
 
         slider(context, content, LockGlow.Setting.POSITION, SoundIcons.UP, "Height on screen", 1) { "$it% down" }
         slider(context, content, LockGlow.Setting.SIZE, SoundIcons.TEXT_SIZE, "Largest text size", 1) { "$it sp" }
         slider(context, content, LockGlow.Setting.ROWS, SoundIcons.LYRICS, "Rows before the text shrinks", 1) { if (it == 1) "1 row" else "$it rows" }
         slider(context, content, LockGlow.Setting.MARGIN, SoundIcons.CARDS, "Space at the sides", 2) { "$it dp" }
 
-        val heading = SoundSettings.label(context, "Alignment", 16, 0, SoundSettings.text())
-        heading.setPadding(SoundSettings.dp(context, 20f), SoundSettings.dp(context, 14f), SoundSettings.dp(context, 20f), SoundSettings.dp(context, 4f))
-        content.addView(heading, LinearLayout.LayoutParams(-1, -2))
+        SoundSettings.group(context, content, "Alignment")
         val names = arrayOf("Left", "Centre", "Right")
         lateinit var row: LinearLayout
         fun pick(index: Int) {
@@ -60,6 +49,7 @@ object LockScreenPage {
         }
         row = SoundSettings.chips(context, content, names, LockGlow.value(context, LockGlow.Setting.ALIGN), { pick(it) }, null)
 
+        SoundSettings.group(context, content, "Timing and glow")
         slider(context, content, LockGlow.Setting.OFFSET, SoundIcons.TIMER, "Lyrics timing", 50) { ms ->
             when {
                 ms == 0 -> "On time"
@@ -67,29 +57,16 @@ object LockScreenPage {
                 else -> String.format(java.util.Locale.ROOT, "%.2f s earlier", -ms / 1000f)
             }
         }
-        val timingNote = SoundSettings.label(context, "Added to the timing set on the lyrics screen.", 13, 0, SoundSettings.muted())
-        timingNote.setPadding(SoundSettings.dp(context, 20f), 0, SoundSettings.dp(context, 20f), SoundSettings.dp(context, 4f))
-        content.addView(timingNote, LinearLayout.LayoutParams(-1, -2))
         slider(context, content, LockGlow.Setting.GLOW, SoundIcons.GLOW, "Glow around sung words", 5) { "$it%" }
         slider(context, content, LockGlow.Setting.DIM, SoundIcons.MOON, "Darken behind the text", 5) { "$it%" }
+        SoundSettings.hint(context, content, "Timing adds to the timing on the lyrics screen.")
 
-        val buttons = PlaybackSettingsUi.card(context)
-        PlaybackSettingsUi.place(
-            context,
-            buttons,
-            PlaybackSettingsUi.button(context, "Preview", true) { LockGlowActivity.start(context, LockGlowActivity.ACTION_PREVIEW) },
-            8,
-        )
-        PlaybackSettingsUi.place(
-            context,
-            buttons,
-            PlaybackSettingsUi.button(context, "Reset style", false) {
-                LockGlow.resetStyle(context)
-                page(context, host)
-            },
-            0,
-        )
-        PlaybackSettingsUi.add(context, content, buttons)
+        val buttons = SettingsKit.group(content)
+        SettingsKit.action(buttons, null, "Preview", SettingsKit.ACCENT) { LockGlowActivity.start(context, LockGlowActivity.ACTION_PREVIEW) }
+        SettingsKit.action(buttons, null, "Reset style", SettingsKit.DANGER) {
+            LockGlow.resetStyle(context)
+            page(context, host)
+        }
     }
 
     /** A slider for [setting] in steps of [step], showing its value through [format]. */
@@ -136,7 +113,7 @@ object LockScreenPage {
                 context,
                 card,
                 "Show the song on the lock screen",
-                "The lyrics glow and the current line while music plays. Your own background comes back when the music stops.",
+                "While music plays",
                 enabled,
             ) { button, checked ->
                 if (checked) {
@@ -153,22 +130,17 @@ object LockScreenPage {
                     context,
                     card,
                     "Show lyrics",
-                    "The current line of synced lyrics. Otherwise the title and artist.",
+                    "Otherwise the title and artist",
                     LockGlow.lyrics(context),
                 ) { _, checked -> LockGlow.setLyrics(context, checked) }
                 val status = PlaybackSettingsUi.status(context)
-                status.text = if (active) "Spotishit is your lock screen wallpaper" else "Not set as your wallpaper yet"
+                Lang.setText(status, if (active) "Set as your wallpaper" else "Not set as your wallpaper yet")
                 PlaybackSettingsUi.dot(context, status, active)
                 card.addView(status)
                 if (!active) {
-                    PlaybackSettingsUi.place(
-                        context,
-                        card,
-                        PlaybackSettingsUi.button(context, "Set as wallpaper", true) {
-                            LockGlowActivity.start(context, LockGlowActivity.ACTION_APPLY)
-                        },
-                        4,
-                    )
+                    SettingsKit.action(card, null, "Set as wallpaper", SettingsKit.ACCENT) {
+                        LockGlowActivity.start(context, LockGlowActivity.ACTION_APPLY)
+                    }
                 }
             }
             PlaybackSettingsUi.add(context, content, card)
@@ -201,23 +173,13 @@ object LockScreenPage {
             note.textAlignment = View.TEXT_ALIGNMENT_CENTER
             note.setPadding(0, SoundSettings.dp(context, 12f), 0, SoundSettings.dp(context, 4f))
             pictureCard.addView(note, LinearLayout.LayoutParams(-1, -2))
-            PlaybackSettingsUi.place(
-                context,
-                pictureCard,
-                PlaybackSettingsUi.button(context, "Choose a picture", false) {
-                    LockGlowActivity.start(context, LockGlowActivity.ACTION_PICK)
-                },
-                8,
-            )
+            SettingsKit.action(pictureCard, null, "Choose a picture", SettingsKit.ACCENT) {
+                LockGlowActivity.start(context, LockGlowActivity.ACTION_PICK)
+            }
             if (!active) {
-                PlaybackSettingsUi.place(
-                    context,
-                    pictureCard,
-                    PlaybackSettingsUi.button(context, "Use my current wallpaper", false) {
-                        LockGlowActivity.start(context, LockGlowActivity.ACTION_CAPTURE)
-                    },
-                    0,
-                )
+                SettingsKit.action(pictureCard, null, "Use my current wallpaper", SettingsKit.ACCENT) {
+                    LockGlowActivity.start(context, LockGlowActivity.ACTION_CAPTURE)
+                }
             }
             PlaybackSettingsUi.add(context, content, pictureCard)
         }

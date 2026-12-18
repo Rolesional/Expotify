@@ -90,20 +90,6 @@ import com.music.spotui.ui.theme.ZiroSurfaceRaised
  * without recomposing it. On low-end devices the scale is applied without animation.
  */
 
-/**
- * Handles D-pad Center / Enter on elements that are not clickable themselves (for example a
- * custom seek bar). Auto-repeat events from a held button are ignored.
- */
-fun Modifier.tvSelectKey(onSelect: () -> Unit): Modifier = onPreviewKeyEvent { event ->
-    val isSelect = event.key == Key.DirectionCenter || event.key == Key.Enter || event.key == Key.NumPadEnter
-    if (isSelect && event.type == KeyEventType.KeyDown) {
-        if (event.nativeKeyEvent.repeatCount == 0) onSelect()
-        true
-    } else {
-        false
-    }
-}
-
 /** Returns the focus scale as a state that is only read while drawing. */
 @Composable
 private fun focusScale(focused: Boolean, target: Float): State<Float> {
@@ -262,17 +248,6 @@ fun TvFocusCircleButton(
     ) {
         content(if (focused) focusedContentColor else contentColor, focused)
     }
-}
-
-/** Compatibility wrapper for older call sites: draws [TvBackdropLayer] for a plain image URL. */
-@Composable
-fun TvAtmosphericBackdrop(
-    imageUrl: String?,
-    modifier: Modifier = Modifier,
-    baseColor: Color = ZiroBackground,
-    artworkAlpha: Float = 1f,
-) {
-    TvBackdropLayer(url = imageUrl.orEmpty(), modifier = modifier, artworkAlpha = artworkAlpha)
 }
 
 /** Liked Songs gradient tile with a centred heart. */
@@ -687,18 +662,28 @@ object TvGlyphs {
 
     private val repeat by lazy { repeatGlyph(once = false) }
     private val repeatOnce by lazy { repeatGlyph(once = true) }
+    private val repeatTrack by lazy { repeatGlyph(once = false, track = true) }
 
     fun repeat(mode: com.music.spotui.di.TrackRepeat): ImageVector =
-        if (mode == com.music.spotui.di.TrackRepeat.ONCE) repeatOnce else repeat
+        when (mode) {
+            com.music.spotui.di.TrackRepeat.ONCE -> repeatOnce
+            com.music.spotui.di.TrackRepeat.ON -> repeatTrack
+            else -> repeat
+        }
 
-    private fun repeatGlyph(once: Boolean): ImageVector =
-        stroked(if (once) "TvRepeatOnceGlyph" else "TvRepeatGlyph") {
+    private fun repeatGlyph(once: Boolean, track: Boolean = false): ImageVector =
+        stroked(if (once) "TvRepeatOnceGlyph" else if (track) "TvRepeatTrackGlyph" else "TvRepeatGlyph") {
             moveTo(4f, 12f); lineTo(4f, 10f); curveTo(4f, 8.3f, 5.3f, 7f, 7f, 7f); lineTo(19.5f, 7f)
             moveTo(17f, 4.5f); lineTo(19.5f, 7f); lineTo(17f, 9.5f)
             moveTo(20f, 12f); lineTo(20f, 14f); curveTo(20f, 15.7f, 18.7f, 17f, 17f, 17f); lineTo(4.5f, 17f)
             moveTo(7f, 14.5f); lineTo(4.5f, 17f); lineTo(7f, 19.5f)
             if (once) {
                 moveTo(10.5f, 11f); lineTo(12.5f, 9.8f); lineTo(12.5f, 14.2f)
+            }
+            if (track) {
+                // An infinity sign inside the loop: the song repeats until repeat is changed.
+                moveTo(12f, 12f); curveTo(10.6f, 10.3f, 8.6f, 10.3f, 8.6f, 12f); curveTo(8.6f, 13.7f, 10.6f, 13.7f, 12f, 12f)
+                curveTo(13.4f, 10.3f, 15.4f, 10.3f, 15.4f, 12f); curveTo(15.4f, 13.7f, 13.4f, 13.7f, 12f, 12f)
             }
         }
     val Back: ImageVector by lazy {

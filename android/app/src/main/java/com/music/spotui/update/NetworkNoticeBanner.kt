@@ -31,14 +31,17 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.compositionLocalOf
@@ -59,6 +62,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -71,10 +75,7 @@ import com.music.spotui.di.SongPlayer.ConnectionWait
 import com.music.spotui.extensions.ExtensionEvent
 import com.music.spotui.extensions.ExtensionEvents
 import com.music.spotui.stream.Lang
-import com.music.spotui.ui.extensions.langFormat
-import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -110,17 +111,33 @@ internal fun playbackStatusAccent(
 internal enum class NetworkNoticeTone {
     OFFLINE,
     SHITTY,
+
+    /** Playback sources are slow while the connection itself is working. */
+    SLOW_SOURCE,
     SIGN_IN,
     RECOVERED,
     PLAYLIST_DELETED,
     PLAYBACK_LIMITED,
+
+    /** Brief messages posted through [AppNotice]. */
+    INFO,
+    SUCCESS,
+    WARNING,
+    ERROR,
+    LIKED,
+    DOWNLOAD,
 }
 
-/** Resolved title and visual tone for the floating notice. */
+/**
+ * Resolved title and visual tone for the floating notice. [noticeId] is set for brief messages
+ * from [AppNotice]; [actionLabel] adds a button to the pill.
+ */
 internal data class NetworkNoticeSpec(
     val title: String,
     val tone: NetworkNoticeTone,
     val titleArgument: String? = null,
+    val noticeId: Long = 0L,
+    val actionLabel: String? = null,
 )
 
 /** Maps the published [NetworkBannerState] to a connectivity notice, or null when online. */
@@ -129,6 +146,8 @@ internal fun resolveNetworkNoticeSpec(banner: NetworkBannerState): NetworkNotice
     val recovering = banner.state == NetworkState.OFFLINE && !banner.offline && banner.reason != "forced_test"
     return when {
         recovering -> NetworkNoticeSpec("Back online", NetworkNoticeTone.RECOVERED)
+        banner.state == NetworkState.LIMITED && banner.slowSourceOnly ->
+            NetworkNoticeSpec("Slow extension", NetworkNoticeTone.SLOW_SOURCE)
         banner.state == NetworkState.LIMITED -> NetworkNoticeSpec("Shitty connection", NetworkNoticeTone.SHITTY)
         banner.reason == "sign_in" -> NetworkNoticeSpec("Wi-Fi sign-in needed", NetworkNoticeTone.SIGN_IN)
         banner.reason == "no_internet" -> NetworkNoticeSpec("Connected without internet", NetworkNoticeTone.OFFLINE)
@@ -161,6 +180,8 @@ data class NetworkBannerState(
     val offline: Boolean = false,
     val connectivityGeneration: Int = 0,
     val hasSavedSongs: Boolean = false,
+    /** True when [state] is limited only because playback sources are slow; see [NetworkEvaluation.slowSourceOnly]. */
+    val slowSourceOnly: Boolean = false,
 )
 
 /** Process-wide observable state updated by [NetworkNotice]. */
@@ -176,33 +197,40 @@ object NetworkNoticeStore {
     }
 }
 
-private val playlistDeletionEvents = MutableSharedFlow<Unit>(
-    extraBufferCapacity = 1,
-    onBufferOverflow = BufferOverflow.DROP_OLDEST,
-)
-
+/** Shows the shared "Playlist Deleted" notice. */
 internal fun showPlaylistDeletedNotice() {
-    playlistDeletionEvents.tryEmit(Unit)
+    AppNotice.show("Playlist Deleted", AppNoticeKind.DELETED, 2_500L)
 }
 
-internal class NoticePillState(val spec: NetworkNoticeSpec?, val dismiss: () -> Unit)
+/**
+ * What the pill draws now. [dismiss] ends the notice after a tap; [action] runs the button of a
+ * brief message.
+ */
+internal class NoticePillState(
+    val spec: NetworkNoticeSpec?,
+    val dismiss: () -> Unit,
+    val action: () -> Unit = {},
+)
 
-internal val LocalNoticePill = compositionLocalOf { NoticePillState(null) {} }
+internal val LocalNoticePill = compositionLocalOf { NoticePillState(null, {}) }
 
+/**
+ * Combines the brief messages of [AppNotice], the Direct rate-limit notice and the connection
+ * state into the one notice the pill shows. A brief message takes precedence while it is visible.
+ * The composition that calls this registers its view as the pill host of [AppNotice].
+ */
 @Composable
 internal fun rememberNoticePillState(): NoticePillState {
+    val view = LocalView.current
+    DisposableEffect(view) {
+        AppNotice.attachHost(view)
+        onDispose { AppNotice.detachHost(view) }
+    }
     val network by NetworkNoticeStore.state.collectAsState()
+    val brief by AppNotice.hosted.collectAsState()
     val networkSpec = resolveNetworkNoticeSpec(network)
     var dismissed by remember(networkSpec?.tone) { mutableStateOf(false) }
-    var playlistDeleted by remember { mutableStateOf(false) }
     var playbackNotice by remember { mutableStateOf<NetworkNoticeSpec?>(null) }
-    LaunchedEffect(Unit) {
-        playlistDeletionEvents.collectLatest {
-            playlistDeleted = true
-            delay(2_500)
-            playlistDeleted = false
-        }
-    }
     LaunchedEffect(Unit) {
         ExtensionEvents.events.filterIsInstance<ExtensionEvent.DirectRateLimited>().collectLatest {
             playbackNotice = it.noticeSpec()
@@ -210,16 +238,24 @@ internal fun rememberNoticePillState(): NoticePillState {
             playbackNotice = null
         }
     }
+    val briefItem = brief
     val spec = when {
+        briefItem != null -> briefItem.toSpec()
         playbackNotice != null -> playbackNotice
-        playlistDeleted -> NetworkNoticeSpec("Playlist Deleted", NetworkNoticeTone.PLAYLIST_DELETED)
         dismissed -> null
         else -> networkSpec
     }
-    return NoticePillState(spec) {
-        if (spec?.tone == NetworkNoticeTone.PLAYBACK_LIMITED) playbackNotice = null
-        else dismissed = true
-    }
+    return NoticePillState(
+        spec = spec,
+        dismiss = {
+            when {
+                briefItem != null -> AppNotice.dismiss(briefItem.id)
+                spec?.tone == NetworkNoticeTone.PLAYBACK_LIMITED -> playbackNotice = null
+                else -> dismissed = true
+            }
+        },
+        action = { if (briefItem != null) AppNotice.runAction(briefItem.id) },
+    )
 }
 
 @Composable
@@ -262,15 +298,8 @@ internal fun NoticePill(modifier: Modifier = Modifier) {
     if (spec != null) lastSpec = spec
     val active = spec ?: lastSpec ?: return
 
-    val targetColor = when (active.tone) {
-        NetworkNoticeTone.OFFLINE -> Color(0xFFB4233C)
-        NetworkNoticeTone.SHITTY -> Color(0xFFC25E00)
-        NetworkNoticeTone.SIGN_IN -> Color(0xFFB4690E)
-        NetworkNoticeTone.PLAYBACK_LIMITED -> Color(0xFF97510C)
-        NetworkNoticeTone.RECOVERED, NetworkNoticeTone.PLAYLIST_DELETED -> Color(0xFF15803D)
-    }
     val pillColor by animateColorAsState(
-        targetValue = targetColor,
+        targetValue = noticeColor(active.tone),
         animationSpec = tween(durationMillis = 220),
         label = "Notice color",
     )
@@ -291,47 +320,106 @@ internal fun NoticePill(modifier: Modifier = Modifier) {
             modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
             label = "App notice",
         ) { state ->
-            val dismissible = state.tone == NetworkNoticeTone.SHITTY ||
+            val dismissible = state.noticeId != 0L ||
+                state.tone == NetworkNoticeTone.SHITTY ||
+                state.tone == NetworkNoticeTone.SLOW_SOURCE ||
                 state.tone == NetworkNoticeTone.PLAYBACK_LIMITED
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                modifier = Modifier
-                    .shadow(6.dp, RoundedCornerShape(50))
-                    .clip(RoundedCornerShape(50))
-                    .background(pillColor.copy(alpha = 0.94f))
-                    .border(0.5.dp, Color.White.copy(alpha = 0.20f), RoundedCornerShape(50))
-                    .then(
-                        if (dismissible) {
-                            Modifier.clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                            ) {
-                                if (notice.spec == state) notice.dismiss()
-                            }
-                        } else {
-                            Modifier
-                        },
+            NoticePillBody(
+                state = state,
+                pillColor = pillColor,
+                onTap = if (dismissible) {
+                    { if (notice.spec == state) notice.dismiss() }
+                } else {
+                    null
+                },
+                onAction = { if (notice.spec == state) notice.action() },
+            )
+        }
+    }
+}
+
+/** Background colour of the pill for [tone]. */
+internal fun noticeColor(tone: NetworkNoticeTone): Color = when (tone) {
+    NetworkNoticeTone.OFFLINE, NetworkNoticeTone.ERROR -> Color(0xFFB4233C)
+    NetworkNoticeTone.SHITTY -> Color(0xFFC25E00)
+    NetworkNoticeTone.SIGN_IN, NetworkNoticeTone.WARNING -> Color(0xFFB4690E)
+    NetworkNoticeTone.PLAYBACK_LIMITED, NetworkNoticeTone.SLOW_SOURCE -> Color(0xFF97510C)
+    NetworkNoticeTone.RECOVERED, NetworkNoticeTone.PLAYLIST_DELETED,
+    NetworkNoticeTone.SUCCESS, NetworkNoticeTone.LIKED -> Color(0xFF15803D)
+    NetworkNoticeTone.INFO -> Color(0xFF3A404B)
+    NetworkNoticeTone.DOWNLOAD -> Color(0xFF2C5A9C)
+}
+
+/**
+ * The pill itself: icon, text and, for brief messages with an action, a button. [onTap] makes the
+ * pill dismissible; [onAction] runs the button.
+ */
+@Composable
+internal fun NoticePillBody(
+    state: NetworkNoticeSpec,
+    pillColor: Color,
+    onTap: (() -> Unit)?,
+    onAction: () -> Unit,
+) {
+    val brief = state.noticeId != 0L
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+        modifier = Modifier
+            .shadow(6.dp, RoundedCornerShape(50))
+            .clip(RoundedCornerShape(50))
+            .background(pillColor.copy(alpha = 0.94f))
+            .border(0.5.dp, Color.White.copy(alpha = 0.20f), RoundedCornerShape(50))
+            .then(
+                if (onTap != null) {
+                    Modifier.clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = onTap,
                     )
+                } else {
+                    Modifier
+                },
+            )
+            .widthIn(max = 340.dp)
+            .padding(
+                start = 11.dp,
+                end = if (state.actionLabel != null) 4.dp else 11.dp,
+                top = if (brief) 5.dp else 4.dp,
+                bottom = if (brief) 5.dp else 4.dp,
+            ),
+    ) {
+        NetworkToneGlyph(
+            tone = state.tone,
+            tint = Color.White,
+            cutoutColor = pillColor,
+            modifier = Modifier.size(12.dp),
+        )
+        Text(
+            text = noticeText(state),
+            color = Color.White,
+            fontSize = if (brief) 12.sp else 11.sp,
+            lineHeight = if (brief) 15.sp else 13.sp,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = 0.1.sp,
+            maxLines = if (brief || state.tone == NetworkNoticeTone.PLAYBACK_LIMITED) 2 else 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false),
+        )
+        state.actionLabel?.let { label ->
+            Text(
+                text = Lang.t(label),
+                color = Color.White,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                modifier = Modifier
+                    .padding(start = 4.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(Color.White.copy(alpha = 0.20f))
+                    .clickable(onClick = onAction)
                     .padding(horizontal = 11.dp, vertical = 4.dp),
-            ) {
-                NetworkToneGlyph(
-                    tone = state.tone,
-                    tint = Color.White,
-                    cutoutColor = pillColor,
-                    modifier = Modifier.size(12.dp),
-                )
-                Text(
-                    text = state.titleArgument?.let { langFormat(state.title, it) } ?: Lang.t(state.title),
-                    color = Color.White,
-                    fontSize = 11.sp,
-                    lineHeight = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    letterSpacing = 0.1.sp,
-                    maxLines = if (state.tone == NetworkNoticeTone.PLAYBACK_LIMITED) 2 else 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
+            )
         }
     }
 }
@@ -346,6 +434,10 @@ private fun NetworkToneGlyph(
 ) {
     if (tone == NetworkNoticeTone.PLAYLIST_DELETED) {
         Icon(Icons.Outlined.Delete, contentDescription = null, modifier = modifier, tint = tint)
+        return
+    }
+    if (tone == NetworkNoticeTone.LIKED) {
+        Icon(Icons.Filled.Favorite, contentDescription = null, modifier = modifier, tint = tint)
         return
     }
     Canvas(modifier = modifier) {
@@ -417,7 +509,7 @@ private fun NetworkToneGlyph(
                 }
             }
 
-            NetworkNoticeTone.SIGN_IN -> {
+            NetworkNoticeTone.SIGN_IN, NetworkNoticeTone.WARNING, NetworkNoticeTone.ERROR -> {
                 drawCircle(
                     color = tint,
                     radius = (minOf(w, h) - stroke) / 2f,
@@ -437,7 +529,7 @@ private fun NetworkToneGlyph(
                 )
             }
 
-            NetworkNoticeTone.PLAYBACK_LIMITED -> {
+            NetworkNoticeTone.PLAYBACK_LIMITED, NetworkNoticeTone.SLOW_SOURCE -> {
                 drawCircle(
                     color = tint,
                     radius = (minOf(w, h) - stroke) / 2f,
@@ -455,7 +547,7 @@ private fun NetworkToneGlyph(
                 )
             }
 
-            NetworkNoticeTone.RECOVERED -> {
+            NetworkNoticeTone.RECOVERED, NetworkNoticeTone.SUCCESS -> {
                 drawCircle(
                     color = tint,
                     radius = (minOf(w, h) - stroke) / 2f,
@@ -472,7 +564,49 @@ private fun NetworkToneGlyph(
                     style = Stroke(width = stroke, cap = StrokeCap.Round, join = StrokeJoin.Round),
                 )
             }
-            NetworkNoticeTone.PLAYLIST_DELETED -> Unit
+            NetworkNoticeTone.INFO -> {
+                drawCircle(
+                    color = tint,
+                    radius = (minOf(w, h) - stroke) / 2f,
+                    style = Stroke(width = stroke),
+                )
+                drawCircle(
+                    color = tint,
+                    radius = stroke * 0.65f,
+                    center = Offset(w * 0.5f, h * 0.30f),
+                )
+                drawLine(
+                    color = tint,
+                    start = Offset(w * 0.5f, h * 0.46f),
+                    end = Offset(w * 0.5f, h * 0.74f),
+                    strokeWidth = stroke,
+                    cap = StrokeCap.Round,
+                )
+            }
+
+            NetworkNoticeTone.DOWNLOAD -> {
+                val arrow = Path().apply {
+                    moveTo(w * 0.5f, h * 0.10f)
+                    lineTo(w * 0.5f, h * 0.62f)
+                    moveTo(w * 0.28f, h * 0.42f)
+                    lineTo(w * 0.5f, h * 0.64f)
+                    lineTo(w * 0.72f, h * 0.42f)
+                }
+                drawPath(
+                    path = arrow,
+                    color = tint,
+                    style = Stroke(width = stroke, cap = StrokeCap.Round, join = StrokeJoin.Round),
+                )
+                drawLine(
+                    color = tint,
+                    start = Offset(w * 0.18f, h * 0.88f),
+                    end = Offset(w * 0.82f, h * 0.88f),
+                    strokeWidth = stroke,
+                    cap = StrokeCap.Round,
+                )
+            }
+
+            NetworkNoticeTone.PLAYLIST_DELETED, NetworkNoticeTone.LIKED -> Unit
         }
     }
 }

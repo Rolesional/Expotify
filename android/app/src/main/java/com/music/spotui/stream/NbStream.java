@@ -93,6 +93,10 @@ public final class NbStream {
                 Object state = PlaybackReflect.field(Class.forName("com.music.spotui.di.SongPlayer"), "boundState");
                 if (state != null) PlaybackReflect.call(state, "updatePreparingState", value);
             } catch (Exception ignored) { }
+            // A Direct start or seek can finish after the player already reported ready (its
+            // licence arrived later), so a seek waiting to be saved is offered the settled
+            // position here as well (see ResumePoint.playerReady).
+            if (!value) com.music.spotui.di.ResumePoint.playerReady();
         });
     }
 

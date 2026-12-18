@@ -332,6 +332,200 @@ class RegistryAndDispatcherTest {
         }
     }
 
+    /** A dispatcher over [plugins], approved, with [binders] for their services; [use] runs with it. */
+    private fun withDispatcher(
+        plugins: List<com.music.spotui.plugin.host.discovery.DiscoveredPlugin>,
+        binders: Map<String, () -> ExampleTonePluginFixtureBinder>,
+        use: suspend (PluginDispatcher, ProviderRegistry) -> Unit,
+    ) = runBlocking {
+        val catalog = PluginCatalog(FakePluginDiscoverySource(plugins)).apply { refresh() }
+        val trustStore = PluginTrustStore(InMemoryPluginTrustStorage()).apply {
+            plugins.forEach { approvePlugin(it.packageName, it.signingCertSha256, it.capabilities) }
+        }
+        val connector = FakePluginServiceConnector()
+        plugins.forEach { plugin -> connector.register(plugin.componentName) { FakeServiceBindingHandle(binders.getValue(plugin.pluginId)()) } }
+        val conditions = FakeDeviceConditionsProvider()
+        val fanOut = PlaybackObserverFanOut()
+        val bindingManager = PluginBindingManager(
+            connector = connector,
+            trustStore = trustStore,
+            observerFanOut = fanOut,
+            deviceConditionsProvider = conditions,
+            mainThreadGuard = MainThreadGuard { false },
+        )
+        val registry = ProviderRegistry(catalog, trustStore)
+        try {
+            use(PluginDispatcher(registry, bindingManager, trustStore, catalog, conditions), registry)
+        } finally {
+            bindingManager.close()
+            fanOut.close()
+        }
+    }
+
+    @Test
+    fun aPinnedTapAsksAgainWhileTheSourceReceivesTooManyRequests() {
+        val plugin = TestPluginFixtures.discoveredPlugin("plugin.busy", displayName = "Busy Source")
+        var matchCalls = 0
+        val binder = {
+            ExampleTonePluginFixtureBinder(
+                pluginId = "plugin.busy",
+                matchResultOverride = {
+                    matchCalls++
+                    if (matchCalls <= 2) {
+                        MatchResult(
+                            matched = false,
+                            error = PluginError(code = PluginContract.ErrorCode.ERROR_RATE_LIMITED, message = "HTTP 429", retryAfterMs = 40L),
+                        )
+                    } else {
+                        MatchResult(matched = true, providerTrackId = "busy-1")
+                    }
+                },
+            )
+        }
+        withDispatcher(listOf(plugin), mapOf("plugin.busy" to binder)) { dispatcher, _ ->
+            val result = dispatcher.resolvePlayback(TrackDescriptor("t1", title = "One"), pinnedProviderId = "plugin.busy")
+            assertTrue("played after the source was free again: $result", result is PluginHostResult.Success)
+            assertEquals(3, matchCalls)
+        }
+    }
+
+    @Test
+    fun aPinnedTapGivesUpWhenTheSourceAsksForALongWait() {
+        val plugin = TestPluginFixtures.discoveredPlugin("plugin.busy", displayName = "Busy Source")
+        var matchCalls = 0
+        val binder = {
+            ExampleTonePluginFixtureBinder(
+                pluginId = "plugin.busy",
+                matchResultOverride = {
+                    matchCalls++
+                    MatchResult(
+                        matched = false,
+                        error = PluginError(code = PluginContract.ErrorCode.ERROR_RATE_LIMITED, message = "HTTP 429", retryAfterMs = 60_000L),
+                    )
+                },
+            )
+        }
+        withDispatcher(listOf(plugin), mapOf("plugin.busy" to binder)) { dispatcher, _ ->
+            val result = dispatcher.resolvePlayback(TrackDescriptor("t1", title = "One"), pinnedProviderId = "plugin.busy")
+            val error = result.errorOrNull() as PluginHostError.PinnedUnavailable
+            assertEquals("Busy Source is receiving too many requests right now", error.userMessage)
+            assertEquals(1, matchCalls)
+        }
+    }
+
+    @Test
+    fun aTapThatFollowsTheOrderExactlyAsksAWaitingSourceInItsPlace() {
+        val first = TestPluginFixtures.discoveredPlugin("plugin.first", displayName = "First")
+        val second = TestPluginFixtures.discoveredPlugin("plugin.second", displayName = "Second")
+        val asked = mutableListOf<String>()
+        fun binder(id: String) = {
+            ExampleTonePluginFixtureBinder(
+                pluginId = id,
+                matchResultOverride = {
+                    asked += id
+                    MatchResult(matched = true, providerTrackId = "$id-1")
+                },
+            )
+        }
+        withDispatcher(
+            listOf(first, second),
+            mapOf("plugin.first" to binder("plugin.first"), "plugin.second" to binder("plugin.second")),
+        ) { dispatcher, registry ->
+            val order = registry.getOrderedProviders(com.music.spotui.plugin.host.registry.ProviderCapability.STREAM).map { it.id }
+            val firstId = order.first()
+            // Background work left the first source in a rate-limit wait.
+            registry.recordRateLimitCooldown(firstId, 60_000L)
+
+            val loose = dispatcher.resolvePlayback(TrackDescriptor("t1", title = "One"))
+            assertTrue(loose is PluginHostResult.Success)
+            assertFalse("without the switch the waiting source is passed over", firstId in asked)
+
+            asked.clear()
+            dispatcher.strictOrder = { true }
+            val strict = dispatcher.resolvePlayback(TrackDescriptor("t2", title = "Two"))
+            assertEquals(firstId, (strict as PluginHostResult.Success).value.providerId)
+            assertEquals(listOf(firstId), asked)
+        }
+    }
+
+    @Test
+    fun aPinnedSourceRuledOutAfterAFailedStreamIsNotReportedAsMissingTheTrack() {
+        val plugin = TestPluginFixtures.discoveredPlugin("plugin.pinned", displayName = "Pinned Source")
+        val binder = { ExampleTonePluginFixtureBinder(pluginId = "plugin.pinned") }
+        withDispatcher(listOf(plugin), mapOf("plugin.pinned" to binder)) { dispatcher, _ ->
+            val result = dispatcher.resolvePlayback(
+                TrackDescriptor("t1", title = "One"),
+                pinnedProviderId = "plugin.pinned",
+                excludedProviderIds = setOf("plugin.pinned"),
+            )
+            val error = (result as PluginHostResult.Failure).error as PluginHostError.PinnedUnavailable
+            assertEquals("Pinned Source could not play this track", error.userMessage)
+        }
+    }
+
+    @Test
+    fun backgroundRequestsToOneExtensionAreSpacedAndTapsAreNot() {
+        val plugin = TestPluginFixtures.discoveredPlugin("plugin.paced", displayName = "Paced")
+        val askedAtMs = mutableListOf<Long>()
+        val binder = {
+            ExampleTonePluginFixtureBinder(
+                pluginId = "plugin.paced",
+                matchResultOverride = {
+                    askedAtMs += System.nanoTime() / 1_000_000L
+                    MatchResult(matched = true, providerTrackId = "paced-1")
+                },
+            )
+        }
+        withDispatcher(listOf(plugin), mapOf("plugin.paced" to binder)) { dispatcher, _ ->
+            dispatcher.backgroundSpacingMs = 300L
+            repeat(3) { i ->
+                dispatcher.resolvePlayback(TrackDescriptor("b$i", title = "Song $i"), interactiveTap = false, pinnedProviderId = "plugin.paced")
+            }
+            assertEquals(3, askedAtMs.size)
+            assertTrue("background gaps ${askedAtMs.zipWithNext { a, b -> b - a }}", askedAtMs.zipWithNext { a, b -> b - a }.all { it >= 280L })
+
+            askedAtMs.clear()
+            val started = System.nanoTime() / 1_000_000L
+            repeat(3) { i -> dispatcher.resolvePlayback(TrackDescriptor("t$i", title = "Tap $i"), pinnedProviderId = "plugin.paced") }
+            assertTrue("taps are not delayed", System.nanoTime() / 1_000_000L - started < 280L)
+        }
+    }
+
+    @Test
+    fun repeatedRateLimitsWithoutNamedWaitBackOffLonger() {
+        val catalog = PluginCatalog(FakePluginDiscoverySource(emptyList())).apply { refresh() }
+        val trustStore = PluginTrustStore(InMemoryPluginTrustStorage())
+        var now = 10_000L
+        val registry = ProviderRegistry(catalog, trustStore, clockMs = { now })
+
+        registry.recordRateLimitCooldown("p", 0L)
+        assertEquals(30_000L, registry.rateLimitRemainingMs("p"))
+
+        // A request that was already in flight is refused during the wait: it counts once.
+        now += 1_000L
+        registry.recordRateLimitCooldown("p", 0L)
+        assertEquals(30_000L, registry.rateLimitRemainingMs("p"))
+
+        // Asked again once the wait is over and refused again: the wait doubles, up to 30 minutes.
+        now += 30_000L
+        registry.recordRateLimitCooldown("p", 0L)
+        assertEquals(60_000L, registry.rateLimitRemainingMs("p"))
+        repeat(6) {
+            now += registry.rateLimitRemainingMs("p")
+            registry.recordRateLimitCooldown("p", 0L)
+        }
+        assertEquals(ProviderRegistry.MAX_ESCALATED_RATE_LIMIT_COOLDOWN_MS, registry.rateLimitRemainingMs("p"))
+
+        // After a quiet period the next refusal starts again from the shortest wait.
+        now += ProviderRegistry.RATE_LIMIT_STRIKE_WINDOW_MS + 1L
+        registry.recordRateLimitCooldown("p", 0L)
+        assertEquals(30_000L, registry.rateLimitRemainingMs("p"))
+
+        // A wait the provider names is kept as given.
+        registry.recordRateLimitCooldown("q", 90_000L)
+        assertEquals(90_000L, registry.rateLimitRemainingMs("q"))
+    }
+
     @Test
     fun tapRefusedOnOneAccountIsAskedAgainOnAnother() = runBlocking {
         val plugin = TestPluginFixtures.discoveredPlugin("plugin.accounts", displayName = "Account Source")
@@ -684,6 +878,102 @@ class RegistryAndDispatcherTest {
     }
 
     @Test
+    fun startDownloadFollowsPlaybackIdentityRules() = runBlocking {
+        val ids = listOf("plugin.a", "plugin.b", "plugin.c")
+        val plugins = ids.map {
+            TestPluginFixtures.discoveredPlugin(pluginId = it, displayName = it, capabilities = PluginContract.Capability.CAP_DOWNLOAD)
+        }
+        val catalog = PluginCatalog(FakePluginDiscoverySource(plugins)).apply { refresh() }
+        val trustStore = PluginTrustStore(InMemoryPluginTrustStorage()).apply {
+            plugins.forEach { approvePlugin(it.packageName, it.signingCertSha256, it.capabilities) }
+        }
+        val ordering = ProviderOrderingStore(InMemoryProviderOrderingStorage()).apply {
+            setProviderOrder(ProviderCapability.DOWNLOAD, ids)
+        }
+        val asked = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val connector = FakePluginServiceConnector()
+        for (plugin in plugins) {
+            val provider = object : com.music.spotui.plugin.api.v1.IDownloadProvider.Stub() {
+                override fun canDownload(track: TrackDescriptor): Boolean = true
+                override fun startDownload(
+                    request: com.music.spotui.plugin.api.v1.DownloadRequest,
+                    callback: com.music.spotui.plugin.api.v1.IDownloadCallback,
+                ) {
+                    asked += plugin.pluginId
+                    val payload = "audio-${plugin.pluginId}".toByteArray()
+                    android.os.ParcelFileDescriptor.AutoCloseOutputStream(request.targetFd).use { it.write(payload) }
+                    callback.onProgress(request.requestId, payload.size.toLong(), payload.size.toLong())
+                    callback.onCompleted(request.requestId, com.music.spotui.plugin.api.v1.AudioMetadata())
+                }
+
+                override fun cancelDownload(requestId: String) {}
+            }
+            connector.register(plugin.componentName) {
+                FakeServiceBindingHandle(ExampleTonePluginFixtureBinder(pluginId = plugin.pluginId, downloadProviderOverride = provider))
+            }
+        }
+        val conditions = FakeDeviceConditionsProvider()
+        val fanOut = PlaybackObserverFanOut()
+        val bindingManager = PluginBindingManager(
+            connector = connector,
+            trustStore = trustStore,
+            observerFanOut = fanOut,
+            deviceConditionsProvider = conditions,
+            timeoutConfig = HostTimeoutConfig(),
+            mainThreadGuard = MainThreadGuard { false },
+        )
+        val dispatcher = PluginDispatcher(
+            registry = ProviderRegistry(catalog, trustStore, ordering),
+            bindingManager = bindingManager,
+            trustStore = trustStore,
+            catalog = catalog,
+            deviceConditionsProvider = conditions,
+            timeoutConfig = HostTimeoutConfig(),
+        )
+        val stagingDir = kotlin.io.path.createTempDirectory("spotishit-dl-identity").toFile()
+        try {
+            val track = TrackDescriptor("track-identity", title = "Same Song")
+
+            // A provider the caller leaves out is never asked.
+            val first = dispatcher.startDownload(track, stagingDir, excludedProviderIds = setOf("plugin.a"))
+            assertEquals("plugin.b", (first as PluginHostResult.Success).value.providerId)
+            assertEquals(listOf("plugin.b"), asked.toList())
+
+            // A provider that served different audio for the track is skipped, as in playback.
+            asked.clear()
+            dispatcher.reportWrongTrack("plugin.b", track)
+            val second = dispatcher.startDownload(track, stagingDir, excludedProviderIds = setOf("plugin.a"))
+            assertEquals("plugin.c", (second as PluginHostResult.Success).value.providerId)
+            assertEquals(listOf("plugin.c"), asked.toList())
+
+            // A file the check rejects is discarded and the next provider is asked.
+            asked.clear()
+            var rejectedFile: java.io.File? = null
+            val third = dispatcher.startDownload(
+                TrackDescriptor("track-other", title = "Other Song"),
+                stagingDir,
+                verify = { outcome ->
+                    if (outcome.providerId == "plugin.a") {
+                        rejectedFile = outcome.stagingFile
+                        PluginHostError.BindingFailed("plugin.a", "different recording")
+                    } else {
+                        null
+                    }
+                },
+            )
+            val served = (third as PluginHostResult.Success).value
+            assertEquals("plugin.b", served.providerId)
+            assertEquals("audio-plugin.b", served.stagingFile!!.readText())
+            assertEquals(listOf("plugin.a", "plugin.b"), asked.toList())
+            assertTrue(rejectedFile != null && !rejectedFile!!.exists())
+        } finally {
+            stagingDir.deleteRecursively()
+            bindingManager.close()
+            fanOut.close()
+        }
+    }
+
+    @Test
     fun fetchLyricsReadsContentFromPipeDescriptorWhenInlineContentNull() = runBlocking {
         val lyricsPlugin = TestPluginFixtures.discoveredPlugin(
             pluginId = "plugin.lyrics",
@@ -889,6 +1179,8 @@ class RegistryAndDispatcherTest {
                     override fun getLyricsProvider(): com.music.spotui.plugin.api.v1.ILyricsProvider? = null
                     override fun getConnectPlugin(): com.music.spotui.plugin.api.v1.IConnectPlugin? = null
                     override fun getSettingsProvider(): com.music.spotui.plugin.api.v1.IPluginSettingsProvider? = null
+                    override fun getRadioProvider(): com.music.spotui.plugin.api.v1.IRadioProvider? = null
+                    override fun getLibraryProvider(): com.music.spotui.plugin.api.v1.IMusicLibraryProvider? = null
                     override fun onDeviceConditionsChanged(deviceConditions: android.os.Bundle?) {}
                     override fun onHostAuthChanged(serviceId: String?, authState: android.os.Bundle?) {}
                 },

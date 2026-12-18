@@ -12,7 +12,10 @@
 package com.music.spotui.stream;
 
 import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.BitmapShader;
 import android.graphics.Canvas;
+import android.graphics.Matrix;
 import android.graphics.DashPathEffect;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
@@ -26,8 +29,17 @@ import android.os.Build;
 import android.os.SystemClock;
 import android.view.View;
 
-/** Framework component for look preview. */
+/**
+ * A drawn picture of Home in a given style and set of colours: greeting, filter pills, shortcut
+ * tiles, cards, the mini player and the tab bar. The style studio and the Customize editor show
+ * it; the editor also draws the Home glow behind it ({@link #setGlow}) and asks where each part
+ * sits ({@link #part}) so a tap on the picture can pick that part. Given {@link Content}, it draws
+ * the listener's own Home (greeting, shortcuts, sections and the song that is playing) in place of
+ * the made-up page.
+ */
 public final class LookPreview extends View {
+    /** Parts of the picture that {@link #part} can locate. */
+    public static final int PART_DECOR = 0, PART_HEADER = 1, PART_TILES = 2, PART_CARDS = 3, PART_MINI = 4, PART_NAV = 5;
     static final float W = 360f;
     static final int[][] ART = {
         {0xffff3d6e, 0xff7b2ff7}, {0xff00d2ff, 0xff3a47d5}, {0xfff7971e, 0xffffd200}, {0xff11998e, 0xff38ef7d},
@@ -56,6 +68,66 @@ public final class LookPreview extends View {
     private long started = SystemClock.uptimeMillis(), lastFrame;
     private int shown = 0;
     private float frozenScroll = 0;
+    /** The Home glow colour drawn behind the page, or 0 for a soft accent light. */
+    private int glow = 0;
+    /** The listener's own page, or null for the made-up one. */
+    private Content page;
+    private final Matrix matrix = new Matrix();
+
+    /**
+     * Real things to draw in place of the made-up page: the listener's greeting, Home shortcuts,
+     * the first sections of their Home and the song that is playing. Empty fields keep the
+     * made-up picture for that place; pictures that have not loaded yet draw as plain colour.
+     */
+    public static final class Content {
+        public String greeting;
+        public final String[] tiles = new String[6];
+        public final Bitmap[] tileArt = new Bitmap[6];
+        public String cardsTitle;
+        public final String[] cards = new String[3];
+        public final String[] cardSubtitles = new String[3];
+        public final Bitmap[] cardArt = new Bitmap[3];
+        public String roundTitle;
+        public final String[] rounds = new String[4];
+        public final Bitmap[] roundArt = new Bitmap[4];
+        /** True when the second section holds artists, drawn as circles. */
+        public boolean roundCircles;
+        public final String[] rows = new String[3];
+        public final String[] rowSubtitles = new String[3];
+        public final Bitmap[] rowArt = new Bitmap[3];
+        public String miniTitle, miniArtist;
+        public Bitmap miniArt;
+        public boolean playing;
+        /** How far into the song the mini player is, from 0 to 1. */
+        public float progress = 0.38f;
+    }
+
+    /** Draws [page] in place of the made-up page; null brings the made-up page back. */
+    public void setContent(Content page) {
+        this.page = page;
+        invalidate();
+    }
+
+    private static String or(String value, String fallback) { return value == null || value.isEmpty() ? fallback : value; }
+
+    /** Draws [bitmap] over [a], cropped to fill it, or the made-up picture [index] while there is none. */
+    private void picture(Canvas c, RectF a, Bitmap bitmap, int index, boolean big, boolean real) {
+        if (bitmap == null || bitmap.isRecycled()) {
+            if (real) { paint.setShader(null); paint.setColor(c(3)); c.drawRect(a, paint); }
+            else art(c, a, index, big);
+            return;
+        }
+        float scale = Math.max(a.width() / bitmap.getWidth(), a.height() / bitmap.getHeight());
+        matrix.reset();
+        matrix.setScale(scale, scale);
+        matrix.postTranslate(a.centerX() - bitmap.getWidth() * scale / 2f, a.centerY() - bitmap.getHeight() * scale / 2f);
+        BitmapShader shader = new BitmapShader(bitmap, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP);
+        shader.setLocalMatrix(matrix);
+        paint.setShader(shader);
+        paint.setFilterBitmap(true);
+        c.drawRect(a, paint);
+        paint.setShader(null);
+    }
 
     public LookPreview(Context context, Looks.Look look, int[] colors, boolean animated, float aspect, Typeface regular, Typeface bold) {
         super(context);
@@ -73,11 +145,21 @@ public final class LookPreview extends View {
         invalidate();
     }
 
+    /** Draws the Home glow [color] behind the page; 0 keeps the soft accent light. */
+    public void setGlow(int color) {
+        if (glow == color) return;
+        glow = color;
+        invalidate();
+    }
+
     public void select(int index) { motion.mode = look.i(Looks.MOTION); motion.to(index); shown = index; lastFrame = 0; invalidate(); }
 
     @Override protected void onMeasure(int w, int h) {
         int width = MeasureSpec.getSize(w);
-        setMeasuredDimension(width, Math.round(width * aspect));
+        // A parent that fixes the height (the Customize editor) gets a picture of that height,
+        // which shows less of the page between the header and the bars.
+        if (MeasureSpec.getMode(h) == MeasureSpec.EXACTLY) setMeasuredDimension(width, MeasureSpec.getSize(h));
+        else setMeasuredDimension(width, Math.round(width * aspect));
     }
 
     private void fonts() {
@@ -131,11 +213,17 @@ public final class LookPreview extends View {
         c.save();
         c.scale(s, s);
         c.drawColor(c(0));
-        paint.setShader(new RadialGradient(W * 0.15f, -40, 320, LookGlass.alpha(c(6), 0.16f), 0x00000000, Shader.TileMode.CLAMP));
-        c.drawRect(0, 0, W, 360, paint); paint.setShader(null);
+        if (glow != 0) {
+            paint.setShader(new LinearGradient(0, 0, 0, H, HomeGlow.stopColors(glow, c(0)), HomeGlow.stops(), Shader.TileMode.CLAMP));
+            c.drawRect(0, 0, W, H, paint); paint.setShader(null);
+        } else {
+            paint.setShader(new RadialGradient(W * 0.15f, -40, 320, LookGlass.alpha(c(6), 0.16f), 0x00000000, Shader.TileMode.CLAMP));
+            c.drawRect(0, 0, W, 360, paint); paint.setShader(null);
+        }
         c.translate(0, -scroll);
         text.setTypeface(bold); text.setColor(c(4)); text.setTextSize(23);
-        c.drawText("Good evening", 18, 66, text);
+        Content k = page;
+        c.drawText(fit(k == null ? "Good evening" : or(k.greeting, "Good evening"), W - 80), 18, 66, text);
         paint.setColor(c(8)); c.drawCircle(W - 34, 58, 17, paint);
         paint.setColor(c(0)); c.drawCircle(W - 34, 58, 3.2f, paint);
         String[] chips = {"All", "Music", "Podcasts", "Audiobooks"};
@@ -156,37 +244,45 @@ public final class LookPreview extends View {
             surface(c, r, corner(6), c(2), false);
             c.save(); path.reset(); RectF a = new RectF(tx, ty, tx + 52, ty + 52);
             path.addRoundRect(a, new float[]{corner(6), corner(6), 0, 0, 0, 0, corner(6), corner(6)}, Path.Direction.CW); c.clipPath(path);
-            art(c, a, i == 0 ? -1 : i + 2, false); c.restore();
+            boolean real = k != null && k.tiles[i] != null;
+            picture(c, a, real ? k.tileArt[i] : null, i == 0 ? -1 : i + 2, false, real); c.restore();
             text.setTypeface(bold); text.setTextSize(12.5f); text.setColor(c(4));
-            c.drawText(TILES[i], tx + 62, ty + 31, text);
+            c.drawText(fit(real ? k.tiles[i] : TILES[i], 90), tx + 62, ty + 31, text);
         }
         text.setTypeface(bold); text.setTextSize(20); text.setColor(c(4));
-        c.drawText("Made for you", 18, 340, text);
+        c.drawText(fit(k == null ? "Made for you" : or(k.cardsTitle, "Made for you"), W - 36), 18, 340, text);
         for (int i = 0; i < 3; i++) {
             float cx = 18 + i * 186;
             r.set(cx, 356, cx + 174, 530);
             c.save(); path.reset(); path.addRoundRect(r, corner(8), corner(8), Path.Direction.CW); c.clipPath(path);
-            art(c, r, i, true); c.restore();
+            boolean real = k != null && k.cards[i] != null;
+            picture(c, r, real ? k.cardArt[i] : null, i, true, real); c.restore();
             text.setTypeface(bold); text.setTextSize(13); text.setColor(c(4));
-            c.drawText(CARDS[i], cx, 552, text);
+            c.drawText(fit(real ? k.cards[i] : CARDS[i], 170), cx, 552, text);
             text.setTypeface(regular); text.setTextSize(11.5f); text.setColor(c(5));
-            c.drawText("Made for you · Playlist", cx, 570, text);
+            c.drawText(fit(real ? or(k.cardSubtitles[i], "") : "Made for you · Playlist", 170), cx, 570, text);
         }
         text.setTypeface(bold); text.setTextSize(20); text.setColor(c(4));
-        c.drawText("Recently played", 18, 620, text);
+        c.drawText(fit(k == null ? "Recently played" : or(k.roundTitle, "Recently played"), W - 36), 18, 620, text);
         for (int i = 0; i < 4; i++) {
             float cx = 18 + i * 120;
             RectF a = new RectF(cx, 636, cx + 108, 744);
-            c.save(); path.reset(); path.addOval(a, Path.Direction.CW); c.clipPath(path); art(c, a, i + 5, false); c.restore();
+            boolean real = k != null && k.rounds[i] != null;
+            boolean circle = !real || k.roundCircles;
+            c.save(); path.reset();
+            if (circle) path.addOval(a, Path.Direction.CW); else path.addRoundRect(a, corner(6), corner(6), Path.Direction.CW);
+            c.clipPath(path); picture(c, a, real ? k.roundArt[i] : null, i + 5, false, real); c.restore();
             text.setTypeface(regular); text.setTextSize(12); text.setColor(c(4));
-            c.drawText(i % 2 == 0 ? "Artist" : "Mix", cx + 34, 764, text);
+            String label = real ? fit(k.rounds[i], 104) : (i % 2 == 0 ? "Artist" : "Mix");
+            c.drawText(label, circle ? cx + Math.max(0, (108 - text.measureText(label)) / 2) : cx, 764, text);
         }
         for (int i = 0; i < 3; i++) {
             float cy = 790 + i * 66;
             RectF a = new RectF(18, cy, 70, cy + 52);
-            c.save(); path.reset(); path.addRoundRect(a, corner(4), corner(4), Path.Direction.CW); c.clipPath(path); art(c, a, i + 1, false); c.restore();
-            text.setTypeface(bold); text.setTextSize(13.5f); text.setColor(c(4)); c.drawText(new String[]{"Midnight City", "Blinding Lights", "Levitating"}[i], 82, cy + 22, text);
-            text.setTypeface(regular); text.setTextSize(12); text.setColor(c(5)); c.drawText(new String[]{"M83", "The Weeknd", "Dua Lipa"}[i], 82, cy + 41, text);
+            boolean real = k != null && k.rows[i] != null;
+            c.save(); path.reset(); path.addRoundRect(a, corner(4), corner(4), Path.Direction.CW); c.clipPath(path); picture(c, a, real ? k.rowArt[i] : null, i + 1, false, real); c.restore();
+            text.setTypeface(bold); text.setTextSize(13.5f); text.setColor(c(4)); c.drawText(fit(real ? k.rows[i] : new String[]{"Midnight City", "Blinding Lights", "Levitating"}[i], W - 100), 82, cy + 22, text);
+            text.setTypeface(regular); text.setTextSize(12); text.setColor(c(5)); c.drawText(fit(real ? or(k.rowSubtitles[i], "") : new String[]{"M83", "The Weeknd", "Dua Lipa"}[i], W - 100), 82, cy + 41, text);
         }
         c.restore();
     }
@@ -239,6 +335,48 @@ public final class LookPreview extends View {
         paint.setColor(color); c.drawPath(path, paint);
     }
 
+    /**
+     * Where the bars sit in a picture [H] units tall (the width is always {@link #W}): the top,
+     * height and side gap of the mini player, then of the tab bar.
+     */
+    private static float[] bars(Looks.Look look, float H) {
+        boolean classic = look.classic();
+        float inset = 16;
+        float navH = classic ? 56 : look.f(Looks.NAV_HEIGHT), lift = classic ? 0 : look.f(Looks.NAV_LIFT);
+        float margin = classic ? 18 : look.f(Looks.NAV_MARGIN);
+        float navTop = H - inset - navH - lift;
+        boolean miniDock = !classic && look.i(Looks.MINI_SHAPE) == Looks.DOCK;
+        float miniH = classic ? 56 : look.f(Looks.MINI_HEIGHT);
+        float miniGap = classic ? 8 : LookUi.miniBottomFor(look, 8);
+        float miniMargin = classic ? 13 : miniDock ? 0 : look.f(Looks.MINI_MARGIN);
+        float miniTop = navTop - miniGap - miniH;
+        return new float[] {miniTop, miniH, miniMargin, navTop, navH + lift, margin};
+    }
+
+    /**
+     * Where [part] (one of the PART constants) sits in a picture of [look] that is [width] by
+     * [height] pixels, in pixels from its top left corner, or null when the part is hidden behind
+     * the bars at this height.
+     */
+    public static RectF part(Looks.Look look, int part, float width, float height) {
+        Looks.Look l = Looks.sane(look);
+        float s = width / W, H = height / s;
+        float[] b = bars(l, H);
+        float bottom = b[0] - 6;
+        RectF out;
+        switch (part) {
+            case PART_DECOR: out = new RectF(0, 0, W, 34); break;
+            case PART_HEADER: out = new RectF(0, 34, W, 122); break;
+            case PART_TILES: out = new RectF(10, 124, W - 10, Math.min(314, bottom)); break;
+            case PART_CARDS: out = new RectF(10, 322, W - 10, Math.min(578, bottom)); break;
+            case PART_MINI: out = new RectF(b[2], b[0], W - b[2], b[0] + b[1]); break;
+            case PART_NAV: out = new RectF(b[5], b[3], W - b[5], b[3] + b[4]); break;
+            default: return null;
+        }
+        if (out.height() < 24) return null;
+        return new RectF(out.left * s, out.top * s, out.right * s, out.bottom * s);
+    }
+
     private void drawChrome(Canvas c, float s, float H, RenderNode backdrop) {
         scene.look = look; scene.colors = colors; scene.density = s; scene.backdrop = backdrop; scene.cover = 0xffc2346b; scene.preview = true;
         boolean classic = look.classic();
@@ -259,7 +397,10 @@ public final class LookPreview extends View {
             paint.setShader(null); paint.setColor(material == Looks.OUTLINE ? c(0) : material == Looks.SOLID ? c(1) : LookGlass.mix(c(2), c(6), 0.2f));
             c.drawRect(0, miniTop * s, getWidth(), getHeight(), paint);
         } else if (k > 0.001f) {
-            paint.setShader(new LinearGradient(0, miniTop * s, 0, getHeight(), LookGlass.alpha(c(0), 0.55f * k), LookGlass.alpha(c(0), 0.88f * k), Shader.TileMode.CLAMP));
+            float[] alphas = LookGlass.stripAlphas(Math.min(k, 1f));
+            int[] stops = new int[alphas.length];
+            for (int i = 0; i < alphas.length; i++) stops[i] = LookGlass.alpha(c(0), alphas[i]);
+            paint.setShader(new LinearGradient(0, miniTop * s, 0, getHeight(), stops, null, Shader.TileMode.CLAMP));
             c.drawRect(0, miniTop * s, getWidth(), getHeight(), paint); paint.setShader(null);
         }
         drawMini(c, s, new RectF(miniMargin * s, miniTop * s, (W - miniMargin) * s, (miniTop + miniH) * s), classic, backdrop);
@@ -279,7 +420,8 @@ public final class LookPreview extends View {
         c.translate(box.left, box.top);
         RectF local = new RectF(0, 0, box.width(), box.height());
         scene.bx = box.left; scene.by = box.top;
-        if (material != Looks.CLEAR) LookGlass.material(c, scene, mini, local, radius, material, false, shape == Looks.DOCK);
+        // The preview's mini player always sits above its tab bar, so it has no drop shadow (as in the app).
+        if (material != Looks.CLEAR) LookGlass.material(c, scene, mini, local, radius, material, false, shape == Looks.DOCK, LookUi.miniShadow(true));
         path.reset(); path.addRoundRect(local, radius, radius, Path.Direction.CW);
         c.save(); c.clipPath(path);
         if (material == Looks.CLEAR) { paint.setShader(null); paint.setColor(c(2)); c.drawRect(local, paint); }
@@ -306,15 +448,22 @@ public final class LookPreview extends View {
         float cs = 40 * s, cy = local.height() / 2f - 1 * s;
         RectF cover = new RectF(pad * s, cy - cs / 2, pad * s + cs, cy + cs / 2);
         float cr = shape == Looks.PILL ? cs / 2 : (classic ? 6 : corner(6)) * s;
-        c.save(); path.reset(); path.addRoundRect(cover, cr, cr, Path.Direction.CW); c.clipPath(path); art(c, cover, 4, false); c.restore();
+        Content k = page;
+        boolean real = k != null && k.miniTitle != null;
+        c.save(); path.reset(); path.addRoundRect(cover, cr, cr, Path.Direction.CW); c.clipPath(path); picture(c, cover, real ? k.miniArt : null, 4, false, real); c.restore();
         text.setTypeface(bold); text.setTextSize(13.5f * s); text.setColor(c(4));
         float tx = cover.right + 11 * s;
-        c.drawText(fit("Solo (feat. Demi Lovato)", local.width() - tx - 82 * s), tx, cy - 1 * s, text);
+        c.drawText(fit(real ? k.miniTitle : "Solo (feat. Demi Lovato)", local.width() - tx - 82 * s), tx, cy - 1 * s, text);
         text.setTypeface(regular); text.setTextSize(12 * s); text.setColor(c(5));
-        c.drawText(fit("Clean Bandit, Demi Lovato", local.width() - tx - 82 * s), tx, cy + 15 * s, text);
+        c.drawText(fit(real ? or(k.miniArtist, "") : "Clean Bandit, Demi Lovato", local.width() - tx - 82 * s), tx, cy + 15 * s, text);
         float px = local.width() - (pad + 52) * s;
         paint.setColor(c(4));
-        path.reset(); path.moveTo(px, cy - 9 * s); path.lineTo(px + 15 * s, cy); path.lineTo(px, cy + 9 * s); path.close(); c.drawPath(path, paint);
+        if (real && k.playing) {
+            c.drawRect(px + 1 * s, cy - 8 * s, px + 5 * s, cy + 8 * s, paint);
+            c.drawRect(px + 9 * s, cy - 8 * s, px + 13 * s, cy + 8 * s, paint);
+        } else {
+            path.reset(); path.moveTo(px, cy - 9 * s); path.lineTo(px + 15 * s, cy); path.lineTo(px, cy + 9 * s); path.close(); c.drawPath(path, paint);
+        }
         float nx = local.width() - (pad + 18) * s;
         path.reset(); path.moveTo(nx - 8 * s, cy - 8 * s); path.lineTo(nx + 3 * s, cy); path.lineTo(nx - 8 * s, cy + 8 * s); path.close(); c.drawPath(path, paint);
         c.drawRect(nx + 4 * s, cy - 8 * s, nx + 6.5f * s, cy + 8 * s, paint);
@@ -322,7 +471,8 @@ public final class LookPreview extends View {
         float py = local.height() - 3 * s;
         c.drawRect(pad * s + 4 * s, py, local.width() - pad * s - 4 * s, py + 2 * s, paint);
         paint.setColor(c(6));
-        c.drawRect(pad * s + 4 * s, py, pad * s + 4 * s + (local.width() - 2 * pad * s - 8 * s) * 0.38f, py + 2 * s, paint);
+        float progress = real ? Math.max(0f, Math.min(1f, k.progress)) : 0.38f;
+        c.drawRect(pad * s + 4 * s, py, pad * s + 4 * s + (local.width() - 2 * pad * s - 8 * s) * progress, py + 2 * s, paint);
         c.restore();
     }
 
@@ -345,8 +495,8 @@ public final class LookPreview extends View {
         int material = classic ? Looks.CLEAR : look.i(Looks.NAV_MATERIAL);
         boolean docked = classic || look.i(Looks.NAV_LAYOUT) == Looks.DOCKED;
         if (!classic) {
-            LookGlass.material(c, scene, nav, bar.pill, bar.radius, material, true, docked);
-            if (bar.split) LookGlass.material(c, scene, orb, bar.orb, bar.orbRadius, material, true, false);
+            LookGlass.material(c, scene, nav, bar.pill, bar.radius, material, true, docked, LookGlass.SHADOW_BELOW);
+            if (bar.split) LookGlass.material(c, scene, orb, bar.orb, bar.orbRadius, material, true, false, LookGlass.SHADOW_BELOW);
             int labelsMode = look.i(Looks.NAV_LABELS);
             LookGlass.indicator(c, scene, bar, motion, n, labelsMode != Looks.HIDDEN, accent());
         }

@@ -23,11 +23,16 @@ import java.lang.ref.WeakReference;
 import java.util.*;
 import org.json.JSONObject;
 
-/** Framework component for spicy idle. */
+/**
+ * Closes the web player page while native playback does not need it and opens it again on demand.
+ * Its check runs every 2 s while music plays or a page is open or asked for, and stops otherwise.
+ */
 public final class SpicyIdle {
     private static final Handler MAIN=new Handler(Looper.getMainLooper());
     private static WeakReference<Activity> host=new WeakReference<Activity>(null);
     private static boolean started,waking;
+    /** Whether {@link #TICK} is scheduled or running. Main thread only. */
+    private static boolean ticking;
     private static boolean closed=true;
     private static final java.util.concurrent.atomic.AtomicInteger requests=new java.util.concurrent.atomic.AtomicInteger();
     private static final ArrayDeque<JSONObject> queue=new ArrayDeque<JSONObject>();
@@ -36,8 +41,42 @@ public final class SpicyIdle {
     private static String availabilityKey="";
     private static boolean nextOnline;
     private static SpotifyWebPlayer player(){return SpotifyWebPlayer.INSTANCE;}
-    public static void attach(){if(started)return;started=true;MAIN.postDelayed(TICK,2500);}
-    public static void foreground(boolean visible){MAIN.removeCallbacks(TICK);if(started)MAIN.postDelayed(TICK,visible?1000:500);}
+    public static void attach(){if(started)return;started=true;ticking=true;MAIN.postDelayed(TICK,2500);}
+    public static void foreground(boolean visible){MAIN.removeCallbacks(TICK);if(started){ticking=true;MAIN.postDelayed(TICK,visible?1000:500);}}
+    /**
+     * Runs the check again after the play state or the track changed. The check stops itself
+     * while nothing plays and no web player page is open or asked for (see {@link #keepChecking}),
+     * so the playback service calls this from its play state and track collectors, and when the
+     * player starts or is replaced.
+     */
+    public static void playbackChanged(){if(Looper.myLooper()!=Looper.getMainLooper()){MAIN.post(new Runnable(){public void run(){playbackChanged();}});return;}resume();}
+    private static void resume(){if(!started||ticking)return;ticking=true;MAIN.post(TICK);}
+    /**
+     * Whether the check runs again in 2 s: while music plays (natively or in the web player), while
+     * a web player page is open (it is closed here once idle), and while the page is asked for or
+     * has a command pending (it is opened here). Otherwise there is nothing to do until
+     * {@link #playbackChanged}, {@link #wake} or a visibility change runs it again.
+     */
+    static boolean keepChecking(boolean playing,boolean pageOpen,boolean demand){return playing||pageOpen||demand;}
+    /**
+     * Whether the listener asked for playback that has not reached the player yet: the play state
+     * is set, or the song player is still resolving the stream. A start counts as playing, so the
+     * check keeps running while the stream is resolved off the main thread. Replaced in tests.
+     */
+    static java.util.function.BooleanSupplier startRequested=new java.util.function.BooleanSupplier(){public boolean getAsBoolean(){
+        try{
+            com.music.spotui.di.SongPlayer songs=com.music.spotui.di.SongPlayer.INSTANCE;
+            if(songs.getAwaitingStart())return true;
+            com.music.spotui.di.CurrentSongState state=songs.currentState();
+            return state!=null&&Boolean.TRUE.equals(state.getPlayingState().getValue());
+        }catch(Throwable error){return false;}
+    }};
+    private static boolean needed()throws Exception{
+        boolean playing=com.music.spotui.stream.PlaybackDownloadAuth.nativeIntent()||startRequested.getAsBoolean()||player().getOwnsPlayback()||player().getBrowserReportedPlaying();
+        boolean pageOpen=!closed||waking||SpotifyWebPlayer.geckoSession!=null;
+        boolean demand=requests.get()>0||!queue.isEmpty()||player().getPlaybackRequested()||player().getBrowserVisible()||SpotifyWebPlayer.browserShownForLogin||player().getResumeSeekPending()||player().getShuffleTransitionPending()||!idleCommand();
+        return keepChecking(playing,pageOpen,demand);
+    }
     public static boolean canWake(){Activity activity=host.get();return closed&&activity!=null&&!activity.isDestroyed();}
     public static boolean deferAttach(Activity activity){if((!closed&&!ResourceBrowser.deferSurface())||waking)return false;host=new WeakReference<Activity>(activity);player().setHostActivity(activity);return true;}
     public static void beginRequest(){requests.incrementAndGet();wake();}
@@ -45,7 +84,7 @@ public final class SpicyIdle {
     public static boolean queue(JSONObject command){if(Looper.myLooper()!=Looper.getMainLooper()||(!canWake()&&closed)||queue.size()>=64)return false;queue.add(command);beginRequest();queueDeadline=SystemClock.uptimeMillis()+20000;MAIN.removeCallbacks(QUEUE);MAIN.post(QUEUE);return true;}
     private static final Runnable QUEUE=new Runnable(){public void run(){try{Object port=SpotifyWebPlayer.bridgePort;if(port!=null&&player().getPageReady()){while(!queue.isEmpty()){JSONObject command=queue.remove();try{port.getClass().getMethod("postMessage",JSONObject.class).invoke(port,command);}finally{endRequest();}}return;}}catch(Throwable error){Log.w("SpicyMemory","Queued browser action failed: "+error.getClass().getSimpleName());}if(SystemClock.uptimeMillis()>=queueDeadline){while(!queue.isEmpty()){queue.remove();endRequest();}Log.w("SpicyMemory","Queued browser action timed out");return;}MAIN.postDelayed(this,250);}};
     public static void wakeForCommand(Object command){if(!(command instanceof JSONObject))return;String type=((JSONObject)command).optString("type");if(type.isEmpty()||type.equals("pause")||type.equals("mute")||type.equals("release")||type.equals("setCrossfadeDuration"))return;wake();}
-    public static void wake(){if(Looper.myLooper()!=Looper.getMainLooper()){MAIN.post(new Runnable(){public void run(){wake();}});return;}idleSince=0;wakeAt=SystemClock.uptimeMillis();if(!closed||waking)return;Activity activity=host.get();if(activity==null||activity.isDestroyed())return;waking=true;closed=false;try{player().clearBrowserParked();player().attach(activity);Log.i("SpicyMemory","Firefox content recreated before online playback or browser demand");}catch(Throwable error){closed=true;Log.w("SpicyMemory","Firefox content reopen failed",error);}finally{waking=false;}}
+    public static void wake(){if(Looper.myLooper()!=Looper.getMainLooper()){MAIN.post(new Runnable(){public void run(){wake();}});return;}resume();idleSince=0;wakeAt=SystemClock.uptimeMillis();if(!closed||waking)return;Activity activity=host.get();if(activity==null||activity.isDestroyed())return;waking=true;closed=false;try{player().clearBrowserParked();player().attach(activity);Log.i("SpicyMemory","Firefox content recreated before online playback or browser demand");}catch(Throwable error){closed=true;Log.w("SpicyMemory","Firefox content reopen failed",error);}finally{waking=false;}}
     private static boolean idleCommand()throws Exception{Object command=player().getPendingRouteCommand();if(command==null)return true;if(!(command instanceof JSONObject))return false;String type=((JSONObject)command).optString("type");return type.equals("release")||type.equals("pause")||type.equals("mute")||type.equals("setCrossfadeDuration");}
     private static boolean nativeTrack(){String source=SpicyData.currentSource();return "Downloaded".equals(source)||"Direct".equals(source)||"Spotify".equals(source);}
     private static boolean eligible()throws Exception{return requests.get()==0&&nativeTrack()&&!player().getBrowserVisible()&&!SpotifyWebPlayer.browserShownForLogin&&!player().getOwnsPlayback()&&!player().getPlaybackRequested()&&!player().getBrowserReportedPlaying()&&!player().getResumeSeekPending()&&!player().getShuffleTransitionPending()&&idleCommand();}
@@ -74,5 +113,5 @@ public final class SpicyIdle {
         session.getClass().getMethod("close").invoke(session);
         Log.i("SpicyMemory","Native playback closed unused browser page and surface; browser demand can reopen it");
     }
-    private static final Runnable TICK=new Runnable(){public void run(){try{com.music.spotui.stream.PlaybackDownloadAuth.active();BackgroundMemory.track(SpicyData.currentId());ResourceBrowser.tick();if(!nativeTrack()){idleSince=0;if(closed&&(player().getPlaybackRequested()||player().getBrowserVisible()||SpotifyWebPlayer.browserShownForLogin))wake();}else if("Downloaded".equals(SpicyData.currentSource())&&prepareSoon()){if(closed){String next=nextId();wake();if(!next.isEmpty())player().prepareNext("track",next,false);}idleSince=0;}else if(!eligible()){idleSince=0;}else if(!closed){long now=SystemClock.uptimeMillis();if(idleSince==0)idleSince=now;if(now-idleSince>=6000&&now-wakeAt>=12000)sleep();}}catch(Throwable error){idleSince=0;Log.w("SpicyMemory","Firefox idle check unavailable: "+error.getClass().getSimpleName());}MAIN.postDelayed(this,2000);}};
+    private static final Runnable TICK=new Runnable(){public void run(){try{com.music.spotui.stream.PlaybackDownloadAuth.active();BackgroundMemory.track(SpicyData.currentId());ResourceBrowser.tick();if(!nativeTrack()){idleSince=0;if(closed&&(player().getPlaybackRequested()||player().getBrowserVisible()||SpotifyWebPlayer.browserShownForLogin))wake();}else if("Downloaded".equals(SpicyData.currentSource())&&prepareSoon()){if(closed){String next=nextId();wake();if(!next.isEmpty())player().prepareNext("track",next,false);}idleSince=0;}else if(!eligible()){idleSince=0;}else if(!closed){long now=SystemClock.uptimeMillis();if(idleSince==0)idleSince=now;if(now-idleSince>=6000&&now-wakeAt>=12000)sleep();}}catch(Throwable error){idleSince=0;Log.w("SpicyMemory","Firefox idle check unavailable: "+error.getClass().getSimpleName());}boolean again;try{again=needed();}catch(Throwable error){again=true;}if(again)MAIN.postDelayed(this,2000);else ticking=false;}};
 }

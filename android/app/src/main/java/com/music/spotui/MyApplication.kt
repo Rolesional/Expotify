@@ -13,8 +13,6 @@ package com.music.spotui
 
 import android.app.Application
 import android.content.Context
-import com.metrolist.innertube.YouTube
-import com.metrolist.innertube.models.YouTubeLocale
 import com.metrolist.music.utils.cipher.CipherDeobfuscator
 import com.metrolist.spotify.Spotify
 import com.metrolist.spotify.SpotifyCanvas
@@ -41,15 +39,14 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
-import java.util.Locale
 
 /**
  * Application entry point.
  *
  * A dedicated playback process installs the separate browser profile and does
- * no content work. The main process installs the Spotify host hooks, starts
- * YouTube's cipher support and visitor identity, and hydrates the cached
- * content used by the first frame.
+ * no content work. The main process installs the Spotify host hooks, gives
+ * YouTube's cipher support its context, and hydrates the cached content used
+ * by the first frame.
  */
 @HiltAndroidApp
 class MyApplication : Application() {
@@ -91,11 +88,20 @@ class MyApplication : Application() {
         ) {
             super.onCreate()
             instance = this
+            // The account sign-in process shows its brief messages in the same notice pill.
+            if (accountSignInProcess()) {
+                com.music.spotui.ui.motion.QuickMotion.install(this)
+                com.music.spotui.update.AppNotice.install(this)
+            }
             return
         }
 
         super.onCreate()
         instance = this
+        // Animations run at half their default length; set before any window or Compose view opens.
+        com.music.spotui.ui.motion.QuickMotion.install(this)
+        com.music.spotui.update.AppNotice.install(this)
+        com.music.spotui.orpheon.OrpheonAuthHost.install(this)
         runCatching { NetworkNotice.initialize(this) }
         com.music.spotui.diag.DiagnosticLog.start(this)
         // Extension debug reports go to Android/data/<package>/files/extension-debug, which a
@@ -111,11 +117,36 @@ class MyApplication : Application() {
             )
         }
         SpotishitPlugins.initialize(this)
+        // Bit-perfect USB output follows DACs being plugged in and out while it is on.
+        if (com.music.spotui.audio.BitPerfect.isEnabled(this)) com.music.spotui.audio.BitPerfect.init(this)
+        // Replay: the listening record (monthly files in filesDir/listening), the artist picture and
+        // genre cache, and the sampler that feeds both from the player every few seconds.
+        com.music.spotui.replay.stats.ListeningStats.init(this)
+        com.music.spotui.replay.stats.ArtistFacts.init(this)
+        com.music.spotui.replay.PlaybackObserver.start(this)
+        // The resume position of the playing track is saved from the same sampler.
+        com.music.spotui.di.ResumePoint.attach()
+        // Last.fm and ListenBrainz: listens counted from the same sampler, queued in filesDir/scrobble.
+        com.music.spotui.scrobble.Scrobbler.start(this)
+        // Spotishit for Wear OS: publishes the playing song to a paired watch running the watch app.
+        runCatching { com.music.spotui.wear.WearHook.start(this) }
+        // New releases from followed artists: a periodic job, checked about twice a day.
+        runCatching { com.music.spotui.releases.NewReleases.schedule(this) }
+        // Like changes: stored first and sent by one worker, at once or when the phone is online again.
+        runCatching { com.music.spotui.data.api.LikeQueue.start(this) }
+        // Playlists kept downloaded: a periodic job that downloads their new songs.
+        runCatching { com.music.spotui.downloads.KeptDownloadSync.schedule(this) }
+        // Automatic settings backup to a file the listener chose: a daily job.
+        runCatching { com.music.spotui.stream.AutoBackup.schedule(this) }
+        // Thermal status: background caching and moving backgrounds ease off while the phone is hot.
+        runCatching { com.music.spotui.cache.ThermalGuard.install(this) }
         // Opens the playback cache and its listening history off the main thread, then schedules
         // the start-up pass of the predictive cache.
         appScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             runCatching { PredictiveCache.start(this@MyApplication) }
-            NetworkNoticeStore.state.map { it.offline || it.state == NetworkState.LIMITED }
+            // A limited state caused only by slow extensions keeps caching on: the connection has
+            // room, and a cached copy is what spares the listener the next slow start.
+            NetworkNoticeStore.state.map { it.offline || (it.state == NetworkState.LIMITED && !it.slowSourceOnly) }
                 .distinctUntilChanged().collect { constrained ->
                     if (constrained) PredictiveCache.cancelAll()
                     else PredictiveCache.onForeground()
@@ -141,19 +172,8 @@ class MyApplication : Application() {
         // Required by the ported YouTube streaming flow (cipher/PoToken WebViews).
         CipherDeobfuscator.initialize(this)
 
-        // Locale and visitorData must be set or the player cannot mint a PoToken,
-        // and googlevideo rejects the stream URL with HTTP 403.
-        val locale = Locale.getDefault()
-        YouTube.locale = YouTubeLocale(
-            gl = locale.country.takeIf { it.isNotBlank() } ?: "US",
-            hl = locale.language.takeIf { it.isNotBlank() } ?: "en",
-        )
-        appScope.launch {
-            YouTube.visitorData = YouTube.visitorData().getOrNull() ?: YouTube.visitorData
-        }
-        // YouTube playback runs anonymously; age-gated official audio falls back
-        // to matching normal YouTube uploads instead of requiring sign-in.
-        YouTube.cookie = null
+        // The YouTube client's locale, anonymous mode and visitor data are set up on the first
+        // YouTube lookup (com.music.spotui.net.YouTubeSession), not at every start.
 
         appScope.launch {
             try {

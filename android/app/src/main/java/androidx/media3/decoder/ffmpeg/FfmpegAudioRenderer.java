@@ -107,6 +107,12 @@ public final class FfmpegAudioRenderer extends DecoderAudioRenderer<FfmpegAudioD
   @Override
   protected @C.FormatSupport int supportsFormatInternal(Format format) {
     String mimeType = checkNotNull(format.sampleMimeType);
+    // Spotishit: the platform decoder renderer comes before this one, so a format that a platform
+    // decoder can handle never reaches FFmpeg. Answering before FFmpegLibrary.isAvailable() keeps
+    // the FFmpeg libraries (several megabytes) out of memory until a format needs them.
+    if (MimeTypes.isAudio(mimeType) && platformDecoderSupports(format)) {
+      return C.FORMAT_UNSUPPORTED_TYPE;
+    }
     if (!FfmpegLibrary.isAvailable() || !MimeTypes.isAudio(mimeType)) {
       return C.FORMAT_UNSUPPORTED_TYPE;
     } else if (!FfmpegLibrary.supportsFormat(mimeType)
@@ -118,6 +124,31 @@ public final class FfmpegAudioRenderer extends DecoderAudioRenderer<FfmpegAudioD
     } else {
       return C.FORMAT_HANDLED;
     }
+  }
+
+  /**
+   * Returns true when a platform (MediaCodec) decoder reports that it can decode {@code format}.
+   * Any error while querying the platform counts as false, which keeps FFmpeg as the fallback.
+   */
+  private static boolean platformDecoderSupports(Format format) {
+    try {
+      android.content.Context context = com.music.spotui.MyApplication.getInstance();
+      if (context == null) {
+        return false;
+      }
+      for (androidx.media3.exoplayer.mediacodec.MediaCodecInfo info :
+          androidx.media3.exoplayer.mediacodec.MediaCodecUtil.getDecoderInfos(
+              checkNotNull(format.sampleMimeType),
+              /* secure= */ false,
+              /* tunneling= */ false)) {
+        if (info.isFormatSupported(context, format)) {
+          return true;
+        }
+      }
+    } catch (Throwable ignored) {
+      // Fall through to FFmpeg.
+    }
+    return false;
   }
 
   @Override

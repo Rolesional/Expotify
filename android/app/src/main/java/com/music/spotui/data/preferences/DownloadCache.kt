@@ -451,45 +451,83 @@ fun getSpotifyCachedPath(context: Context, songId: String): String? {
  * queue URL across stored entries. Restores missing index records when the file is still on disk.
  */
 fun findSpotifyCachedPath(context: Context, song: SongsModel, minBytes: Long = 64L * 1024L): String? {
-    val direct = getSpotifyCachedPath(context, song.id.toString())
-    if (direct != null) {
-        val file = File(direct)
-        if (isCompleteDirectCacheFile(file, song, minBytes)) return direct
+    // The local song id is derived from a hash, so two tracks can share it. A record or file found
+    // under the id is used only when the track it was recorded for does not name another Spotify
+    // track id than the one looked up.
+    val indexed = getSpotifyCachedInfo(context, song.id.toString())
+    val indexedConflict = indexed != null && conflictingTrackIds(indexed.song, song)
+    if (indexed != null && !indexedConflict) {
+        val file = File(indexed.filePath)
+        if (file.exists() && isCompleteDirectCacheFile(file, song, requiredCacheBytes(file, minBytes))) return indexed.filePath
     }
 
     val persistentDir = File(context.noBackupFilesDir, "spotify_playback_cache")
-    if (song.id >= 0) {
+    // A file named after the id is not taken over when the record for that id belongs to another
+    // track.
+    if (song.id >= 0 && !indexedConflict) {
         for (ext in arrayOf("m4a", "wav")) {
             val candidate = File(persistentDir, "${song.id}.$ext")
-            val requiredBytes = if (ext == "m4a") minOf(minBytes, 32L * 1024L) else minBytes
-            if (isCompleteDirectCacheFile(candidate, song, requiredBytes)) {
+            if (isCompleteDirectCacheFile(candidate, song, requiredCacheBytes(candidate, minBytes))) {
                 addSpotifyCachedTrack(context, song, candidate.absolutePath, candidate.length())
                 return candidate.absolutePath
             }
         }
     }
 
-    val targetSpotifyId = song.spotifyTrackId.takeIf { it.isNotBlank() }
-        ?: extractSpotifyTrackIdFromUrl(song.url)
+    val targetSpotifyId = spotifyTrackIdOf(song)
     val targetUrl = song.url.takeIf { it.isNotBlank() }
     if (targetSpotifyId != null || targetUrl != null) {
         val prefs = context.getSharedPreferences(SPOTIFY_CACHE_PREF, Context.MODE_PRIVATE)
+        // The predictive cache asks this for every song it considers, so most entries are only
+        // read as text. Entries are written by toSpotifyCacheJson with the same quoting as
+        // JSONObject.quote, so an entry that matches by track id contains the id (in the
+        // spotifyTrackId field or in its spotify:track: url) and one that matches by url contains
+        // the quoted url. Entries without either are skipped before they are parsed.
+        val quotedUrl = targetUrl?.let { JSONObject.quote(it) }
         for ((key, raw) in prefs.all) {
             val json = raw as? String ?: continue
+            val mayMatch = (targetSpotifyId != null && json.contains(targetSpotifyId)) ||
+                (quotedUrl != null && json.contains(quotedUrl))
+            if (!mayMatch) continue
             val meta = parseSpotifyCache(json) ?: continue
-            val metaSpotifyId = meta.song.spotifyTrackId.takeIf { it.isNotBlank() }
-                ?: extractSpotifyTrackIdFromUrl(meta.song.url)
-            val idMatch = targetSpotifyId != null && metaSpotifyId == targetSpotifyId
-            val urlMatch = targetUrl != null && meta.song.url == targetUrl
-            if (!idMatch && !urlMatch) continue
-            val file = File(getSpotifyCachedPath(context, key) ?: continue)
-            if (isCompleteDirectCacheFile(file, song, minBytes)) {
+            if (!sameCachedTrack(meta.song, targetSpotifyId, targetUrl)) continue
+            // The record can be replaced after the snapshot was taken, so the match and the path
+            // are both taken from the record as it is now.
+            val current = getSpotifyCachedInfo(context, key) ?: continue
+            if (!sameCachedTrack(current.song, targetSpotifyId, targetUrl)) continue
+            if (conflictingTrackIds(current.song, song)) continue
+            val file = File(current.filePath)
+            if (file.exists() && isCompleteDirectCacheFile(file, song, requiredCacheBytes(file, minBytes))) {
                 return file.absolutePath
             }
         }
     }
     return null
 }
+
+/**
+ * The smallest size a cached copy must have to be used: [minBytes], or at most 32 KiB for a
+ * compressed M4A copy, which holds a short recording in fewer bytes than the uncompressed WAV the
+ * default is set for. Every branch of [findSpotifyCachedPath] uses the same rule.
+ */
+private fun requiredCacheBytes(file: File, minBytes: Long): Long =
+    if (file.extension.equals("m4a", ignoreCase = true)) minOf(minBytes, 32L * 1024L) else minBytes
+
+/** The Spotify track id of [song], from its own field or from a `spotify:track:` url. */
+private fun spotifyTrackIdOf(song: SongsModel): String? =
+    song.spotifyTrackId.takeIf { it.isNotBlank() } ?: extractSpotifyTrackIdFromUrl(song.url)
+
+/** Whether both songs name a Spotify track id and the two ids differ. */
+private fun conflictingTrackIds(recorded: SongsModel, wanted: SongsModel): Boolean {
+    val first = spotifyTrackIdOf(recorded) ?: return false
+    val second = spotifyTrackIdOf(wanted) ?: return false
+    return first != second
+}
+
+/** Whether a recorded song matches the looked-up track id or source url. */
+private fun sameCachedTrack(recorded: SongsModel, spotifyId: String?, url: String?): Boolean =
+    (spotifyId != null && spotifyTrackIdOf(recorded) == spotifyId) ||
+        (url != null && recorded.url == url)
 
 private fun extractSpotifyTrackIdFromUrl(url: String?): String? {
     if (url.isNullOrBlank()) return null

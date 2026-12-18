@@ -31,9 +31,7 @@ import com.music.spotui.data.api.Response
 import com.music.spotui.data.api.SpotifySession
 import com.music.spotui.data.entity.AccountModel
 import com.music.spotui.data.entity.SongsModel
-import com.music.spotui.data.preferences.loadLastPlaybackSession
 import com.music.spotui.di.SongPlayer
-import com.music.spotui.di.SpotifyPlaybackContext
 import com.music.spotui.tvsync.PhoneDownloadCatalog
 import com.music.spotui.tvsync.TvPairingServer
 import com.music.spotui.tvsync.TvRemote
@@ -181,38 +179,22 @@ fun TvApp() {
 
     // Boot TV sync receiver, hydrate paired phone download catalog, and restore last playback.
     LaunchedEffect(Unit) {
+        // The saved session is restored first, through the startup restore that the phone
+        // shares, so the phone refresh below (a network request) does not hold it up. It is
+        // skipped when something started playing in the meantime.
+        playerViewModel.restoreStoredSession(context)
         TvPairingServer.ensureStarted(context)
         TvSyncStore.pairedPhone(context)
         PhoneDownloadCatalog.hydrate(context)
         withContext(Dispatchers.IO) {
             PhoneDownloadCatalog.refreshFromPhone(context, force = false)
         }
-        if (playerViewModel.currentSongTitle.value.isBlank()) {
-            loadLastPlaybackSession(context)?.let { restored ->
-                val queue = restored.queue.ifEmpty { listOf(restored.song) }
-                val idx = restored.songIndex.coerceIn(0, (queue.size - 1).coerceAtLeast(0))
-                playerViewModel.restoreQueue(
-                    queue,
-                    SpotifyPlaybackContext.from(restored.spotifyContextKind, restored.spotifyContextId),
-                    restored.shuffle,
-                    restored.trackRepeat,
-                )
-                playerViewModel.updateSongState(
-                    restored.song.coverUri,
-                    restored.song.title,
-                    restored.song.singer,
-                    false,
-                    restored.song.id,
-                    idx,
-                    restored.song.album,
-                )
-                SongPlayer.setRestorePoint(restored.song.url, restored.positionMs)
-            }
-        }
     }
 
     val accountResp by libraryViewModel.account.collectAsState()
     val account = (accountResp as? Response.Success)?.data ?: AccountModel()
+    // The account session the shown account was loaded for; TV Log out is made only for it (H37).
+    val accountScope by libraryViewModel.accountScope.collectAsState()
     val nowPlayingTitle by playerViewModel.currentSongTitle
     val nowPlayingArtist by playerViewModel.currentSongSinger
     val nowPlayingCover by playerViewModel.currentSongCoverUri
@@ -452,6 +434,7 @@ fun TvApp() {
 
                 TvDestination.Settings -> TvSettingsScreen(
                     account = account,
+                    accountScope = accountScope,
                     onBack = { popBack() },
                     onOpenPairing = { navigateTo(TvDestination.Pairing(allowCancel = true)) },
                     onLoggedOut = {

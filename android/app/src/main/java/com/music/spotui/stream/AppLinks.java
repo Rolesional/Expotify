@@ -36,8 +36,8 @@ public final class AppLinks {
         FrameworkTasks.MAIN.postDelayed(() -> {
             if (request != generation) return;
             try {
-                Activity owner = com.music.spotui.desk.Desk.activity();
-                Object nav = com.music.spotui.desk.Desk.nav();
+                Activity owner = com.music.spotui.ui.AppWindow.activity();
+                Object nav = com.music.spotui.ui.AppWindow.nav();
                 if (owner == null || owner.isDestroyed() || owner.isFinishing() || nav == null || PlaybackReflect.call(nav, "getCurrentDestination") == null) {
                     if (attempt < 40) waitForMain(link, request, attempt + 1);
                     else FrameworkTasks.message(app, "Open Spotishit and sign in to open this Spotify link.");
@@ -57,20 +57,31 @@ public final class AppLinks {
     }
     private static void resolve(Activity owner, Object nav, LinkPolicy link, long request) {
         try {
-            Object spotify = PlaybackReflect.owner("com.metrolist.spotify.Spotify");
-            Object item = PlaybackArtistsData.suspend(spotify, link.kind + "-gIAlu-s", link.id);
-            if (item == null) throw new IllegalStateException();
-            String name = text(item, "getName"), artists = artists(item);
-            if (name.isEmpty()) throw new IllegalStateException();
-            if (link.kind.equals("album")) {
-                String route = route("albumRoute", Uri.encode(name), artists);
-                FrameworkTasks.MAIN.post(() -> { if (request == generation && !owner.isDestroyed()) try { navigate(nav, route); } catch (Exception error) { failed(owner); } });
-                return;
+            // Tracks are read through the catalog's GraphQL endpoint first, because the REST
+            // track endpoint often answers HTTP 429 to the web session. REST is the fallback.
+            String[] gql = link.kind.equals("track") ? gqlTrack(link.id) : null;
+            String name, artists, albumName, cover;
+            int duration;
+            boolean explicit;
+            if (gql != null) {
+                name = gql[0]; artists = gql[1]; albumName = gql[2]; cover = gql[3];
+                duration = Integer.parseInt(gql[4]); explicit = "1".equals(gql[5]);
+            } else {
+                Object spotify = PlaybackReflect.owner("com.metrolist.spotify.Spotify");
+                Object item = PlaybackArtistsData.suspend(spotify, link.kind + "-gIAlu-s", link.id);
+                if (item == null) throw new IllegalStateException();
+                name = text(item, "getName"); artists = artists(item);
+                if (name.isEmpty()) throw new IllegalStateException();
+                if (link.kind.equals("album")) {
+                    String route = route("albumRoute", Uri.encode(name), artists);
+                    FrameworkTasks.MAIN.post(() -> { if (request == generation && !owner.isDestroyed()) try { navigate(nav, route); } catch (Exception error) { failed(owner); } });
+                    return;
+                }
+                Object album = PlaybackReflect.call(item, "getAlbum");
+                albumName = text(album, "getName"); cover = PlaybackArtistsData.image(album);
+                duration = ((Number) PlaybackReflect.call(item, "getDurationMs")).intValue();
+                explicit = Boolean.TRUE.equals(PlaybackReflect.call(item, "getExplicit"));
             }
-            Object album = PlaybackReflect.call(item, "getAlbum");
-            String albumName = text(album, "getName"), cover = PlaybackArtistsData.image(album);
-            int duration = ((Number) PlaybackReflect.call(item, "getDurationMs")).intValue();
-            boolean explicit = Boolean.TRUE.equals(PlaybackReflect.call(item, "getExplicit"));
             String query = String.valueOf(PlaybackReflect.call(PlaybackReflect.owner("com.music.spotui.di.SongPlayer"), "buildSpotifyPlayQuery", link.id, name, artists));
             Object song = PlaybackReflect.stat("com.music.spotui.play.SearchOverlay", "songModel", ("track:" + link.id).hashCode() & Integer.MAX_VALUE,
                     name, albumName, artists, cover, query, link.id, explicit, duration);
@@ -92,6 +103,38 @@ public final class AppLinks {
                 } catch (Exception error) { failed(owner); }
             });
         } catch (Exception error) { FrameworkTasks.MAIN.post(() -> { if (request == generation && !owner.isDestroyed()) failed(owner); }); }
+    }
+    /**
+     * A track's name, artists, album name, cover, length in milliseconds and explicit flag ("1"
+     * or "0") from the catalog's GraphQL track query, or null when it cannot be read.
+     */
+    private static String[] gqlTrack(String trackId) {
+        try {
+            org.json.JSONObject track = PlaybackGql.track(trackId);
+            String name = track.optString("name", "");
+            if (name.isEmpty()) return null;
+            List<String> names = new ArrayList<>();
+            for (String group : new String[]{"firstArtist", "otherArtists"}) {
+                org.json.JSONObject holder = track.optJSONObject(group);
+                org.json.JSONArray items = holder == null ? null : holder.optJSONArray("items");
+                for (int i = 0; items != null && i < items.length(); i++) {
+                    org.json.JSONObject artist = items.optJSONObject(i);
+                    org.json.JSONObject profile = artist == null ? null : artist.optJSONObject("profile");
+                    String artistName = profile == null ? "" : profile.optString("name", "");
+                    if (!artistName.isEmpty() && !names.contains(artistName)) names.add(artistName);
+                }
+            }
+            org.json.JSONObject album = track.optJSONObject("albumOfTrack");
+            String albumName = album == null ? "" : album.optString("name", "");
+            String cover = PlaybackGql.image(album == null ? null : album.optJSONObject("coverArt"), 640);
+            org.json.JSONObject length = track.optJSONObject("duration");
+            long duration = length == null ? 0L : length.optLong("totalMilliseconds", 0L);
+            org.json.JSONObject rating = track.optJSONObject("contentRating");
+            boolean explicit = rating != null && "EXPLICIT".equalsIgnoreCase(rating.optString("label", ""));
+            return new String[]{name, String.join(", ", names), albumName, cover, String.valueOf(duration), explicit ? "1" : "0"};
+        } catch (Exception error) {
+            return null;
+        }
     }
     private static String text(Object value, String method) { return PlaybackArtistsData.string(value, method); }
     private static String artists(Object value) throws Exception {

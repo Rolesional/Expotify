@@ -95,8 +95,18 @@ public final class LyricsHost extends Service {
         }
     };
 
+    /**
+     * How long this process waits, once the last lyrics view has closed, before it exits. The
+     * process exists only to host the classic lyrics page; keeping it, with its web view, after
+     * the lyrics close only holds memory. Opening the lyrics again within this time reuses it.
+     */
+    private static final long IDLE_EXIT_MS = 10_000L;
+    private static final Handler IDLE = new Handler(Looper.getMainLooper());
+    private static final Runnable EXIT = () -> android.os.Process.killProcess(android.os.Process.myPid());
+
     public void onCreate() {
         super.onCreate();
+        IDLE.removeCallbacks(EXIT);
         if (!suffixed) {
             suffixed = true;
             try { WebView.setDataDirectorySuffix("spotishit_lyrics"); } catch (Throwable ignored) { }
@@ -113,6 +123,8 @@ public final class LyricsHost extends Service {
     public void onDestroy() {
         for (int i = sessions.size() - 1; i >= 0; i--) close(sessions.keyAt(i));
         super.onDestroy();
+        IDLE.removeCallbacks(EXIT);
+        IDLE.postDelayed(EXIT, IDLE_EXIT_MS);
     }
 
     private Session create(IBinder token, int displayId, int width, int height, boolean inline, IBinder callback) {

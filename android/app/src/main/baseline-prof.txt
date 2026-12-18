@@ -16432,7 +16432,6 @@ PLcom/music/spotui/data/api/LyricsApi;->prefetch$default(Lcom/music/spotui/data/
 PLcom/music/spotui/data/api/LyricsApi;->prefetch(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;I)V
 PLcom/music/spotui/data/api/Response$Error;->equals(Ljava/lang/Object;)Z
 PLcom/music/spotui/data/api/SpotifyTokenProvider;->isTokenValid()Z
-PLcom/music/spotui/data/api/SpotifyTokenProvider;->setMintedToken(Ljava/lang/String;J)V
 PLcom/music/spotui/data/cache/FeedSnapshot;->getFollowedArtists()Ljava/util/List;
 PLcom/music/spotui/data/cache/FeedSnapshot;->getLikedSongs()Ljava/util/List;
 PLcom/music/spotui/data/cache/FeedSnapshotCache;->$r8$lambda$7Dw60Hx8QHTvM1BVKA8BzqEG2So(Lcom/music/spotui/data/cache/FeedSnapshot;)Ljava/util/List;
@@ -17273,7 +17272,6 @@ PLcom/music/spotui/stream/PlaybackAccounts;->configureBrowser(Ljava/lang/Object;
 PLcom/music/spotui/stream/PlaybackAccounts;->cookie(Landroid/content/Context;)Ljava/lang/String;
 PLcom/music/spotui/stream/PlaybackAccounts;->cookie(Landroid/content/Context;Ljava/lang/String;)Ljava/lang/String;
 PLcom/music/spotui/stream/PlaybackAccounts;->keyCookie(Landroid/content/Context;)Ljava/lang/String;
-PLcom/music/spotui/stream/PlaybackAccounts;->mintedFromBrowser(Ljava/lang/String;J)V
 PLcom/music/spotui/stream/PlaybackAccounts;->replayOnPlay()Z
 PLcom/music/spotui/stream/PlaybackAccounts;->selected()V
 PLcom/music/spotui/stream/PlaybackArtistsData$1;-><init>(IFZ)V

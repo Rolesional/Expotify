@@ -37,7 +37,6 @@ import com.music.spotui.stream.ProviderBridge
 import com.music.spotui.stream.ProtectedBrowser
 import com.music.spotui.stream.ProtectedSpotify
 import java.util.Locale
-import com.music.spotui.BuildConfig
 import com.music.spotui.webengine.FirefoxEngineRuntime
 import java.io.File
 import kotlin.math.abs
@@ -87,6 +86,9 @@ object SpotifyWebPlayer {
     private const val INITIAL_NATIVE_TERMINAL_GRACE_MS = 5000L
 
     private const val MAX_BLANK_DOCUMENT_RECOVERIES = 3
+
+    /** How long a page token without an expiry time is treated as valid: ten minutes. */
+    private const val PAGE_TOKEN_FALLBACK_MS = 10L * 60L * 1000L
     private const val MAX_MISMATCHED_MEDIA_RECOVERIES = 2
     private const val MAX_TAB_UNMUTE_ATTEMPTS = 3
     private const val MISMATCHED_MEDIA_RETRY_DELAY_MS = 350L
@@ -217,6 +219,13 @@ object SpotifyWebPlayer {
 
     @Volatile
     private var authCookiesRequestedTick = 0
+
+    /**
+     * When the token the page minted last expires, in epoch milliseconds. The page is asked for
+     * another token only after that (see [browserTokenValid]).
+     */
+    @Volatile
+    private var pageTokenExpiresAtMs = 0L
 
     @Volatile
     private var lastToast: String? = null
@@ -634,6 +643,10 @@ object SpotifyWebPlayer {
 
     val currentItemId: String
         get() = currentItemIdState
+
+    /** The track id of the latest track request, or null when the latest request was not for a track. */
+    val requestedTrackId: String?
+        get() = if (lastRequestedKind == "track") lastRequestedTrack else null
 
     val currentItemKind: String
         get() = currentItemKindState
@@ -1263,6 +1276,8 @@ object SpotifyWebPlayer {
     private fun dispatchPendingResumeSeek() {
         if (!pendingResumeSeekArmed) return
         val position = pendingResumePositionMs.takeIf { it > 1000L } ?: return
+        // A start position applies only once the page shows the requested track.
+        if (!showsRequestedItem()) return
         val mediaSession = activeGeckoMediaSession ?: return
         val now = SystemClock.elapsedRealtime()
         val startedAt = resumeStartedAt
@@ -1279,14 +1294,35 @@ object SpotifyWebPlayer {
             Log.d(TAG, "Spotify recovery already resumed at the public clock; seek skipped")
             return
         }
-        val runnable = Runnable { performPendingResumeSeek(mediaSession, position) }
+        val track = lastRequestedTrack
+        val runnable = Runnable { performPendingResumeSeek(mediaSession, track) }
         mainHandler.postDelayed(runnable, 900L)
         resumeSeekRunnable = runnable
     }
 
-    private fun performPendingResumeSeek(mediaSession: MediaSession, position: Long) {
+    /**
+     * True while the page shows the item that the current request asked for. Requests that are
+     * not for a single track (a context or an episode) are not checked here.
+     */
+    private fun showsRequestedItem(): Boolean = lastRequestedKind != "track" || currentItemIdState == lastRequestedTrack
+
+    /** Removes a scheduled resume seek; it belonged to a request that has been replaced. */
+    private fun cancelScheduledResumeSeek() {
+        resumeSeekRunnable?.let { mainHandler.removeCallbacks(it) }
         resumeSeekRunnable = null
-        if (!pendingResumeSeekArmed || !playbackRequestedState || activeGeckoMediaSession !== mediaSession) return
+    }
+
+    /**
+     * Applies the resume seek that was scheduled for [track]. The seek belongs to the request that
+     * scheduled it: when a newer request replaced it, or the page no longer shows that track, it is
+     * dropped. The position is read when the seek runs, so a newer target for the same track wins.
+     */
+    private fun performPendingResumeSeek(mediaSession: MediaSession, track: String?) {
+        resumeSeekRunnable = null
+        if (!pendingResumeSeekArmed || lastRequestedTrack != track || !showsRequestedItem() ||
+            !playbackRequestedState || activeGeckoMediaSession !== mediaSession
+        ) return
+        val position = pendingResumePositionMs.takeIf { it > 1000L } ?: return
         val now = SystemClock.elapsedRealtime()
         if (isPlayingState && isAudibleState && hasFreshAuthoritativeBridgeClock(now) &&
             positionState >= (position - 1000L).coerceAtLeast(0L)
@@ -1325,6 +1361,28 @@ object SpotifyWebPlayer {
             },
             250L,
         )
+    }
+
+    /**
+     * Clears the pending resume seek when the page reports a position near its target. A report
+     * counts only while the page shows the requested item, so a late clock update from the
+     * previous item cannot confirm the target of a newer request.
+     */
+    private fun confirmResumeSeek(mediaSession: MediaSession, positionMs: Long) {
+        val expected = pendingResumePositionMs
+        val originSettled = mediaSession != resumeOriginMediaSession ||
+            (resumeStartedAt > 0 && SystemClock.elapsedRealtime() - resumeStartedAt > 2000)
+        if (!pendingResumeSeekArmed || !originSettled || expected <= 0 || !showsRequestedItem() ||
+            abs(positionMs - expected) > 2000
+        ) return
+        Log.d(TAG, "Spotify native resume seek confirmed positionMs=$positionMs")
+        pendingResumePositionMs = 0L
+        pendingResumeSeekArmed = false
+        lastResumeSeekDispatchAt = 0L
+        resumeStartedAt = 0L
+        resumeOriginMediaSession = null
+        lastResumeSeekMediaSession = null
+        cancelScheduledResumeSeek()
     }
 
     private fun restoreRequestedRouteCommand() {
@@ -2262,6 +2320,21 @@ object SpotifyWebPlayer {
      * on a playlist the track belongs to. Requests for the item that is already playing with the
      * same context are ignored.
      */
+    /**
+     * Plays [trackId] as [play] does, then moves it to [startPositionMs] once the page plays that
+     * track (see [dispatchPendingResumeSeek]). A newer seek or request cancels the move. A
+     * position of one second or less starts the track at the beginning.
+     */
+    fun playFrom(trackId: String, title: String, artist: String, expectedDurationMs: Long, startPositionMs: Long) {
+        play(trackId = trackId, title = title, artist = artist, expectedDurationMs = expectedDurationMs)
+        if (startPositionMs <= 1000L || lastRequestedKind != "track" || lastRequestedTrack != trackId ||
+            !playbackRequestedState
+        ) return
+        pendingResumePositionMs = startPositionMs
+        pendingResumeSeekArmed = true
+        resumeStartedAt = SystemClock.elapsedRealtime()
+    }
+
     fun play(
         trackId: String,
         title: String = "",
@@ -2311,6 +2384,7 @@ object SpotifyWebPlayer {
         silentPrefetchTrack = null
         pendingResumePositionMs = 0L
         pendingResumeSeekArmed = false
+        cancelScheduledResumeSeek()
         lastResumeSeekDispatchAt = 0L
         resumeStartedAt = 0L
         resumeOriginMediaSession = null
@@ -2401,6 +2475,7 @@ object SpotifyWebPlayer {
         silentPrefetchTrack = null
         pendingResumePositionMs = 0L
         pendingResumeSeekArmed = false
+        cancelScheduledResumeSeek()
         lastResumeSeekDispatchAt = 0L
         resumeStartedAt = 0L
         resumeOriginMediaSession = null
@@ -2569,6 +2644,10 @@ object SpotifyWebPlayer {
     fun seekTo(positionMs: Long): Boolean {
         if (FirefoxEngineRuntime.seek(positionMs)) return true
         val target = positionMs.coerceAtLeast(0L)
+        // A seek is newer than a start or resume position that has not been applied yet.
+        pendingResumePositionMs = 0L
+        pendingResumeSeekArmed = false
+        cancelScheduledResumeSeek()
         lastObservedBridgeClockPositionMs = Long.MIN_VALUE
         armSeekDecoderTransition(target)
         reconcileVerifiedProgress(target, durationState)
@@ -3908,21 +3987,7 @@ object SpotifyWebPlayer {
                     nativeDurationMs = (state.duration * 1000.0).toLong().coerceAtLeast(0L)
                     nativePositionMs = (state.position * 1000.0).toLong().coerceAtLeast(0L)
                     confirmSeekDecoderPosition(nativePositionMs, "native")
-                    val expected = pendingResumePositionMs
-                    val originSettled = mediaSession != resumeOriginMediaSession ||
-                        (resumeStartedAt > 0 && SystemClock.elapsedRealtime() - resumeStartedAt > 2000)
-                    if (pendingResumeSeekArmed && originSettled && expected > 0 &&
-                        abs(nativePositionMs - expected) <= 2000
-                    ) {
-                        Log.d(TAG, "Spotify native resume seek confirmed positionMs=$nativePositionMs")
-                        pendingResumePositionMs = 0L
-                        pendingResumeSeekArmed = false
-                        lastResumeSeekDispatchAt = 0L
-                        resumeStartedAt = 0L
-                        resumeOriginMediaSession = null
-                        lastResumeSeekMediaSession = null
-                        resumeSeekRunnable = null
-                    }
+                    confirmResumeSeek(mediaSession, nativePositionMs)
                     if (nativeMetadataMatchesExpected()) {
                         reconcileNativeVerifiedProgress(nativePositionMs, nativeDurationMs)
                         SpicyStreamClock.sample(mediaSession, nativePositionMs, nativeDurationMs)
@@ -4591,14 +4656,28 @@ object SpotifyWebPlayer {
         return GeckoResult.fromValue(JSONObject().put("ok", true))
     }
 
+    /**
+     * True while browser playback has a usable token: the separate playback account's token when
+     * one is configured, otherwise the token the page minted last, until a minute before it
+     * expires.
+     */
+    private fun browserTokenValid(): Boolean {
+        if (PlaybackAccounts.configured()) return PlaybackAccounts.browserTokenValid()
+        return System.currentTimeMillis() < pageTokenExpiresAtMs - 60_000L
+    }
+
     private fun handleAuthCookies(json: JSONObject): GeckoResult<Any?> {
         val token = json.optString("accessToken")
         if (token.isEmpty()) {
             Log.w(TAG, "WebView auth-cookies carried no token; native session unchanged")
             authCookiesCaptured = false
         } else {
-            PlaybackAccounts.mintedFromBrowser(token, json.optLong("accessTokenExpirationTimestampMs"))
-            Log.i(TAG, "Playback browser token handled without replacing the primary library session")
+            // The answer names neither the request it answers nor the account it was minted for,
+            // so it cannot be tied to the stored session. It stays with browser playback, and the
+            // library session keeps minting its own token from the stored cookie.
+            val expires = json.optLong("accessTokenExpirationTimestampMs")
+            pageTokenExpiresAtMs = if (expires > 0L) expires else System.currentTimeMillis() + PAGE_TOKEN_FALLBACK_MS
+            Log.i(TAG, "Playback browser token kept for browser playback; the library session is unchanged")
             authenticated = true
             loginRequired = false
             authCookiesCaptured = false
@@ -4653,9 +4732,9 @@ object SpotifyWebPlayer {
                 if (authCookiesRequestedTick >= 12) {
                     authCookiesCaptured = false
                     authCookiesRequestedTick = 0
-                    if (!PlaybackAccounts.browserTokenValid()) requestAuthCookies()
+                    if (!browserTokenValid()) requestAuthCookies()
                 }
-            } else if (!PlaybackAccounts.browserTokenValid()) {
+            } else if (!browserTokenValid()) {
                 requestAuthCookies()
             }
             if (authenticated && browserShownForLogin) hideBrowser()
@@ -4966,7 +5045,7 @@ object SpotifyWebPlayer {
             if (exactRequestedPlaying && !browserVisible) {
                 val current = pendingCommand
                 if (current == null || !SpotifyPlaybackGuard.isRouteCommand(current.optString("type"))) {
-                    pendingCommand = JSONObject().put("type", BuildConfig.BUILD_TYPE)
+                    pendingCommand = JSONObject().put("type", "release")
                     dispatchPendingCommand()
                 }
             }

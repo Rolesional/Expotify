@@ -95,6 +95,7 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -110,11 +111,14 @@ import com.music.spotui.lyrics.ResourceWeb
 import com.music.spotui.stream.Lang
 import com.music.spotui.stream.LookUi
 import com.music.spotui.ui.navigation.Routes
+import com.music.spotui.ui.onboarding.BrandFaint
 import com.music.spotui.ui.onboarding.BrandMuted
 import com.music.spotui.ui.onboarding.BrandRedHot
 import com.music.spotui.ui.onboarding.DiscoBall
+import com.music.spotui.ui.onboarding.FitOrScroll
 import com.music.spotui.ui.onboarding.GhostButton
 import com.music.spotui.ui.onboarding.GlowButton
+import com.music.spotui.ui.onboarding.OnboardingFrame
 import com.music.spotui.ui.onboarding.OnboardingState
 import com.music.spotui.ui.onboarding.SignatureBackdrop
 import com.music.spotui.ui.onboarding.pressScale
@@ -125,6 +129,7 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.ui.draw.clip
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Email
@@ -149,9 +154,6 @@ private const val LOGIN_BACKGROUND = 0xFF0B0507L
 
 /** Secondary text colour on the login and welcome screens. */
 private const val LOGIN_SUBTLE_TEXT = 0xFFDCC0C5
-
-/** Colour of the small credit line on the welcome overlay. */
-private const val LOGIN_CREDIT_TEXT = 0xFFBF8893
 
 
 /** Opaque black in ARGB form (the framework MEASURED_STATE_MASK value). */
@@ -239,6 +241,8 @@ internal fun SpotifySignInFlow(
     onClose: (() -> Unit)? = null,
     allowGoogleSignIn: Boolean = true,
 ) {
+    // A sign-in in progress (chooser, web page, code entry, token exchange) is not saved.
+    com.music.spotui.ui.HiddenUiRelease.KeepWhile(true, "sign-in")
 
     var isProcessing by remember { mutableStateOf(false) }
     var statusMessage by remember { mutableStateOf("") }
@@ -690,16 +694,8 @@ private fun SignInChooserOverlay(
 ) {
     Box(modifier = Modifier.fillMaxSize()) {
         SignatureBackdrop()
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .safeDrawingPadding()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 26.dp, vertical = 20.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            Spacer(modifier = Modifier.height(12.dp))
-            DiscoBall(size = 88.dp, modifier = Modifier.riseIn(0, 10.dp))
+        val heading: @Composable (ball: Dp) -> Unit = { ball ->
+            DiscoBall(size = ball, modifier = Modifier.riseIn(0, 10.dp))
             if (badge != null) {
                 Text(
                     text = Lang.t(badge).uppercase(),
@@ -733,43 +729,83 @@ private fun SignInChooserOverlay(
                 textAlign = TextAlign.Center,
                 modifier = Modifier.riseIn(170),
             )
-            Spacer(modifier = Modifier.height(34.dp))
-
-            GlowButton(
-                text = Lang.t("Continue with email & password"),
-                onClick = onEmailPassword,
-                leading = {
-                    Icon(Icons.Filled.Lock, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
-                },
-                modifier = Modifier.riseIn(260, 28.dp),
-            )
-            Spacer(modifier = Modifier.height(12.dp))
-            GhostButton(
-                text = Lang.t("Email me a sign-in code"),
-                onClick = onEmailCode,
-                leading = {
-                    Icon(Icons.Filled.Email, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
-                },
-                modifier = Modifier.riseIn(340, 28.dp),
-            )
-
-            if (onGoogle != null) {
-                Spacer(modifier = Modifier.height(24.dp))
-                GoogleIconButton(
-                    label = Lang.t("Sign in with Google"),
-                    onClick = onGoogle,
-                    modifier = Modifier.riseIn(420, 20.dp),
+        }
+        // On short landscape screens the heading stays on the left and the choices on the right;
+        // elsewhere both share one column at a readable width. Short windows scroll.
+        OnboardingFrame(
+            horizontalPadding = 26.dp,
+            art = { side, height ->
+                if (side) {
+                    // The ball shrinks on very short screens so the title and subtitle stay in view;
+                    // the column scrolls if they still do not fit.
+                    FitOrScroll(modifier = Modifier.fillMaxWidth().weight(1f), centred = true) {
+                        heading((height * 0.22f).coerceIn(56.dp, 88.dp))
+                    }
+                }
+            },
+        ) { side, _ ->
+            FitOrScroll(
+                modifier = Modifier.fillMaxWidth().weight(1f),
+                centred = side,
+            ) {
+                if (!side) {
+                    Spacer(modifier = Modifier.height(32.dp))
+                    heading(88.dp)
+                    Spacer(modifier = Modifier.height(34.dp))
+                }
+                GlowButton(
+                    text = Lang.t("Continue with email & password"),
+                    onClick = onEmailPassword,
+                    leading = {
+                        Icon(Icons.Filled.Lock, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                    },
+                    modifier = Modifier.riseIn(260, 28.dp),
                 )
-            }
-
-            Spacer(modifier = Modifier.height(26.dp))
-            TextButton(onClick = onSignUp, modifier = Modifier.riseIn(640)) {
-                Text(
-                    text = Lang.t(signUpLabel),
-                    color = BrandMuted,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
+                Spacer(modifier = Modifier.height(12.dp))
+                GhostButton(
+                    text = Lang.t("Email me a sign-in code"),
+                    onClick = onEmailCode,
+                    leading = {
+                        Icon(Icons.Filled.Email, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                    },
+                    modifier = Modifier.riseIn(340, 28.dp),
                 )
+
+                if (onGoogle != null) {
+                    Spacer(modifier = Modifier.height(24.dp))
+                    GoogleIconButton(
+                        label = Lang.t("Sign in with Google"),
+                        onClick = onGoogle,
+                        modifier = Modifier.riseIn(420, 20.dp),
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(26.dp))
+                TextButton(onClick = onSignUp, modifier = Modifier.riseIn(640)) {
+                    Text(
+                        text = Lang.t(signUpLabel),
+                        color = BrandMuted,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                // Devices that never update their system WebView, such as many car head units, can
+                // get an error page from the sign-in site instead of the form.
+                val context = LocalContext.current
+                val oldWebView = remember { SocialLoginWebViewSupport.outdatedWebViewMajor(context) }
+                if (oldWebView != null) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Text(
+                        text = Lang.t("Android System WebView on this device is out of date") + " (" + oldWebView + "). " +
+                            Lang.t("If sign-in shows an error, update Android System WebView or Google Chrome and try again."),
+                        color = BrandFaint,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.riseIn(700),
+                    )
+                }
+                Spacer(modifier = Modifier.height(20.dp))
             }
         }
         if (onClose != null) {
@@ -1048,13 +1084,22 @@ private fun finishLogin(
     onSuccess: () -> Unit,
 ) {
     scope.launch(Dispatchers.IO) {
-        SpotifySession.setSpDc(activity, spDc)
-        SpotifySession.setSpKey(activity, spKey)
+        SpotifySession.setSession(activity, spDc, spKey)
         var lastError: Throwable? = null
         repeat(LOGIN_TOKEN_ATTEMPTS) { attempt ->
             val result = SpotifyAuth.fetchAccessToken(spDc, spKey)
             result.onSuccess { token ->
-                Spotify.accessToken = token.accessToken
+                // Installed only while this cookie is still the stored session. When another
+                // sign-in replaced it meanwhile, or a session change is in progress, this attempt
+                // counts as failed and success is not reported.
+                val installed = com.music.spotui.data.api.SpotifyTokenProvider.installSessionToken(
+                    activity, spDc, token.accessToken, token.accessTokenExpirationTimestampMs,
+                )
+                if (!installed) {
+                    lastError = IllegalStateException("the signed-in session changed during sign-in")
+                    if (attempt < LOGIN_TOKEN_ATTEMPTS - 1) delay(800)
+                    return@repeat
+                }
                 withContext(Dispatchers.Main) { progress.setStatus("Success!") }
                 delay(300)
                 withContext(Dispatchers.Main) { onSuccess() }
@@ -1170,210 +1215,5 @@ private fun hideHomeLaunchOverlay(frame: FrameLayout, viewGroup: ViewGroup, colu
         }
     })
     reveal.start()
-}
-
-@Composable
-private fun LoginForm(
-    email: String,
-    onEmail: (String) -> Unit,
-    password: String,
-    onPassword: (String) -> Unit,
-    showPassword: Boolean,
-    onTogglePassword: () -> Unit,
-    isProcessing: Boolean,
-    statusMessage: String,
-    hasError: Boolean,
-    onSubmit: () -> Unit,
-    onUseWeb: () -> Unit,
-) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .safeDrawingPadding()
-            .imePadding()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 28.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Spacer(Modifier.height(72.dp))
-        Icon(
-            painter = painterResource(id = R.drawable.logo),
-            contentDescription = "Spotify",
-            tint = Color(LOGIN_ACCENT),
-            modifier = Modifier.size(56.dp),
-        )
-        Spacer(Modifier.height(28.dp))
-        Text(
-            "Log in to Spotify",
-            color = Color.White,
-            fontWeight = FontWeight.Bold,
-            fontSize = 26.sp,
-        )
-        Spacer(Modifier.height(32.dp))
-
-        Text(
-            "Email or username",
-            color = Color.White,
-            fontWeight = FontWeight.SemiBold,
-            fontSize = 13.sp,
-            modifier = Modifier.fillMaxWidth(),
-        )
-        Spacer(Modifier.height(6.dp))
-        OutlinedTextField(
-            value = email,
-            onValueChange = onEmail,
-            singleLine = true,
-            placeholder = { Text("Email or username", color = Color(0xFF8A8A8A)) },
-            keyboardOptions = KeyboardOptions(
-                keyboardType = KeyboardType.Email,
-                imeAction = ImeAction.Next,
-            ),
-            colors = spotifyFieldColors(),
-            shape = LookUi.round(6f),
-            modifier = Modifier.fillMaxWidth(),
-        )
-
-        Spacer(Modifier.height(16.dp))
-        Text(
-            "Password",
-            color = Color.White,
-            fontWeight = FontWeight.SemiBold,
-            fontSize = 13.sp,
-            modifier = Modifier.fillMaxWidth(),
-        )
-        Spacer(Modifier.height(6.dp))
-        OutlinedTextField(
-            value = password,
-            onValueChange = onPassword,
-            singleLine = true,
-            placeholder = { Text("Password", color = Color(0xFF8A8A8A)) },
-            visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
-            keyboardOptions = KeyboardOptions(
-                keyboardType = KeyboardType.Password,
-                imeAction = ImeAction.Done,
-            ),
-            trailingIcon = {
-                IconButton(onClick = onTogglePassword) {
-                    Icon(
-                        painter = painterResource(
-                            id = if (showPassword) R.drawable.visibility else R.drawable.visibility_off
-                        ),
-                        contentDescription = "Toggle password",
-                        tint = Color(0xFFB3B3B3),
-                    )
-                }
-            },
-            colors = spotifyFieldColors(),
-            shape = LookUi.round(6f),
-            modifier = Modifier.fillMaxWidth(),
-        )
-
-        if (statusMessage.isNotBlank()) {
-            Spacer(Modifier.height(14.dp))
-            Text(
-                statusMessage,
-                color = if (hasError) Color(0xFFFF5252) else Color(0xFFB3B3B3),
-                fontSize = 13.sp,
-                textAlign = TextAlign.Center,
-            )
-        }
-
-        Spacer(Modifier.height(24.dp))
-        Button(
-            onClick = onSubmit,
-            enabled = !isProcessing,
-            colors = ButtonDefaults.buttonColors(
-                containerColor = Color(LOGIN_ACCENT),
-                contentColor = Color.Black,
-                disabledContainerColor = Color(0xFF8C1726),
-            ),
-            shape = RoundedCornerShape(50),
-            modifier = Modifier.fillMaxWidth().height(52.dp),
-        ) {
-            if (isProcessing) {
-                CircularProgressIndicator(
-                    color = Color.Black,
-                    strokeWidth = 2.dp,
-                    modifier = Modifier.size(22.dp),
-                )
-            } else {
-                Text("Log In", fontWeight = FontWeight.Bold, fontSize = 16.sp)
-            }
-        }
-
-        Spacer(Modifier.height(16.dp))
-        TextButton(onClick = onUseWeb, enabled = !isProcessing) {
-            Text(
-                "Trouble logging in? Use the Spotify web page",
-                color = Color(0xFFB3B3B3),
-                fontSize = 13.sp,
-                textAlign = TextAlign.Center,
-            )
-        }
-        // Full web signup: reveals the real Spotify page (its "Sign up" link works
-        // there since the WebView navigation is unrestricted).
-        TextButton(onClick = onUseWeb, enabled = !isProcessing) {
-            Text(
-                "Don't have an account? Sign up",
-                color = Color.White,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Bold,
-                textAlign = TextAlign.Center,
-            )
-        }
-        Spacer(Modifier.height(40.dp))
-    }
-}
-
-@Composable
-private fun spotifyFieldColors() = OutlinedTextFieldDefaults.colors(
-    focusedTextColor = Color.White,
-    unfocusedTextColor = Color.White,
-    cursorColor = Color.White,
-    focusedBorderColor = Color.White,
-    unfocusedBorderColor = Color(0xFF727272),
-    focusedContainerColor = Color(0xFF121212),
-    unfocusedContainerColor = Color(0xFF121212),
-)
-
-/**
- * Fill Spotify's login form with [email] / [password] and submit it. React tracks
- * the input value internally, so we set it through the native value setter and
- * dispatch input/change events for it to register. Returns the script's verdict:
- * "SUBMIT" (clicked login), "NOFORM" (page not ready), or "NOBTN".
- */
-private suspend fun injectCredentials(webView: WebView?, email: String, password: String): String {
-    webView ?: return "NOFORM"
-    val u = JSONObject.quote(email)
-    val p = JSONObject.quote(password)
-    val js = """
-        (function(){
-          function setVal(el, val){
-            try {
-              var proto = window.HTMLInputElement.prototype;
-              var setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
-              setter.call(el, val);
-            } catch(e) { el.value = val; }
-            el.dispatchEvent(new Event('input', {bubbles:true}));
-            el.dispatchEvent(new Event('change', {bubbles:true}));
-          }
-          var u = document.querySelector('#login-username, input[data-testid=login-username], input[autocomplete=username], input[name=username], input[type=email]');
-          var p = document.querySelector('#login-password, input[data-testid=login-password], input[type=password]');
-          if(!u || !p){ return 'NOFORM'; }
-          setVal(u, $u);
-          setVal(p, $p);
-          var b = document.querySelector('#login-button, button[data-testid=login-button], button[type=submit]');
-          if(b){ b.click(); return 'SUBMIT'; }
-          if(p.form){ p.form.submit(); return 'SUBMIT'; }
-          return 'NOBTN';
-        })();
-    """.trimIndent()
-    return withContext(Dispatchers.Main) {
-        val done = kotlinx.coroutines.CompletableDeferred<String>()
-        webView.evaluateJavascript(js) { raw ->
-            done.complete(raw?.trim('"') ?: "NOFORM")
-        }
-        done.await()
-    }
 }
 

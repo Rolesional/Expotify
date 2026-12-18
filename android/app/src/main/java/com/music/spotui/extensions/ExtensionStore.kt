@@ -182,6 +182,17 @@ data class ExtensionListing(
     val hostAccounts: List<String> = emptyList(),
     val origin: String? = null,
     val category: String? = null,
+    /**
+     * True when the extension returns lossless audio (FLAC, ALAC or WAV): declared by its
+     * manifest or catalog entry, or known for the built-in lossless sources. The quality setting
+     * and the store's Lossless filter use it.
+     */
+    val lossless: Boolean = false,
+    /**
+     * True when the extension's sign-in is a browser check that needs no account. The app runs it
+     * when the extension asks for it; the detail page offers to run it again.
+     */
+    val browserCheck: Boolean = false,
 )
 
 /** What an extension adds, shown as chips and as rows on the detail page. */

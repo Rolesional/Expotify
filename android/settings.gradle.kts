@@ -20,8 +20,8 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
-        // Google storage mirror of Maven Central. The ffmpeg-kit 6.0-2.LTS artifact is
-        // checked against its published SHA-1 and SHA-256.
+        // Google storage mirror of Maven Central, kept for artifacts that are no longer served
+        // by Maven Central itself. The FFmpegKit AAR is in libs/maven (see tools/ffmpeg/).
         maven("https://maven-central.storage-download.googleapis.com/maven2/")
         maven("https://jitpack.io")
         // Published plugin API, consumed by modules/plugin-host and the Extensions screens.
@@ -37,6 +37,8 @@ includeBuild("build-logic")
 
 rootProject.name = "spotishit"
 include(":app")
+// Spotishit for Wear OS (watch app); it shares wear/shared with the phone app.
+include(":wear")
 include(":spotify")
 include(":innertube")
 // Plugin discovery, trust, ordering and dispatch for the Phase 5 Plugins area.

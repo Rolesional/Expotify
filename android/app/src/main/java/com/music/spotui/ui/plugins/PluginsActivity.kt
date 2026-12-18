@@ -28,7 +28,7 @@ class PluginsActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         val rawRoute = intent?.getStringExtra(EXTRA_ROUTE) ?: ROUTE_INSTALLED
         val targetRoute = when {
-            rawRoute == ROUTE_ORDER -> "${Routes.Extensions.route}?order=true"
+            rawRoute == ROUTE_LOSSLESS -> "${Routes.Extensions.route}?filter=lossless"
             rawRoute.startsWith("$ROUTE_INSTALLED/") -> {
                 val id = rawRoute.removePrefix("$ROUTE_INSTALLED/").substringBefore("/")
                 extensionDetailRoute(id)
@@ -49,8 +49,8 @@ class PluginsActivity : ComponentActivity() {
         /** The Extensions hub route. */
         const val ROUTE_INSTALLED = "plugins"
 
-        /** The playback and download order sheet route. */
-        const val ROUTE_ORDER = "plugins/order"
+        /** The store, filtered to extensions that return lossless audio. */
+        const val ROUTE_LOSSLESS = "plugins/lossless"
 
         /** Opens the Extensions screens at [route]. */
         @JvmStatic

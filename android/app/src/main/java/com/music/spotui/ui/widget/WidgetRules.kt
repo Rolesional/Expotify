@@ -19,7 +19,8 @@ import kotlin.math.pow
  * Playback state that the widgets draw, as reported by PlaybackService.
  *
  * [art] is the cover URL of the current track, empty when there is none. [hasPrevious] is
- * false at the start of the queue, where the previous button is dimmed.
+ * false at the start of the queue, where the previous button is dimmed. [repeat] is the name of
+ * the track repeat mode (OFF, ONCE or ON) and [next] lists the next songs in the queue.
  */
 internal data class WidgetSnapshot(
     val title: String,
@@ -27,6 +28,13 @@ internal data class WidgetSnapshot(
     val playing: Boolean,
     val hasPrevious: Boolean,
     val art: String,
+    val trackId: String = "",
+    val songId: Int = -1,
+    val liked: Boolean = false,
+    val shuffle: Boolean = false,
+    val repeat: String = "OFF",
+    val preparing: Boolean = false,
+    val next: List<WidgetShortcut> = emptyList(),
 )
 
 /**
@@ -178,4 +186,41 @@ internal object WidgetRules {
     /** The tiles to draw: Liked Songs first, then the stored shortcuts, cut to [count]. */
     fun tiles(stored: List<WidgetShortcut>, count: Int): List<WidgetShortcut> =
         (listOf(likedSongs()) + stored).take(count)
+}
+
+/**
+ * The widget's up-next rows. Each row's id names its absolute queue row and its song
+ * ("row:songId"), so a song queued twice is told apart and a jump plays the occurrence that was
+ * shown. Used by the playback service and by the widget's own refresh.
+ */
+internal object WidgetUpNext {
+
+    /** The rows shown after [index] in a widget. */
+    const val ROWS = 6
+
+    /** Up to [ROWS] rows after [index] of [queue]; only those rows are read, not the rest of the queue. */
+    fun rows(queue: List<com.music.spotui.data.entity.SongsModel>, index: Int): List<WidgetShortcut> {
+        val from = (index + 1).coerceIn(0, queue.size)
+        val to = (from + ROWS).coerceAtMost(queue.size)
+        return queue.subList(from, to).mapIndexed { offset, song ->
+            WidgetShortcut(key(from + offset, song.id), WidgetLinks.KIND_TRACK, song.title, song.coverUri, song.singer)
+        }
+    }
+
+    /** The id of the row [row] holding the song with id [songId]. */
+    fun key(row: Int, songId: Int): String = "$row:$songId"
+
+    /**
+     * The row of [queue] that [key] names while that row still holds the song, else the first row
+     * after [currentIndex] holding it, else its first row anywhere, or -1. A key without a row (a
+     * plain song id from an older widget) is looked up the same way.
+     */
+    fun resolve(queue: List<com.music.spotui.data.entity.SongsModel>, key: String, currentIndex: Int): Int {
+        val split = key.indexOf(':')
+        val row = if (split > 0) key.substring(0, split).toIntOrNull() ?: -1 else -1
+        val songId = (if (split > 0) key.substring(split + 1) else key).toIntOrNull() ?: return -1
+        if (row in queue.indices && queue[row].id == songId) return row
+        val after = (currentIndex + 1 until queue.size).firstOrNull { queue[it].id == songId }
+        return after ?: queue.indexOfFirst { it.id == songId }
+    }
 }

@@ -177,6 +177,8 @@ fun TvPairingScreen(
                     fontFamily = AppTitle,
                     color = Color.White,
                     fontSize = 36.sp,
+                    // Keeps the two lines apart when a narrow screen wraps the title.
+                    lineHeight = 40.sp,
                     fontWeight = FontWeight.Black,
                 )
                 Spacer(Modifier.height(6.dp))

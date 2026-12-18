@@ -10,7 +10,7 @@
 """Report member lookups by name that the release shrinker has broken.
 
 Much of the app calls its own classes and some library classes by member name (PlaybackReflect,
-DeskKit, DjReflect, Refl and plain getMethod/getField). R8 inlines and removes members that only
+DjReflect, Refl and plain getMethod/getField). R8 inlines and removes members that only
 those lookups use, and the lookups then fail at run time. This script compares the member names of
 the compiled app classes before shrinking with the members present in a release APK's dex files.
 

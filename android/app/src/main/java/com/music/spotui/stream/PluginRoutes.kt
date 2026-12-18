@@ -235,6 +235,40 @@ object PluginRoutes {
     /** The download tier, from the Download quality setting. */
     fun downloadTier(context: Context): String = tierFor(getDownloadQuality(context))
 
+    /** True for the tiers that ask for lossless audio. */
+    fun isLosslessTier(tier: String): Boolean =
+        tier == PluginContract.Quality.LOSSLESS || tier == PluginContract.Quality.HIRES || tier == PluginContract.Quality.ATMOS
+
+    /**
+     * Download sources that cannot deliver lossless audio: the catalog sources (see
+     * [catalogSourceIds]), which return the catalog's own compressed files, and the search sources
+     * that serve compressed streams. A request for a lossless copy leaves them out.
+     */
+    fun lossySourceIds(): Set<String> {
+        val fixed = catalogSourceIds() + setOf(ProviderDefaults.YOUTUBE_ID, ProviderDefaults.JIOSAAVN_ID)
+        val host = host() ?: return fixed
+        // Every other download source that does not declare lossless audio is left out as well.
+        val undeclared = host.registry
+            .getOrderedProviders(ProviderCapability.DOWNLOAD, qualityTier = PluginContract.Quality.LOSSLESS)
+            .filterNot { host.registry.returnsLossless(it) }
+            .map { it.id }
+        return fixed + undeclared
+    }
+
+    /**
+     * Name of the first source in the Downloads order that can deliver lossless audio, or null
+     * when the download quality is not lossless or no such source is installed and enabled.
+     */
+    fun losslessDownloadSource(context: Context): String? {
+        val host = host() ?: return null
+        val tier = downloadTier(context)
+        if (!isLosslessTier(tier) || !downloadRouted()) return null
+        val lossy = lossySourceIds()
+        return host.registry.getOrderedProviders(ProviderCapability.DOWNLOAD, qualityTier = tier)
+            .firstOrNull { it.id !in lossy && host.registry.returnsLossless(it) }
+            ?.let { com.music.spotui.downloads.DownloadSources.nameOf(it.id) }
+    }
+
     /**
      * Builds the track descriptor the host dispatches on. The track ID is the song's queue URL,
      * which is also the query the player uses, so a built-in provider can find the request.

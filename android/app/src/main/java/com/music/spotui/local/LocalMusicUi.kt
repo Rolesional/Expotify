@@ -46,7 +46,6 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -88,6 +87,9 @@ fun playLocalSongs(
     val models = songs.map { it.toSongsModel() }
     val selected = models[index]
     SongPlayer.registerSongs(models)
+    // Starting local files is a new list the listener chose, so a pick that is still loading its
+    // list does not replace it; the queue keeps the shuffle and repeat settings.
+    SongPlayer.currentState()?.noteUserChoice()
     playerViewModel.restoreQueue(models, null, playerViewModel.shuffleState.value, playerViewModel.trackRepeat.value)
     playerViewModel.updateSongState(
         selected.coverUri,
@@ -364,7 +366,7 @@ fun LocalGroupSheet(
     onPlaySong: (Int) -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    ModalBottomSheet(
+    com.music.spotui.ui.components.AppModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         containerColor = ZiroSurface,

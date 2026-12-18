@@ -89,9 +89,6 @@ public final class SeekStyle {
         return true;
     }
 
-    public static boolean custom() {
-        return !com.music.spotui.desk.Desk.isActive();
-    }
 
     static Style preset(String name, int... values) { return new Style(name, values); }
 

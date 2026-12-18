@@ -76,4 +76,14 @@ object PlayCountRules {
      */
     fun wentOnByItself(pageUri: String?, wantUri: String, ad: Boolean, paused: Boolean, inGrace: Boolean): Boolean =
         !inGrace && !ad && !paused && pageUri != null && pageUri.startsWith("spotify:track:") && pageUri != wantUri
+
+    /** A start waits at most this long for an advertisement item on the page to end. */
+    const val AD_WAIT_MS = 120_000L
+
+    /**
+     * Whether a start that has not landed yet should wait instead of being sent again: the page
+     * shows an advertisement item ([adShowing], since [adSince]) and has not for [AD_WAIT_MS].
+     */
+    fun waitForAd(adShowing: Boolean, adSince: Long, now: Long): Boolean =
+        adShowing && adSince > 0L && now - adSince < AD_WAIT_MS
 }

@@ -28,11 +28,15 @@ public final class DownloadRequest {
             Class<?> player = Class.forName("com.music.spotui.di.SongPlayer");
             String source = String.valueOf(PlaybackReflect.field(player, "currentSource"));
             boolean playingThis = DownloadReuse.text(song, "getUrl").equals(PlaybackReflect.field(player, "currentRequest"));
-            // Direct saves only the track it is playing, as the shipped route does. Any other
-            // result falls through to the download plugins in the Downloads order.
-            if (playingThis && source.equals("Direct")) {
+            // Direct saves only the track it is playing, as the shipped route does. With download
+            // sources installed it saves at its own place in the Downloads order instead
+            // (DirectProvider.downloadClaimed), so the sources ahead of it are asked first.
+            if (playingThis && source.equals("Direct") && !PluginRoutes.INSTANCE.downloadRouted()) {
                 Log.i("SpotishitDownloads", "Direct playback save runs the full-length Spotify download engine");
-                if (DirectSave.start(context, song, callback)) return true;
+                // Direct saves a decoded copy of the playing stream, which is not a lossless source.
+                Object recorded = com.music.spotui.downloads.DownloadSources.recordingCallback(context,
+                        DownloadReuse.text(song, "getUrl"), "direct", false, callback);
+                if (DirectSave.start(context, song, recorded)) return true;
             }
             if (ProviderBridge.current().download(context, song, callback)) {
                 Log.i("SpotishitDownloads", "download handed to the plugin download order");

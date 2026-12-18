@@ -14,6 +14,7 @@ package com.music.spotui.ui.viewmodel
 import androidx.compose.runtime.State
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.music.spotui.data.api.Api
 import com.music.spotui.data.api.Response
 import com.music.spotui.data.entity.SongsModel
 import com.music.spotui.di.CurrentSongState
@@ -26,6 +27,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
 /**
@@ -83,9 +85,28 @@ class LikedSongsViewModel @Inject constructor(
 
     val currentSongId: State<Int> get() = currentSongState.songId
 
+    /**
+     * After a sign-in, sign-out or switch, the rows of the previous account are dropped and the
+     * list is loaded again for the account signed in now (M42).
+     */
+    private val accountRetired = Runnable {
+        viewModelScope.launch(Dispatchers.Main) {
+            refreshJob?.cancel()
+            _songs.value = Response.Loading()
+            refresh()
+        }
+    }
+
     init {
         activeInstance = this
+        Api.HomeCache.addRetireListener(accountRetired)
         prepareLikedSongs()
+    }
+
+    override fun onCleared() {
+        Api.HomeCache.removeRetireListener(accountRetired)
+        if (activeInstance === this) activeInstance = null
+        super.onCleared()
     }
 
     /** Seeds the screen state from the in-memory or on-disk feed snapshot before the first frame. */
@@ -100,8 +121,13 @@ class LikedSongsViewModel @Inject constructor(
     fun refresh() {
         prepareLikedSongs()
         refreshJob?.cancel()
+        // Answers emitted after an account change belong to the previous account; the check and
+        // the assignment run together on the main thread, where the reset runs.
+        val generation = Api.HomeCache.generation()
         refreshJob = viewModelScope.launch(Dispatchers.IO) {
-            repository.provideLikedSongs().collect { _songs.value = it }
+            repository.provideLikedSongs().collect {
+                withContext(Dispatchers.Main.immediate) { if (Api.HomeCache.generation() == generation) _songs.value = it }
+            }
         }
     }
 
@@ -114,7 +140,7 @@ class LikedSongsViewModel @Inject constructor(
     }
 
     fun updateQueue(songs: List<SongsModel>) {
-        currentSongState.updateQueue(songs, SpotifyPlaybackContext.likedSongs())
+        currentSongState.replaceQueueByUser(songs, SpotifyPlaybackContext.likedSongs())
     }
 
     fun startOrdered(songs: List<SongsModel>): SongsModel? =

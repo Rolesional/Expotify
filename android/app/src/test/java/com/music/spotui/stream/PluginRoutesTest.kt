@@ -35,13 +35,11 @@ import org.junit.Test
 class PluginRoutesTest {
 
     @Test
-    fun spotifyLinksStillOpenAndRetiredLinksAreRejected() {
+    fun spotifyLinksOpen() {
         val trackId = "0123456789ABCDEFGHIJKL"
         val spotify = LinkPolicy.parse("https://open.spotify.com/track/$trackId")
         assertEquals("track", spotify?.kind)
         assertEquals(trackId, spotify?.id)
-        assertNull(LinkPolicy.parse("https://music.octavestreaming.com/?discord=ok"))
-        assertNull(LinkPolicy.parse("octave://discord-link?status=ok"))
     }
 
     @Test
@@ -66,9 +64,7 @@ class PluginRoutesTest {
     fun playbackOrderShownToTheUserIsTheOrderTheHostDispatches() {
         val mono = testPlugin(id = ProviderDefaults.MONOCHROME_ID, cert = "bb22")
         val youtube = testPlugin(id = ProviderDefaults.YOUTUBE_ID, cert = "cc33")
-        val retired = testPlugin(id = ProviderDefaults.RETIRED_OCTAVE_ID, cert = "dd44")
-        val catalog = testCatalog(retired, mono, youtube)
-        assertNull(catalog.findById(retired.pluginId))
+        val catalog = testCatalog(mono, youtube)
         val trust = testTrust().apply {
             approvePlugin(mono.packageName, mono.signingCertSha256, mono.capabilities)
             approvePlugin(youtube.packageName, youtube.signingCertSha256, youtube.capabilities)
@@ -76,7 +72,7 @@ class PluginRoutesTest {
         val ordering = testOrdering().apply {
             setProviderOrder(
                 ProviderCapability.STREAM,
-                listOf(retired.pluginId, mono.pluginId, ProviderDefaults.DIRECT_ID, youtube.pluginId),
+                listOf(mono.pluginId, ProviderDefaults.DIRECT_ID, youtube.pluginId),
                 PluginContract.Quality.LOSSLESS,
             )
         }

@@ -291,6 +291,25 @@ public final class ProtectedSpotify {
         return 0L;
     }
 
+    public static boolean unfinished() {
+        Attempt attempt = active;
+        return attempt != null && attempt.current() && (!attempt.played || attempt.failurePending);
+    }
+
+    public static long reachedPosition(String str) {
+        Attempt attempt = active;
+        if (attempt == null || str == null || !str.equals(attempt.query) || !attempt.current() || attempt.failurePending) {
+            return -1L;
+        }
+        if (attempt.started && attempt.player != null) {
+            return Math.max(0L, attempt.player.getCurrentPosition());
+        }
+        if (attempt.recovering || (attempt.played && attempt.seeking)) {
+            return Math.max(0L, attempt.resumeAt);
+        }
+        return -1L;
+    }
+
     public static boolean suppressBrowser(Object obj, boolean z) {
         final Attempt attempt = active;
         if (attempt == null || !attempt.current() || attempt.failurePending) {
@@ -377,12 +396,14 @@ public final class ProtectedSpotify {
         String failureReason;
         volatile boolean finishComparisonAfterFailure;
         long focusLossAt;
+        long handOverRevision;
         boolean keysLoaded;
         ProtectedNativeComparison nativeComparison;
         boolean outputConfirmed;
         int outputProbeCount;
         int outputStartBuffers;
         long outputStartPosition;
+        boolean played;
         ExoPlayer player;
         final String query;
         boolean reassertHandoff;
@@ -1095,6 +1116,7 @@ public final class ProtectedSpotify {
             }
             trace("licensed start decision; requestedPlay=" + this.wantPlay + " targetMs=" + this.resumeAt + " seeking=" + this.seeking + " playerPositionMs=" + this.player.getCurrentPosition());
             this.started = true;
+            this.played = true;
             this.recovering = false;
             this.seeking = false;
             ProtectedSpotify.MAIN.removeCallbacks(this.timeout);
@@ -1379,10 +1401,13 @@ public final class ProtectedSpotify {
             final Attempt attempt;
             if (current()) {
                 if (!this.failurePending || this.wantPlay) {
-                    if (this.player != null && this.started && !this.failurePending) {
+                    boolean reached = this.player != null && this.started && !this.failurePending;
+                    if (reached) {
                         this.resumeAt = Math.max(0L, this.player.getCurrentPosition());
                     }
                     ProtectedSpotify.preferences(this.context).edit().remove("fallback_at_" + this.trackId).remove("fallback_duration_" + this.trackId).apply();
+                    long handed = com.music.spotui.di.SongPlayer.handOverDirectStart(this.query, this.resumeAt, reached);
+                    this.handOverRevision = com.music.spotui.di.SongPlayer.startIntentRevision();
                     if (!((this.failurePending || !this.started || (exoPlayer = this.player) == null) ? this.wantPlay : exoPlayer.getPlayWhenReady())) {
                         this.failurePending = true;
                         this.failureReason = str;
@@ -1401,8 +1426,8 @@ public final class ProtectedSpotify {
                     try {
                         Object objInstance = ProtectedSpotify.instance(ProtectedSpotify.OWNER);
                         objInstance.getClass().getMethod("playSong", String.class, Context.class).invoke(objInstance, this.query, this.context);
-                        trace("Firefox handoff requested; resumePositionMs=" + this.resumeAt);
-                        final long j = this.resumeAt;
+                        trace("Firefox handoff requested; resumePositionMs=" + handed);
+                        final long j = handed;
                         if (j <= 0) {
                             return;
                         }
@@ -1423,7 +1448,8 @@ public final class ProtectedSpotify {
 
         public void m33lambda$fail$16$commusicspotuistreamProtectedSpotify$Attempt(long j, long j2) {
             try {
-                if (ProtectedPolicy.current(this.query, j2, String.valueOf(ProtectedSpotify.field(ProtectedSpotify.OWNER, "currentRequest")), ((Number) ProtectedSpotify.field(ProtectedSpotify.OWNER, "currentRequestToken")).longValue())) {
+                if (ProtectedPolicy.current(this.query, j2, String.valueOf(ProtectedSpotify.field(ProtectedSpotify.OWNER, "currentRequest")), ((Number) ProtectedSpotify.field(ProtectedSpotify.OWNER, "currentRequestToken")).longValue())
+                        && com.music.spotui.di.SongPlayer.webMayApplyHandOver(this.query, this.handOverRevision)) {
                     Object objInstance = ProtectedSpotify.instance(ProtectedSpotify.WEB);
                     objInstance.getClass().getMethod("seekTo", Long.TYPE).invoke(objInstance, Long.valueOf(j));
                 }

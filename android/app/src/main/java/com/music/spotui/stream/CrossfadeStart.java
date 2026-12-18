@@ -36,6 +36,7 @@ public final class CrossfadeStart {
     private static volatile Pending directFallback;
     private static String ahead = "";
     private static long failedAt;
+    private static int failedStreak;
     private CrossfadeStart() { }
 
     private static final class Pending {
@@ -45,13 +46,31 @@ public final class CrossfadeStart {
         int index, outgoingId;
         long epoch, begun;
         boolean ready, cachedLocal, directStandbyAttempted, directAuthRequested;
+        /** True once [swapped] has handed the stream source and cache key to the main player. */
+        boolean transferred;
+        /** The owner of this standby's cache hold (see PlaybackCache.hold), or null. */
+        Object cacheHold;
         ProtectedPreparation.Result directAsset;
         final DirectPreload.Offer directOffer = new DirectPreload.Offer();
         /** On the TV build: the paired phone's stream that this standby plays, or null. */
         com.music.spotui.tvsync.ConfirmedPhoneStream phoneStream;
+        /** Position the standby player was moved to for an Automix blend; 0 until then. */
+        long automixStart;
     }
 
     public static void watch() { MAIN.removeCallbacks(TICK); MAIN.post(TICK); }
+
+    /**
+     * True while the next track is being resolved or its standby player is still loading, or a
+     * blend between two players runs. Main thread.
+     */
+    public static boolean busy() {
+        if (fading != null) return true;
+        Pending p = pending;
+        if (p == null) return false;
+        if (!p.ready || !(p.player instanceof androidx.media3.exoplayer.ExoPlayer player)) return true;
+        return player.getPlaybackState() == androidx.media3.common.Player.STATE_BUFFERING;
+    }
     public static void trigger(Context context, int milliseconds) { watch(); }
 
     /**
@@ -79,9 +98,11 @@ public final class CrossfadeStart {
             if (requiredProviderId != null && !requiredProviderId.isEmpty() && !requiredProviderId.equals(p.providerId)) {
                 return false;
             }
-            if (!query.equals(p.query) || p.outgoing != field("player")) return false;
+            if (!query.equals(p.query) || !followsOutgoing(p.outgoing)) return false;
             if (!p.bearer.equals(NbStream.bearer()) || !p.account.equals(NativePrefetch.account())) return false;
-            if (Boolean.TRUE.equals(PlaybackReflect.call(p.outgoing, "isPlaying"))) return false;
+            // A parked outgoing session may play muted to finish its cache copy, so only the
+            // outgoing player that is still the main player has to have stopped.
+            if (p.outgoing == field("player") && Boolean.TRUE.equals(PlaybackReflect.call(p.outgoing, "isPlaying"))) return false;
             if (PlaybackReflect.call(p.player, "getPlayerError") != null) return false;
             long state = number(p.player, "getPlaybackState");
             if (state != androidx.media3.common.Player.STATE_READY &&
@@ -114,7 +135,7 @@ public final class CrossfadeStart {
         Pending fallback = directFallback;
         if (fallback == null || !fallback.directOffer.isReady() || !fallback.query.equals(query)) return false;
         try {
-            if (fallback.outgoing != field("player") || number(fallback.song, "getId") != songId
+            if (!followsOutgoing(fallback.outgoing) || number(fallback.song, "getId") != songId
                     || !fallback.bearer.equals(NbStream.bearer()) || !fallback.account.equals(NativePrefetch.account())) return false;
             List<?> queue = (List<?>) PlaybackReflect.value(PlaybackReflect.call(fallback.state, "getQueue"));
             if (fallback.index >= queue.size() || number(queue.get(fallback.index - 1), "getId") != fallback.outgoingId
@@ -122,6 +143,16 @@ public final class CrossfadeStart {
             directFallback = null;
             return true;
         } catch (Exception ignored) { return false; }
+    }
+
+    /**
+     * Reports whether [outgoing] is the player the current transition leaves. That is the main
+     * player, or the player that was the main player until the new request parked its Direct
+     * session and put an empty player in its place.
+     */
+    private static boolean followsOutgoing(Object outgoing) throws Exception {
+        Object current = field("player");
+        return outgoing == current || PlaybackStart.replacedByParking(outgoing, current);
     }
 
     private static boolean matchesRow(Pending candidate, Object outgoing, Object state, int index,
@@ -139,10 +170,59 @@ public final class CrossfadeStart {
             List<?> queue = (List<?>) PlaybackReflect.value(PlaybackReflect.call(candidate.state, "getQueue"));
             int id = ((Number) PlaybackReflect.value(PlaybackReflect.call(candidate.state, "getSongId"))).intValue();
             int index = ((Number) PlaybackReflect.value(PlaybackReflect.call(candidate.state, "getSongIndex"))).intValue();
-            int next = nextIndex(queue, id, index);
+            int next = nextIndex(queue, id, index, candidate.state);
             return next >= 0 && matchesRow(candidate, candidate.outgoing, candidate.state, next, id,
                     DownloadReuse.text(queue.get(next), "getUrl"));
         } catch (Exception ignored) { return false; }
+    }
+
+    /**
+     * Drops the crossfade records that refer to [player] once it is released, so an old standby,
+     * failure or Direct fallback record does not keep a released player reachable. When the
+     * released player is the incoming side of a blend that was never promoted (a cancelled blend),
+     * the blend's fade stops and the stream source and protected cache entry that the standby
+     * still owns are released here, because no other owner took them. Main thread.
+     */
+    public static void retire(Object player) {
+        if (player == null) return;
+        Pending p = adopted;
+        if (p != null) {
+            if (p.player == player) {
+                adopted = null;
+                if (!p.transferred) abandon(p);
+            } else if (p.outgoing == player) p.outgoing = null;
+        }
+        Fade fade = fading;
+        if (fade != null && fade.track.player == player) {
+            MAIN.removeCallbacks(fade);
+            fading = null;
+        }
+        Pending f = failed;
+        if (f != null && (f.outgoing == player || f.player == player)) failed = null;
+        Pending d = directFallback;
+        if (d != null && (d.outgoing == player || d.player == player)) directFallback = null;
+    }
+
+    /** Releases what an adopted standby still owns when its blend ends without a promotion. */
+    private static void abandon(Pending p) {
+        Fade fade = fading;
+        if (fade != null && fade.track == p) {
+            MAIN.removeCallbacks(fade);
+            fading = null;
+        }
+        if (p.directAsset != null && p.player instanceof androidx.media3.exoplayer.ExoPlayer direct) {
+            PlaybackStart.DirectPcmTap.discardStandbyCapture(direct);
+        }
+        if (p.streamSource != null) {
+            try { p.streamSource.close(); } catch (Exception ignored) { }
+            p.streamSource = null;
+        }
+        // Only this standby's own hold ends; an outgoing player that plays the same song keeps
+        // its hold on the shared key.
+        com.music.spotui.cache.PlaybackCache.INSTANCE.drop(p.cacheHold);
+        p.cacheHold = null;
+        p.cacheKey = null;
+        Log.i("SpotishitCrossfade", "released the incoming standby of a cancelled blend");
     }
 
     public static void cancel() {
@@ -162,7 +242,8 @@ public final class CrossfadeStart {
                 try { old.streamSource.close(); } catch (Exception ignored) { }
                 old.streamSource = null;
             }
-            com.music.spotui.cache.PlaybackCache.INSTANCE.release(old.cacheKey);
+            com.music.spotui.cache.PlaybackCache.INSTANCE.drop(old.cacheHold);
+            old.cacheHold = null;
         }
     }
 
@@ -194,13 +275,10 @@ public final class CrossfadeStart {
     }
 
     public static void swapped() {
-        try {
-            Object attempt = PlaybackReflect.field(ProtectedSpotify.class, "active");
-            if (attempt != null) {
-                PlaybackReflect.call(attempt, "close", false);
-                Field active = ProtectedSpotify.class.getDeclaredField("active"); active.setAccessible(true); active.set(null, null);
-            }
-        } catch (Exception error) { Log.i("SpotishitCrossfade", "outgoing observer " + error.getClass().getSimpleName()); }
+        closeOutgoingAttempt();
+        // The shared effect follows the queue's current song; it is evaluated again for the
+        // promoted player.
+        SoundFx.poke();
         Pending p = adopted;
         if (p == null) return;
         try {
@@ -216,6 +294,10 @@ public final class CrossfadeStart {
                     p.streamSource,
                     p.cachedLocal);
             p.streamSource = null;
+            p.transferred = true;
+            // The main player now holds the key; the standby's own hold ends.
+            com.music.spotui.cache.PlaybackCache.INSTANCE.drop(p.cacheHold);
+            p.cacheHold = null;
             if (p.phoneStream != null) com.music.spotui.di.SongPlayer.INSTANCE.adoptPhoneLanStandby(p.query);
             if (p.directAsset != null) {
                 ProtectedCodec.remember((androidx.media3.exoplayer.ExoPlayer) p.player);
@@ -237,6 +319,21 @@ public final class CrossfadeStart {
         } catch (Exception error) { Log.w("SpotishitCrossfade", "metadata handoff " + error.getClass().getSimpleName()); }
     }
 
+    /**
+     * Closes the Direct attempt that observed the outgoing player, after its player was detached
+     * (see PlaybackStart.detachOutgoingDirectForCrossfade), so it no longer reports on the
+     * player that replaced it. Main thread.
+     */
+    public static void closeOutgoingAttempt() {
+        try {
+            Object attempt = PlaybackReflect.field(ProtectedSpotify.class, "active");
+            if (attempt != null) {
+                PlaybackReflect.call(attempt, "close", false);
+                Field active = ProtectedSpotify.class.getDeclaredField("active"); active.setAccessible(true); active.set(null, null);
+            }
+        } catch (Exception error) { Log.i("SpotishitCrossfade", "outgoing observer " + error.getClass().getSimpleName()); }
+    }
+
     /** Tick interval while paused, and the longest wait while far from the end of a song. */
     private static final long IDLE_DELAY_MS = 5000L;
     /** Remaining time from which the next song is prepared ahead (see ahead()). */
@@ -250,6 +347,8 @@ public final class CrossfadeStart {
             Context context = (Context) field("appCtx");
             Object outgoing = field("player"), state = field("boundState");
             if (context == null || outgoing == null || state == null) { cancel(); return; }
+            com.music.spotui.automix.Automix.observe(outgoing);
+            com.music.spotui.automix.Automix.observe(field("secondaryPlayer"));
             if (Boolean.TRUE.equals(field("isCrossfading"))) { delay = 500L; return; }
             // Preserve the prepared standby while SongPlayer is starting a handoff to it.
             Pending waiting = pending;
@@ -266,7 +365,13 @@ public final class CrossfadeStart {
             // phone serves the songs, and a song the phone hands back is prepared through Direct.
             ahead(context, outgoing, state);
             int fade = ((Number) PlaybackReflect.stat("com.music.spotui.data.preferences.SettingsPrefKt", "getCrossfadeMs", context)).intValue();
+            // Automix blends songs even with Crossfade off; the Crossfade length is then its longest blend.
+            boolean automix = com.music.spotui.automix.Automix.metering;
+            if (automix && fade <= 0) fade = com.music.spotui.automix.AutomixPlanner.DEFAULT_FADE_MS;
             fade = SoundFx.fade(context, fade, state);
+            automix = automix && fade > 0;
+            // Automix may start a blend up to a minute before the end, so the standby is prepared earlier.
+            int window = automix ? com.music.spotui.automix.Automix.window(fade) : fade;
             if (Boolean.TRUE.equals(PlaybackReflect.value(PlaybackReflect.call(state, "getRepeat")))
                     || Boolean.TRUE.equals(PlaybackReflect.call(owner, "webPlaybackActive"))) {
                 delay = CrossfadeTiming.MAX_PLAYING_WAIT_MS;
@@ -283,9 +388,9 @@ public final class CrossfadeStart {
             boolean eagerStandby = !com.music.spotui.BuildConfig.IS_TV
                     && !com.music.spotui.cache.BackgroundBudget.lowEndDevice(context)
                     && com.music.spotui.lyrics.SpicyPerformance.screenInteractive();
-            if (!CrossfadeTiming.shouldPrepareStandby(fade, position, remaining, true, eagerStandby)) {
+            if (!CrossfadeTiming.shouldPrepareStandby(window, position, remaining, true, eagerStandby)) {
                 delay = CrossfadeTiming.nextPlayingDelayMs(
-                        fade, position, remaining, AHEAD_WINDOW_MS, eagerStandby, false, false);
+                        window, position, remaining, AHEAD_WINDOW_MS, eagerStandby, false, false);
                 cancel();
                 return;
             }
@@ -298,18 +403,20 @@ public final class CrossfadeStart {
                 index = -1;
                 for (int i = 0; i < queue.size(); i++) if (number(queue.get(i), "getId") == id) { index = i; break; }
             }
-            if (index < 0 || index + 1 >= queue.size()) {
+            // After the last row the list ends, unless Repeat list starts it again from the top.
+            int nextRow = index < 0 ? -1 : followingRow(queue.size(), index, state);
+            if (nextRow < 0) {
                 delay = CrossfadeTiming.MAX_PLAYING_WAIT_MS;
                 cancel();
                 return;
             }
-            Object song = queue.get(index + 1);
+            Object song = queue.get(nextRow);
             String query = DownloadReuse.text(song, "getUrl");
             Pending p = pending;
-            if (p != null && !matchesRow(p, outgoing, state, index + 1, id, query)) { cancel(); p = null; }
-            if (!matchesRow(failed, outgoing, state, index + 1, id, query)) failed = null;
+            if (p != null && !matchesRow(p, outgoing, state, nextRow, id, query)) { cancel(); p = null; }
+            if (!matchesRow(failed, outgoing, state, nextRow, id, query)) failed = null;
             Pending fallback = directFallback;
-            if (matchesRow(fallback, outgoing, state, index + 1, id, query)
+            if (matchesRow(fallback, outgoing, state, nextRow, id, query)
                     && !DirectDeviceVerdict.unavailable(context)) {
                 if (p == null && song instanceof com.music.spotui.data.entity.SongsModel model) {
                     DirectPreload.INSTANCE.offer(context, model, remaining, fallback.directOffer, () -> isStillNext(fallback));
@@ -332,10 +439,10 @@ public final class CrossfadeStart {
             } else {
                 directFallback = null;
             }
-            if (p == null && CrossfadeTiming.shouldPrepareStandby(fade, position, remaining, true, eagerStandby)
-                    && !(matchesRow(failed, outgoing, state, index + 1, id, query)
-                        && SystemClock.elapsedRealtime() - failedAt < 60000L)) {
-                p = new Pending(); p.outgoing = outgoing; p.state = state; p.song = song; p.query = query; p.index = index + 1;
+            if (p == null && CrossfadeTiming.shouldPrepareStandby(window, position, remaining, true, eagerStandby)
+                    && !(matchesRow(failed, outgoing, state, nextRow, id, query)
+                        && SystemClock.elapsedRealtime() - failedAt < retryGapMs())) {
+                p = new Pending(); p.outgoing = outgoing; p.state = state; p.song = song; p.query = query; p.index = nextRow;
                 p.outgoingId = id;
                 p.epoch = epoch; p.begun = SystemClock.elapsedRealtime(); p.bearer = NbStream.bearer(); p.account = NativePrefetch.account();
                 pending = p;
@@ -354,6 +461,26 @@ public final class CrossfadeStart {
                 delay = CrossfadeTiming.MAX_PLAYING_WAIT_MS;
                 return;
             }
+            if (automix) {
+                boolean playingNow = Boolean.TRUE.equals(PlaybackReflect.call(outgoing, "isPlaying"));
+                com.music.spotui.automix.Automix.Decision mix = com.music.spotui.automix.Automix.decide(
+                        outgoing, queue.get(index), song, fade, duration, position, standbyReady);
+                // Move the standby to where the next song will start, so the blend begins from buffered audio.
+                if (p != null && p.ready && p.player != null && p.directAsset == null && !mix.startNow
+                        && mix.incomingStartMs != p.automixStart) {
+                    p.automixStart = mix.incomingStartMs;
+                    p.begun = SystemClock.elapsedRealtime();
+                    PlaybackReflect.call(p.player, "seekTo", mix.incomingStartMs);
+                    standbyReady = false;
+                }
+                // A blend that is due waits for the standby in short steps.
+                delay = mix.startNow ? 100L : mix.delayMs;
+                if (p != null && standbyReady && playingNow && mix.startNow) {
+                    start(context, p, Math.max(1, mix.fadeMs), p.directAsset == null ? mix.incomingStartMs : 0L, mix.bassSwap);
+                    delay = 500L;
+                }
+                return;
+            }
             delay = CrossfadeTiming.nextPlayingDelayMs(
                     fade, position, remaining, AHEAD_WINDOW_MS, eagerStandby, p != null, standbyReady);
             boolean playing = Boolean.TRUE.equals(PlaybackReflect.call(outgoing, "isPlaying"));
@@ -365,12 +492,23 @@ public final class CrossfadeStart {
         finally { if (delay > 0L) MAIN.postDelayed(TICK, delay); }
     }
 
-    static int nextIndex(List<?> queue, int id, int index) throws Exception {
+    static int nextIndex(List<?> queue, int id, int index, Object state) throws Exception {
         if (index < 0 || index >= queue.size() || number(queue.get(index), "getId") != id) {
             index = -1;
             for (int i = 0; i < queue.size(); i++) if (number(queue.get(i), "getId") == id) { index = i; break; }
         }
-        return index < 0 || index + 1 >= queue.size() ? -1 : index + 1;
+        return index < 0 ? -1 : followingRow(queue.size(), index, state);
+    }
+
+    /**
+     * The row that plays after [index] in a list of [size] rows: the next row, or after the last
+     * row the first one while Repeat list is on, otherwise -1 because the list ends there.
+     */
+    static int followingRow(int size, int index, Object state) {
+        if (index + 1 < size) return index + 1;
+        boolean repeatList = state instanceof com.music.spotui.di.CurrentSongState
+                && ((com.music.spotui.di.CurrentSongState) state).getRepeatList();
+        return repeatList && size > 1 ? 0 : -1;
     }
 
     private static void ahead(Context context, Object player, Object state) {
@@ -384,7 +522,7 @@ public final class CrossfadeStart {
             int index = -1;
             try { index = ((Number) PlaybackReflect.value(PlaybackReflect.call(state, "getSongIndex"))).intValue(); }
             catch (Exception ignored) { }
-            int next = nextIndex(queue, id, index);
+            int next = nextIndex(queue, id, index, state);
             if (next < 0) return;
             Object song = queue.get(next);
             String key = field("currentRequest") + "|" + DownloadReuse.text(song, "getUrl") + "|" + System.identityHashCode(queue);
@@ -430,8 +568,7 @@ public final class CrossfadeStart {
                         .equals(declined.getNext());
                 MAIN.post(() -> {
                     if (pending == p) {
-                        failed = p;
-                        failedAt = SystemClock.elapsedRealtime();
+                        markFailed(p);
                         if (directNext) rememberDirectFallback(p);
                         cancel();
                     }
@@ -449,8 +586,7 @@ public final class CrossfadeStart {
                     }
                     MAIN.post(() -> {
                         if (pending == p) {
-                            failed = p;
-                            failedAt = SystemClock.elapsedRealtime();
+                            markFailed(p);
                             if (resolution.getNoteBurnerFailed()) rememberDirectFallback(p);
                             cancel();
                         }
@@ -461,8 +597,7 @@ public final class CrossfadeStart {
                 if (path == null && id.matches("[A-Za-z0-9]{22}") && context.getSharedPreferences("spotify_protected", 0).getBoolean("enabled", true)) {
                     MAIN.post(() -> {
                         if (pending == p) {
-                            failed = p;
-                            failedAt = SystemClock.elapsedRealtime();
+                            markFailed(p);
                             cancel();
                         }
                     });
@@ -486,6 +621,7 @@ public final class CrossfadeStart {
             p.source = standby.getProviderDisplayName();
             p.quality = standby.getQualityLabel();
             p.cacheKey = standby.getCacheKey();
+            p.cacheHold = standby;
             p.streamSource = standby.getStreamSource();
             p.bundle = PlaybackReflect.call(owner(), "createPlayerWithFilter", context, false);
             p.player = PlaybackReflect.call(p.bundle, "getPlayer");
@@ -606,6 +742,14 @@ public final class CrossfadeStart {
     }
 
     private static void start(Context context, Pending p, int fade) throws Exception {
+        start(context, p, fade, 0L, false);
+    }
+
+    /**
+     * Starts the standby player at [from] and blends it in over [fade] milliseconds. With
+     * [bassSwap] the two songs exchange their low ends in the middle of the blend (Automix).
+     */
+    private static void start(Context context, Pending p, int fade, long from, boolean bassSwap) throws Exception {
         try { PlaybackReflect.call(PlaybackReflect.owner("com.music.spotui.di.SpotifyWebPlayer"), "beginNativeHandoff"); }
         catch (Exception error) { Log.i("SpotishitCrossfade", "browser handoff " + error.getClass().getSimpleName()); }
         set("isCrossfading", true);
@@ -613,13 +757,45 @@ public final class CrossfadeStart {
         set("secondaryPlayerFilter", PlaybackReflect.call(p.bundle, "getFilter"));
         set("secondaryPlayerVisualizer", PlaybackReflect.call(p.bundle, "getVisualizer"));
         SoundFx.prepareTrack(context, (androidx.media3.exoplayer.ExoPlayer) p.player, p.song);
-        if (p.directAsset == null) PlaybackReflect.call(p.player, "seekTo", 0L);
+        // At a track boundary the standby may use hardware offload like a player started directly;
+        // the choice is made now, while it is still paused. An overlap keeps decoded audio.
+        if (fade <= 0 && !bassSwap) {
+            stopSkippedOutgoing(p);
+            com.music.spotui.di.SongPlayer.prepareBoundaryOffload(context, (androidx.media3.exoplayer.ExoPlayer) p.player);
+        }
+        if (p.directAsset == null) {
+            com.music.spotui.automix.Automix.expect(p.player, from);
+            PlaybackReflect.call(p.player, "seekTo", from);
+        }
         PlaybackReflect.call(p.player, "setPlayWhenReady", true);
         pending = null; adopted = p;
         boolean dj = Boolean.TRUE.equals(PlaybackReflect.stat("com.music.spotui.data.preferences.SettingsPrefKt", "isCrossfadeDjMode", context));
-        fading = new Fade(p, fade, dj);
+        fading = new Fade(p, fade, dj, bassSwap && !dj);
         fading.run();
-        Log.i("SpotishitCrossfade", "overlap started ms=" + fade + " track=" + DownloadReuse.text(p.song, "getSpotifyTrackId"));
+        Log.i("SpotishitCrossfade", "overlap started ms=" + fade + (from > 0 ? " from=" + from : "") + (bassSwap && !dj ? " bass swap" : "")
+                + " track=" + DownloadReuse.text(p.song, "getSpotifyTrackId"));
+    }
+
+    /**
+     * A manual skip adopts the standby while the outgoing player is only paused, so its audio
+     * track is still open. When that player may use hardware offload, its track can be an
+     * offloaded one, and the platform keeps one offloaded stream per output: an incoming player
+     * given offload while it is open can invalidate it or be invalidated by it. The outgoing
+     * player is therefore stopped here, before the incoming one is configured and started;
+     * finalizeCrossfade releases it afterwards as before. A player that played to the end of its
+     * track, a parked Direct session (no longer the main player) and a Direct-owned player
+     * (never offloaded, and possibly still capturing) are left as they are.
+     */
+    static void stopSkippedOutgoing(Pending p) {
+        try {
+            if (!(p.outgoing instanceof androidx.media3.exoplayer.ExoPlayer player) || p.outgoing != field("player")) return;
+            if (player.getPlaybackState() == androidx.media3.common.Player.STATE_ENDED) return;
+            if (player.getTrackSelectionParameters().audioOffloadPreferences.audioOffloadMode
+                    == androidx.media3.common.TrackSelectionParameters.AudioOffloadPreferences.AUDIO_OFFLOAD_MODE_DISABLED) return;
+            if (PlaybackStart.isDirectOwnedBy(player) || PlaybackStart.isDirectCodecScoped()) return;
+            player.stop();
+            Log.i("SpotishitCrossfade", "skipped outgoing player stopped before the standby starts");
+        } catch (Throwable error) { Log.i("SpotishitCrossfade", "outgoing stop " + error.getClass().getSimpleName()); }
     }
 
     static float gain(float progress, boolean incoming) {
@@ -629,15 +805,28 @@ public final class CrossfadeStart {
     private static final class Fade implements Runnable {
         final Pending track;
         final int duration;
-        final boolean dj;
+        final boolean dj, bassSwap;
         final long start = SystemClock.elapsedRealtime();
-        Fade(Pending track, int duration, boolean dj) { this.track = track; this.duration = duration; this.dj = dj; }
+        Fade(Pending track, int duration, boolean dj, boolean bassSwap) {
+            this.track = track; this.duration = duration; this.dj = dj; this.bassSwap = bassSwap;
+        }
         public void run() {
             try {
-                if (fading != this || !Boolean.TRUE.equals(field("isCrossfading")) || field("secondaryPlayer") != track.player) return;
+                if (fading != this) return;
+                if (!Boolean.TRUE.equals(field("isCrossfading")) || field("secondaryPlayer") != track.player) {
+                    // The blend ended elsewhere (cancelled or replaced): this fade no longer runs.
+                    fading = null;
+                    return;
+                }
                 boolean outgoingReady = Boolean.TRUE.equals(PlaybackReflect.call(track.outgoing, "getPlayWhenReady"));
                 int outgoingState = (int) number(track.outgoing, "getPlaybackState");
                 if (CrossfadeTiming.shouldAbortFadeForPausedOutgoing(duration, outgoingReady, outgoingState)) {
+                    if (bassSwap) {
+                        // The outgoing song stays: give back its full sound before the blend is dropped.
+                        Object outgoingFilter = field("currentPlayerFilter");
+                        if (outgoingFilter != null) PlaybackReflect.call(outgoingFilter, "setEnabled", false);
+                        PlaybackReflect.call(track.outgoing, "setVolume", 1f);
+                    }
                     PlaybackReflect.call(owner(), "cancelCrossfade"); return;
                 }
                 float progress = duration <= 0 ? 1f : Math.min(1f, (SystemClock.elapsedRealtime() - start) / (float) duration);
@@ -652,10 +841,20 @@ public final class CrossfadeStart {
                     float curve = ((Number) PlaybackReflect.call(owner(), "sigmoid", progress)).floatValue();
                     filter(field("currentPlayerFilter"), "LOW_PASS", 20000f, 200f, curve);
                     filter(field("secondaryPlayerFilter"), "HIGH_PASS", 2000f, 20f, curve);
+                } else if (bassSwap) {
+                    // The incoming song's low end waits until the middle of the blend, then the
+                    // two songs exchange their low ends over a fifth of the blend.
+                    float swap = Math.max(0f, Math.min(1f, (progress - 0.4f) / 0.2f));
+                    filter(field("currentPlayerFilter"), "HIGH_PASS", 20f, 240f, swap);
+                    filter(field("secondaryPlayerFilter"), "HIGH_PASS", 240f, 20f, swap);
                 }
                 if (progress < 1f) MAIN.postDelayed(this, 20L);
                 else {
                     fading = null;
+                    if (bassSwap) {
+                        Object incomingFilter = field("secondaryPlayerFilter");
+                        if (incomingFilter != null) PlaybackReflect.call(incomingFilter, "setEnabled", false);
+                    }
                     PlaybackReflect.call(owner(), "finalizeCrossfade");
                 }
             } catch (Throwable error) {
@@ -674,7 +873,7 @@ public final class CrossfadeStart {
 
     private static void failure(Pending p, Throwable error) {
         if (pending != p) return;
-        failed = p; failedAt = SystemClock.elapsedRealtime();
+        markFailed(p);
         if (com.music.spotui.plugin.host.registry.ProviderDefaults.NOTEBURNER_ID.equals(p.providerId)) {
             rememberDirectFallback(p);
         }
@@ -688,10 +887,35 @@ public final class CrossfadeStart {
         }
         Log.w("SpotishitCrossfade", "preparation " + error);
         cancel();
+        // cancel() released the standby player; the failure record keeps only what a retry needs.
+        p.player = null;
+        p.bundle = null;
     }
 
     private static void rememberDirectFallback(Pending p) {
         if (!matchesRow(directFallback, p.outgoing, p.state, p.index, p.outgoingId, p.query)) directFallback = p;
+    }
+
+    /**
+     * Records a failed preparation of the next row. Repeated failures of the same row are
+     * counted, so that {@link #retryGapMs()} spaces the retries further apart.
+     */
+    private static void markFailed(Pending p) {
+        boolean sameRow = matchesRow(failed, p.outgoing, p.state, p.index, p.outgoingId, p.query);
+        failedStreak = sameRow ? Math.min(failedStreak + 1, 6) : 1;
+        failed = p;
+        failedAt = SystemClock.elapsedRealtime();
+    }
+
+    /**
+     * Returns how long the standby waits before it prepares a failed row again: one minute after
+     * the first failure, doubling with each further failure of the same row up to 32 minutes.
+     * Each retry asks the extensions again and starts their processes when they were closed for
+     * being idle, so a song that no extension carries is not asked about every minute while the
+     * current song plays.
+     */
+    static long retryGapMs() {
+        return 60000L << Math.max(0, failedStreak - 1);
     }
 
     private static Object continuation(CompletableFuture<Object> result) throws Exception {

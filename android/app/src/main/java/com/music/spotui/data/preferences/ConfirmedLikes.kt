@@ -141,6 +141,24 @@ object ConfirmedLikeStore {
         write(context, account, current)
     }
 
+    /** Stores [entries] for [account] in one write, each replacing any earlier entry of the same song. */
+    @Synchronized
+    fun recordAll(context: Context, account: String, entries: List<ConfirmedLike>) {
+        if (entries.isEmpty()) return
+        val current = load(context, account, entries.maxOf { it.at }).toMutableMap()
+        for (entry in entries) current[entry.songId] = entry
+        write(context, account, current)
+    }
+
+    /** Removes the entries of [songIds] for [account], so the library's own list decides their state again. */
+    @Synchronized
+    fun forget(context: Context, account: String, songIds: Set<String>) {
+        if (songIds.isEmpty()) return
+        val current = load(context, account, System.currentTimeMillis())
+        if (current.keys.none { it in songIds }) return
+        write(context, account, current.filterKeys { it !in songIds })
+    }
+
     /** Removes every entry that the fresh library list [freshIds] reflects. */
     @Synchronized
     fun confirm(context: Context, account: String, freshIds: Set<String>) {

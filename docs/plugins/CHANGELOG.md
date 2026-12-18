@@ -10,6 +10,15 @@ sponsored by any music streaming service.
 
 # Plugin API Changelog
 
+## 1.5.0
+
+The wire revision is 6. The host continues to support plugins of earlier revisions.
+
+- **Live radio.** New capability `radio` (`CAP_RADIO`, bit 13) and sub-interface `IRadioProvider`, fetched through `ISpotishitPlugin.getRadioProvider()`, which is appended after every existing method so earlier transaction codes are unchanged. `getRadioHome` returns `RadioSection` rows (stations or genre tags), `searchStations` takes a name and an optional tag in the request bundle (`PluginContract.Radio` keys), and `resolveStation` returns a `RadioStation` with a current stream address just before playback.
+- **Host rules.** Spotishit plays only HTTPS stream addresses without user information, reads them without its media cache, and limits each radio call to 12 seconds.
+- **Helpers.** `SandboxedExtension.RadioProviderStub` and `SpotishitPluginService.createRadioBinder()`.
+- **Tests.** Parcel round trips for `RadioStation` and `RadioSection`.
+
 ## 1.1.1
 
 Patch release. The wire revision stays at 2, and no parcel layout changes.

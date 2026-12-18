@@ -2,7 +2,6 @@
 /out/
 /out-share/
 /releases/
-/_old/
 build/
 **/build/
 .gradle/
@@ -19,19 +18,16 @@ build/
 # Local-only workspace directories (never publish)
 /tools/
 /reference/
-/app/
 /history/
 /docs/migration/
 /plugins/
-/src/
 
-# Private working notes and the smali-era release workflow, which needs the local app/ tree.
+# Private working notes, local device and packaging helpers, and the optional DJ voice model files.
 /AGENTS.md
 /CLAUDE.md
 /scripts/*
 !/scripts/dex_metadata.py
-/android/app/proguard-spotishit.pro
-/android/tools/compare_upstream.py
+/android/app/dj-voice/
 
 # Local environment, secrets, and signing keys
 local.properties

@@ -48,6 +48,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -114,7 +115,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 private const val TAG = "SpotishitSetup"
 
-/** The sources prepared by setup, in the order saved for playback and downloads. */
+/** The sources prepared by setup for the standard tiers, in the order saved for them. */
 private val DEFAULT_SOURCES = listOf(
     ProviderDefaults.NOTEBURNER_ID to "NoteBurner",
     SpotifyAccountPool.SIDIFY_ID to "Sidify",
@@ -122,8 +123,27 @@ private val DEFAULT_SOURCES = listOf(
     ProviderDefaults.YOUTUBE_ID to "YouTube & Alternative",
 )
 
-/** The play and download order the setup screen saves. */
+/**
+ * The lossless sources setup installs, in the order saved at the lossless tiers ahead of
+ * [DEFAULT_SOURCES]. The standard tiers keep the order of [DEFAULT_SOURCES].
+ */
+private val LOSSLESS_SOURCES = ProviderDefaults.LOSSLESS_SEED.map { id ->
+    id to when (id) {
+        ProviderDefaults.AK1RA_ID -> "Ak1ra"
+        ProviderDefaults.CYAN_ID -> "Cyan"
+        ProviderDefaults.LOSSLESS_FLAC_ID -> "Lossless FLAC"
+        ProviderDefaults.ARCOD_ID -> "ARCOD"
+        ProviderDefaults.MONOCHROME_ID -> "Monochrome"
+        ProviderDefaults.SPOTIFLAC_ID -> "SpotiFLAC"
+        else -> id
+    }
+}
+
+/** The play and download order the setup screen saves at the standard tiers. */
 internal val DEFAULT_PLAY_ORDER = DEFAULT_SOURCES.map { (id, _) -> id }
+
+/** The play and download order the setup screen saves at the lossless tiers. */
+internal val DEFAULT_LOSSLESS_ORDER = LOSSLESS_SOURCES.map { (id, _) -> id } + DEFAULT_PLAY_ORDER
 
 /** State of one row on the setup screen. */
 private enum class TaskState { WAITING, RUNNING, DONE, SKIPPED }
@@ -149,7 +169,7 @@ fun SetupScreen(navController: NavController) {
     val tasks = remember {
         mutableStateListOf<SetupTask>().apply {
             if (spotify) {
-                DEFAULT_SOURCES.forEach { (id, name) -> add(SetupTask(id, name)) }
+                (LOSSLESS_SOURCES + DEFAULT_SOURCES).forEach { (id, name) -> add(SetupTask(id, name)) }
                 add(SetupTask("order", "Play order"))
             }
             add(SetupTask("library", if (spotify) "Your library" else "Music on this phone"))
@@ -179,6 +199,7 @@ fun SetupScreen(navController: NavController) {
         navController.navigate(Controls.start(Routes.Home.route)) {
             popUpTo(Routes.Setup.route) { inclusive = true }
         }
+        // Large screens switch to the wide layout once Home shows.
         (context as? Activity)?.let(WhatsNew::show)
     }
 
@@ -187,32 +208,33 @@ fun SetupScreen(navController: NavController) {
 
     Box(Modifier.fillMaxSize()) {
         SignatureBackdrop(intensity = if (finished) 1f else 0.75f)
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding()
-                .padding(horizontal = 24.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            Spacer(Modifier.height(18.dp))
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier.graphicsLayer {
-                    scaleX = zoom
-                    scaleY = zoom
-                    alpha = if (leaving) fade.coerceAtLeast(0f) else 1f
-                },
-            ) {
-                ProgressHalo(progress = progress, working = !finished, modifier = Modifier.size(210.dp))
-                DiscoBall(size = 96.dp, spinning = !finished)
-            }
+        // On short landscape screens the progress ring stays on the left and the tasks on the right.
+        OnboardingFrame(
+            horizontalPadding = 24.dp,
+            art = { side, height ->
+                // Beside the tasks the ring takes most of the height, up to its normal size.
+                val halo = if (side) (height * 0.7f).coerceIn(140.dp, 210.dp) else 210.dp
+                if (!side) Spacer(Modifier.height(18.dp))
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier.graphicsLayer {
+                        scaleX = zoom
+                        scaleY = zoom
+                        alpha = if (leaving) fade.coerceAtLeast(0f) else 1f
+                    },
+                ) {
+                    ProgressHalo(progress = progress, working = !finished, modifier = Modifier.size(halo))
+                    DiscoBall(size = halo * (96f / 210f), spinning = !finished)
+                }
+            },
+        ) { side, _ ->
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 modifier = Modifier
                     .weight(1f)
                     .graphicsLayer { alpha = fade },
             ) {
+                if (side) Spacer(Modifier.height(16.dp))
                 AnimatedContent(
                     targetState = finished,
                     transitionSpec = {
@@ -366,8 +388,9 @@ private suspend fun installExtension(store: ExtensionStore, task: SetupTask): Bo
 }
 
 /**
- * Saves the default play and download order for every quality tier. Providers the user already
- * had in a saved order keep their place after the four default ones.
+ * Saves the default play and download order for every quality tier: [DEFAULT_LOSSLESS_ORDER] at
+ * the lossless tiers and [DEFAULT_PLAY_ORDER] at the others. Providers the user already had in a
+ * saved order keep their place after the default ones.
  */
 private fun applyDefaultOrder(): Boolean {
     val ordering = SpotishitPlugins.host?.orderingStore ?: return false
@@ -376,8 +399,9 @@ private fun applyDefaultOrder(): Boolean {
         val full = DEFAULT_PLAY_ORDER + existing.filter { it !in DEFAULT_PLAY_ORDER }
         ordering.setProviderOrder(capability, full)
         ProviderQualityTiers.all.forEach { tier ->
+            val defaults = if (ProviderDefaults.isLosslessTier(tier.value)) DEFAULT_LOSSLESS_ORDER else DEFAULT_PLAY_ORDER
             val tierExisting = ordering.getPreferredOrder(capability, tier.value).orEmpty()
-            ordering.setProviderOrder(capability, DEFAULT_PLAY_ORDER + tierExisting.filter { it !in DEFAULT_PLAY_ORDER }, tier.value)
+            ordering.setProviderOrder(capability, defaults + tierExisting.filter { it !in defaults }, tier.value)
         }
     }
     return true

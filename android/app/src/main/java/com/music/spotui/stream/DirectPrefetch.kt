@@ -11,6 +11,7 @@
 package com.music.spotui.stream
 
 import android.content.Context
+import android.os.SystemClock
 import android.util.Log
 import com.music.spotui.accounts.SpotifyAccountPool
 import com.music.spotui.cache.BackgroundBudget
@@ -92,6 +93,15 @@ object DirectPrefetch {
 
     /** Counts for diagnostics: committed, failed, refused, rate-limited. */
     private val stats = ConcurrentHashMap<String, Int>()
+
+    /** Shortest gap between two log lines that give the same reason for waiting. */
+    private const val WAIT_LOG_GAP_MS = 5L * 60L * 1000L
+
+    @Volatile
+    private var lastWaitReason = ""
+
+    @Volatile
+    private var lastWaitLogMs = 0L
 
     /**
      * True when Direct background copies may be made at all: the spread setting is on, the
@@ -186,6 +196,7 @@ object DirectPrefetch {
                     return
                 }
                 is SpotifyAccountPool.DirectSlot.Wait -> {
+                    noteWait("no account has licence budget left (next in ${(slot.waitMs + 999L) / 1000L} s)")
                     synchronized(lock) { lock.wait(slot.waitMs.coerceAtMost(MAX_IDLE_MS)) }
                     continue
                 }
@@ -206,21 +217,45 @@ object DirectPrefetch {
      */
     private fun blockedForMs(context: Context, offer: Offer): Long {
         val now = System.currentTimeMillis()
-        if (!enabled(context)) return MAX_IDLE_MS
-        if (pausedUntilMs > now) return pausedUntilMs - now
-        if (NetworkNotice.isPoorOrOffline(context)) return MAX_IDLE_MS
+        if (!enabled(context)) {
+            noteWait("switched off")
+            return MAX_IDLE_MS
+        }
+        if (pausedUntilMs > now) {
+            noteWait("paused after a rate limit")
+            return pausedUntilMs - now
+        }
+        if (NetworkNotice.isPoorOrOffline(context)) {
+            noteWait("poor or no connection")
+            return MAX_IDLE_MS
+        }
         if (!BackgroundBudget.allows(context, offer.work)) {
             synchronized(lock) { waiting.remove(offer.song.spotifyTrackId) }
+            noteWait("${offer.work} work not allowed now (battery, data or heat)")
             return DROPPED
         }
-        if (SongPlayer.awaitingStart || PlaybackStart.isDirectPreparing() ||
-            PlaybackStart.isInBackoff() || PlaybackStart.isHttpRateLimited()
-        ) return 2_000L
+        if (PlaybackStart.isInBackoff() || PlaybackStart.isHttpRateLimited()) {
+            noteWait("Direct playback is waiting after a refusal or rate limit")
+            return 2_000L
+        }
+        if (SongPlayer.awaitingStart || PlaybackStart.isDirectPreparing()) return 2_000L
         if (alreadyServed(context, offer.song)) {
             synchronized(lock) { waiting.remove(offer.song.spotifyTrackId) }
             return DROPPED
         }
         return 0L
+    }
+
+    /**
+     * Logs why the worker is holding back, once per reason within [WAIT_LOG_GAP_MS], so a log
+     * shows why queued tracks were not copied.
+     */
+    private fun noteWait(reason: String) {
+        val now = SystemClock.elapsedRealtime()
+        if (reason == lastWaitReason && now - lastWaitLogMs < WAIT_LOG_GAP_MS) return
+        lastWaitReason = reason
+        lastWaitLogMs = now
+        Log.i(TAG, "Direct background copies waiting: $reason; ${summary()}")
     }
 
     /** Moving Direct to another account is safe only while no Direct start is being prepared. */

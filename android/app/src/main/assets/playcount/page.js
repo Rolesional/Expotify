@@ -22,11 +22,16 @@
  *  - names the page's playback device "__DEVICE_NAME__" and reports its device id;
  *  - forwards the Spotify Connect player commands that reach the page from other devices, so
  *    Spotishit's player can follow them;
- *  - reports the page player's state, and runs pause, resume and seek on the page player.
+ *  - reports the page player's state, and runs pause, resume and seek on the page player;
+ *  - while "Leave out advertisements" is on (shortAds), plays an advertisement item that the
+ *    player has scheduled at the highest playback rate the browser allows, still muted, so the
+ *    page reaches the real track sooner, and reports whether the player's queue holds an
+ *    advertisement item (PageAdFilter uses this to let that item's own requests through).
  *
  * Host -> page: window.__spPlayCount.run({cmd, ...})
  * Page -> host: one JSON string per message through window.SpotishitPlayCount.postMessage:
  *   {t:"ready"} | {t:"device", id, name} | {t:"state", ...} | {t:"command", text} | {t:"log", m}
+ *   | {t:"queue", ad}
  */
 (function () {
   if (window.__spPlayCount) return;
@@ -35,6 +40,42 @@
   // Elements are muted and also kept at a volume too low to hear, in case a mute is undone. The
   // page reports itself visible (below), so Chromium keeps muted media playing.
   var INAUDIBLE = 0.001;
+  // "Leave out advertisements": set by the host when the page loads and by the adMode command.
+  var shortAds = "__SHORT_ADS__" === "1";
+  // The highest rate Chromium accepts for a media element.
+  var AD_RATE = 16;
+  // Media elements the page has played, including ones never attached to the document.
+  var seenMedia = [];
+  var rememberMedia = function (el) {
+    if (!el || seenMedia.indexOf(el) >= 0) return;
+    seenMedia.push(el);
+    if (seenMedia.length > 8) seenMedia.shift();
+  };
+  var adNow = false;
+
+  // An advertisement item plays at AD_RATE; every element changed here returns to its normal rate
+  // as soon as the player shows a track again.
+  var fastIfAd = function (el) {
+    try {
+      if (!shortAds || !adNow || !el) return;
+      if (el.playbackRate !== AD_RATE) { el.__spRate = true; el.playbackRate = AD_RATE; }
+    } catch (e) { /* the element keeps its rate */ }
+  };
+  var refreshRates = function () {
+    var elements = seenMedia.concat(Array.prototype.slice.call(document.querySelectorAll("audio,video")));
+    elements.forEach(function (el) {
+      try {
+        if (shortAds && adNow) fastIfAd(el);
+        else if (el.__spRate) { el.__spRate = false; el.playbackRate = 1; }
+      } catch (e) { /* not a usable element */ }
+    });
+  };
+  var setAdNow = function (value) {
+    if (adNow === value) return;
+    adNow = value;
+    refreshRates();
+    if (adNow && shortAds) log("advertisement item: played muted at " + AD_RATE + "x");
+  };
 
   function post(message) {
     try {
@@ -77,9 +118,10 @@
       get: function () { return !!this.__spMuted; },
       set: function (v) { this.__spMuted = !!v; quiet(this); }
     });
-    proto.play = function () { quiet(this); return play.apply(this, arguments); };
-    document.addEventListener("playing", function (e) { if (e.target instanceof HTMLMediaElement) quiet(e.target); }, true);
+    proto.play = function () { quiet(this); rememberMedia(this); fastIfAd(this); return play.apply(this, arguments); };
+    document.addEventListener("playing", function (e) { if (e.target instanceof HTMLMediaElement) { quiet(e.target); fastIfAd(e.target); } }, true);
     document.addEventListener("volumechange", function (e) { if (e.target instanceof HTMLMediaElement) quiet(e.target); }, true);
+    document.addEventListener("timeupdate", function (e) { if (adNow && e.target instanceof HTMLMediaElement) fastIfAd(e.target); }, true);
   } catch (e) { log("media guard not installed: " + e); }
 
   // ---- device name and id ---------------------------------------------------------------
@@ -112,6 +154,23 @@
     return body;
   };
 
+  // A track-playback reply carries the player's queue ("state_machine"). Whether it names an
+  // advertisement item is reported to the host; the reply itself is passed on unchanged.
+  var AD_HINT = /"AD"|spotify:ad:|"is_advertisement"\s*:\s*"?true|"ad_id"\s*:\s*"[^"]/;
+  var queueAd = null;
+  var watchQueue = function (result) {
+    result.then(function (response) {
+      if (!response || !response.ok) return;
+      return response.clone().text().then(function (text) {
+        if (typeof text !== "string" || text.indexOf('"state_machine"') < 0) return;
+        var ad = AD_HINT.test(text);
+        if (ad === queueAd) return;
+        queueAd = ad;
+        post({ t: "queue", ad: ad });
+      });
+    }).catch(function () {});
+  };
+
   try {
     var ownFetch = window.fetch;
     window.fetch = function (input, init) {
@@ -127,6 +186,7 @@
         }
       } catch (e) { /* sent as the page asked */ }
       var result = ownFetch.call(this, input, init);
+      if (/\/track-playback\/v1\/devices\/[^/?]+\/state/.test(String(url))) watchQueue(result);
       if (registration) {
         var id = registering;
         result.then(function (response) {
@@ -222,6 +282,7 @@
     try { s = services.player.getState(); } catch (e) { return; }
     if (!s) return;
     var item = s.item || null;
+    setAdNow(isAd(item));
     var state = {
       t: "state",
       uri: item ? item.uri : null,
@@ -249,7 +310,12 @@
       var target = [harmony && harmony._streamer, harmony].find(function (t) { return t && typeof t.setMediaPlaybackQuality === "function"; });
       return target ? target.setMediaPlaybackQuality({ audio: "low" }) : null;
     },
-    state: function () { readActive(); pushState(true); return true; }
+    state: function () { readActive(); pushState(true); return true; },
+    adMode: function (a) {
+      shortAds = !!a.on;
+      refreshRates();
+      return true;
+    }
   };
 
   window.__spPlayCount = {
@@ -278,7 +344,9 @@
     readActive();
     post({ t: "ready" });
     pushState(true);
-    setInterval(function () { readActive(); pushState(false); }, 2000);
+    // While an advertisement item shows, its state is sent again every 2 s so the host can tell
+    // how long the item has held the page.
+    setInterval(function () { readActive(); pushState(adNow); }, 2000);
   };
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot);
   else boot();

@@ -70,8 +70,6 @@ import com.bumptech.glide.integration.compose.ExperimentalGlideComposeApi
 import com.bumptech.glide.integration.compose.GlideImage
 import com.bumptech.glide.integration.compose.placeholder
 import com.music.spotui.R
-import com.music.spotui.desk.Desk
-import com.music.spotui.desk.DeskHover
 import com.music.spotui.local.LocalGroupRow
 import com.music.spotui.local.LocalGroupRowDivider
 import com.music.spotui.local.LocalGroupSectionHeader
@@ -116,6 +114,9 @@ import com.music.spotui.ui.viewmodel.SearchViewModel
 
 @Composable
 fun SearchScreen(navController: NavController) {
+    // The Search overlay keeps its views and state in static fields that a new activity does
+    // not restore, so the activity stays while Search is open.
+    com.music.spotui.ui.HiddenUiRelease.KeepWhile(true, "search")
     val context = LocalContext.current
     val modes by AppModes.state.collectAsState()
     LaunchedEffect(context) { AppModes.ensure(context) }
@@ -208,7 +209,7 @@ fun SumUpSearchScreen(
         // hide this list while the overlay is composed, as the shipped page does.
         SearchOverlay.capture(searchViewModel, context, navController, textState)
         SearchOverlay.focusState(searchFocusedState)
-        if (Desk.searchHidden(SearchOverlay.composeHidden())) return@LazyColumn
+        if (SearchOverlay.composeHidden()) return@LazyColumn
 
         item{
             SearchTopBar()
@@ -310,7 +311,13 @@ fun SumUpSearchScreen(
                 item {
                     // Real Spotify opens a genre *catalogue* (a page of curated
                     // playlists) rather than running a keyword song search.
-                    BrowseAllSection { genre, title ->
+                    // A radio extension adds a Live radio tile in front of the categories.
+                    val radio = remember { com.music.spotui.radio.RadioDirectory.available() }
+                    BrowseAllSection(
+                        showRadio = radio,
+                        onRadio = { navController.navigate(com.music.spotui.ui.navigation.Routes.Radio.route) },
+                        onPreviews = { navController.navigate(com.music.spotui.ui.navigation.Routes.Previews.route) },
+                    ) { genre, title ->
                         navController.navigate(categoryRoute(genre, title))
                     }
                 }
@@ -668,6 +675,7 @@ fun RecentItemRow(
             .padding(16.dp, 8.dp),
     ) {
         GlideImage(
+            requestBuilderTransform = com.music.spotui.ui.components.LeanArtwork.transform,
             modifier = Modifier
                 .size(48.dp)
                 .clip(LookUi.round(if (item.type == "artist") 100f else 6f)),
@@ -758,6 +766,7 @@ fun SearchSongRow(
                 .offlineUnavailableContent(offlineUnavailable),
         ) {
             GlideImage(
+                requestBuilderTransform = com.music.spotui.ui.components.LeanArtwork.transform,
                 modifier = Modifier
                     .padding(0.dp, 0.dp, 10.dp, 0.dp)
                     .size(48.dp)
@@ -833,6 +842,7 @@ fun SearchShowRow(show: com.music.spotui.data.entity.PodcastModel, onClick: () -
             ) { onClick() },
     ) {
         GlideImage(
+            requestBuilderTransform = com.music.spotui.ui.components.LeanArtwork.transform,
             modifier = Modifier
                 .padding(0.dp, 0.dp, 10.dp, 0.dp)
                 .size(48.dp)
@@ -867,6 +877,7 @@ fun SearchArtistRow(artist: com.music.spotui.data.entity.ArtistsModel, onClick: 
             ) { onClick() },
     ) {
         GlideImage(
+            requestBuilderTransform = com.music.spotui.ui.components.LeanArtwork.transform,
             modifier = Modifier
                 .padding(0.dp, 0.dp, 10.dp, 0.dp)
                 .size(48.dp)
@@ -898,6 +909,7 @@ fun SearchAlbumRow(album: com.music.spotui.data.entity.AlbumsModel, onClick: () 
             ) { onClick() },
     ) {
         GlideImage(
+            requestBuilderTransform = com.music.spotui.ui.components.LeanArtwork.transform,
             modifier = Modifier
                 .padding(0.dp, 0.dp, 10.dp, 0.dp)
                 .size(48.dp)
@@ -937,8 +949,24 @@ private val browseCategories: List<Triple<String, Color, String>> = listOf(
     Triple("Jazz", Color(0xFF503750), "Jazz"),
 )
 
+/** The name of the Live radio tile; a tap opens the Radio page instead of a category. */
+private const val LIVE_RADIO_TILE = "Live radio"
+
+/** The name of the Previews tile; a tap opens the preview reel instead of a category. */
+private const val PREVIEWS_TILE = "Previews"
+
 @Composable
-fun BrowseAllSection(onCategoryClick: (genre: String, title: String) -> Unit) {
+fun BrowseAllSection(
+    showRadio: Boolean = false,
+    onRadio: () -> Unit = {},
+    onPreviews: (() -> Unit)? = null,
+    onCategoryClick: (genre: String, title: String) -> Unit,
+) {
+    val own = buildList {
+        if (onPreviews != null) add(Triple(PREVIEWS_TILE, Color(0xFF6D3FD8), ""))
+        if (showRadio) add(Triple(LIVE_RADIO_TILE, Color(0xFFB0302A), ""))
+    }
+    val tiles = own + browseCategories
     Column(modifier = Modifier.fillMaxWidth()) {
         Text(
             text = "Browse all",
@@ -947,7 +975,7 @@ fun BrowseAllSection(onCategoryClick: (genre: String, title: String) -> Unit) {
             fontWeight = FontWeight.Bold,
             modifier = Modifier.padding(16.dp, 12.dp, 16.dp, 8.dp),
         )
-        browseCategories.chunked(2).forEach { rowItems ->
+        tiles.chunked(2).forEach { rowItems ->
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -955,7 +983,18 @@ fun BrowseAllSection(onCategoryClick: (genre: String, title: String) -> Unit) {
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 rowItems.forEach { (name, color, query) ->
-                    BrowseCategoryTile(name, color, query, Modifier.weight(1f)) { onCategoryClick(query, name) }
+                    val icon = when (name) {
+                        LIVE_RADIO_TILE -> com.music.spotui.R.drawable.radio_live
+                        PREVIEWS_TILE -> com.music.spotui.R.drawable.ic_previews
+                        else -> null
+                    }
+                    BrowseCategoryTile(name, color, query, Modifier.weight(1f), icon) {
+                        when (name) {
+                            LIVE_RADIO_TILE -> onRadio()
+                            PREVIEWS_TILE -> onPreviews?.invoke()
+                            else -> onCategoryClick(query, name)
+                        }
+                    }
                 }
                 // Keep a half-width spacer if the last row has a single tile.
                 if (rowItems.size == 1) Spacer(Modifier.weight(1f))
@@ -971,33 +1010,40 @@ private fun BrowseCategoryTile(
     color: Color,
     query: String,
     modifier: Modifier = Modifier,
+    iconRes: Int? = null,
     onClick: () -> Unit,
 ) {
     val context = LocalContext.current
     // Cover of the category's top playlist, shown tilted in the corner like
     // Spotify web's browse tiles. Empty until resolved (cached per session).
-    val cover by androidx.compose.runtime.produceState(initialValue = "", key1 = query) {
-        value = com.music.spotui.data.api.BrowseTileImages.coverFor(context, query)
+    // A tile with its own icon (Live radio) has no catalog query and draws the icon instead.
+    // A cover saved by the start-up warm-up is drawn on the first frame; a missing one is looked up.
+    val cover by androidx.compose.runtime.produceState(
+        initialValue = com.music.spotui.data.api.BrowseTileImages.cachedCover(query),
+        key1 = query,
+    ) {
+        if (query.isNotEmpty() && value.isEmpty()) {
+            value = runCatching { com.music.spotui.data.api.BrowseTileImages.coverFor(context, query) }.getOrDefault("")
+        }
     }
     Box(
-        modifier = DeskHover.modifier(
-            LookUi.bgd(
-                modifier
-                    .height(96.dp)
-                    .clip(LookUi.round(8f)),
-                color.value.toLong(),
-                null,
-                2,
-                null,
-            )
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                ) { onClick() }
-        ) as Modifier,
+        modifier = LookUi.bgd(
+            modifier
+                .height(96.dp)
+                .clip(LookUi.round(8f)),
+            color.value.toLong(),
+            null,
+            2,
+            null,
+        )
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+            ) { onClick() },
     ) {
         if (cover.isNotBlank()) {
             GlideImage(
+                requestBuilderTransform = com.music.spotui.ui.components.LeanArtwork.transform,
                 model = cover,
                 contentScale = ContentScale.Crop,
                 contentDescription = null,
@@ -1007,6 +1053,18 @@ private fun BrowseCategoryTile(
                     .offset(x = 16.dp, y = 10.dp)
                     .rotate(25f)
                     .clip(LookUi.round(4f)),
+            )
+        }
+        if (iconRes != null) {
+            Icon(
+                painter = androidx.compose.ui.res.painterResource(iconRes),
+                contentDescription = null,
+                tint = Color.White.copy(alpha = 0.9f),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 10.dp, bottom = 8.dp)
+                    .size(48.dp)
+                    .rotate(-12f),
             )
         }
         Text(
@@ -1030,6 +1088,15 @@ fun SearchTopBar() {
     ) {
         Text(text = "Search", color = ZiroTextPrimary, fontSize = 22.sp, fontWeight = FontWeight.Bold)
         //Icon(imageVector = Icons.Default.Person, contentDescription = "", tint = Color.White)
+        Spacer(modifier = Modifier.weight(1f))
+        // Opens the Spotify Code scanner.
+        androidx.compose.material3.IconButton(onClick = { com.music.spotui.codes.SpotifyCodeState.scan() }) {
+            Icon(
+                imageVector = com.music.spotui.codes.SpotifyCodeIcon,
+                contentDescription = com.music.spotui.stream.Lang.t("Scan a Spotify Code"),
+                tint = ZiroTextPrimary,
+            )
+        }
     }
 
 }
@@ -1043,9 +1110,6 @@ fun SearchStickyBar(
     onOpenOverlay: (() -> Unit)? = null,
     onTextChange: (String) -> Unit,
 ) {
-    // The desktop host draws its own search chrome.
-    if (Desk.isActive()) return
-
     val focusManager = LocalFocusManager.current
     val baseModifier = LookUi.bgd(
         Modifier

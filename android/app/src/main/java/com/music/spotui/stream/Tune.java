@@ -21,7 +21,6 @@ import android.os.SystemClock;
 import android.widget.Toast;
 import com.music.spotui.data.entity.SongsModel;
 import com.music.spotui.di.PlaybackTransitionGuard;
-import com.music.spotui.plugin.host.registry.ProviderDefaults;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -35,7 +34,6 @@ public final class Tune {
     static final String MONOCHROME = "monochrome", DIRECT = "direct", NOTEBURNER = "noteburner", WEB = "web";
     static final String[] SOURCES = {MONOCHROME, DIRECT, NOTEBURNER};
     static final String[] SOURCE_NAMES = {"Monochrome", "Direct", "NoteBurner"};
-    static final String[] SOURCE_HINTS = {"Lossless streaming, no sign-in needed", "Spotify's own audio, played in the app", "Spotify audio through the NoteBurner engine"};
     static final int SLEEP_OFF = 0, SLEEP_TIMER = 1, SLEEP_SONG = 2;
     static final int[] GAPS = {0, 3, 5, 10, 20}, DAYS = {0, 1, 3, 7, 30}, SKIP_COUNTS = {2, 3, 5}, FADES = {0, 10, 20, 30, 60};
     static volatile int sleepMode;
@@ -78,6 +76,8 @@ public final class Tune {
     static void toggle() { try { invoke(player(), "togglePlayback"); } catch (Throwable ignored) { } }
 
     public static void service(Object value) { service = value; }
+    /** Forgets [value] when it is still the attached service, so a destroyed service is not kept. */
+    public static void detachService(Object value) { if (service == value) service = null; }
     static Object service() { return service; }
 
     static boolean step(boolean forward) {
@@ -123,9 +123,7 @@ public final class Tune {
     }
 
     static String pin(Context c, String track) {
-        String kind = track == null ? "" : prefs(c).getString("pin:" + track, "");
-        if ("octave".equals(kind) || ProviderDefaults.RETIRED_OCTAVE_ID.equals(kind)) return "";
-        return kind;
+        return track == null ? "" : prefs(c).getString("pin:" + track, "");
     }
 
     /**
@@ -418,7 +416,7 @@ public final class Tune {
         if (direct && engine) return PlaybackStart.preferred(c, query, song, token);
         if (!direct || PlaybackStart.isInBackoff(c, query)) return false;
         PlaybackStart.beforeDirectBegin(c, query, song);
-        return ProtectedSpotify.begin(c, query, song, token);
+        return PlaybackStart.beginAtRestorePoint(c, query, song, token);
     }
 
     public static boolean noteburner(Context c, String query, Object song, long token) {
@@ -430,7 +428,7 @@ public final class Tune {
         if (PlaybackStart.tryResumeParkedDirectSession(c, query, song, token)) return true;
         if (PlaybackStart.isInBackoff(c, query)) return false;
         PlaybackStart.beforeDirectBegin(c, query, song);
-        return ProtectedSpotify.begin(c, query, song, token);
+        return PlaybackStart.beginAtRestorePoint(c, query, song, token);
     }
 
     public static void lyrics(org.json.JSONObject o) {
@@ -438,8 +436,13 @@ public final class Tune {
             Context c = SoundFx.context();
             if (c == null || o == null) return;
             SharedPreferences p = c.getSharedPreferences("settings_prefs", 0);
+            com.music.spotui.lyrics.studio.StudioPrefs.migrateSize(p);
             o.put("size", p.getInt("spicy_lyrics_size", 100)).put("align", p.getInt("spicy_lyrics_align", 0)).put("spacing", p.getInt("spicy_lyrics_spacing", 1))
-                    .put("dim", p.getInt("spicy_lyrics_dim", 1)).put("bold", p.getBoolean("spicy_lyrics_bold", true)).put("blur", p.getBoolean("spicy_lyrics_blur", true));
+                    .put("dim", p.getInt("spicy_lyrics_dim", 1)).put("bold", p.getBoolean("spicy_lyrics_bold", true)).put("blur", p.getBoolean("spicy_lyrics_blur", true))
+                    .put("glow", p.getBoolean("spicy_lyrics_glow", true)).put("lift", p.getBoolean("spicy_lyrics_lift", true)).put("dots", p.getBoolean("spicy_lyrics_dots", true))
+                    .put("backing", p.getBoolean("spicy_lyrics_backing", true)).put("autoTiming", p.getBoolean("spicy_lyrics_auto_timing", true))
+                    .put("style", p.getString("spicy_lyrics_style", "studio"));
+            com.music.spotui.lyrics.studio.StudioPrefs.fill(p, o);
         } catch (Throwable ignored) { }
     }
 

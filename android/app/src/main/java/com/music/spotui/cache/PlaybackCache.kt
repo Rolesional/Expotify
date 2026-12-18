@@ -17,6 +17,7 @@ import android.util.Log
 import androidx.annotation.OptIn
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.database.StandaloneDatabaseProvider
+import androidx.media3.datasource.cache.Cache
 import androidx.media3.datasource.cache.CacheDataSink
 import androidx.media3.datasource.cache.ContentMetadata
 import androidx.media3.datasource.cache.ContentMetadataMutations
@@ -28,8 +29,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -69,6 +72,10 @@ object PlaybackCache {
 
     @Volatile
     private var instance: SimpleCache? = null
+    /** What [cache] hands out: [instance] behind a facade that never blocks the main thread. */
+    @Volatile
+    private var facade: Cache? = null
+    private val mirror = CacheMirror()
     @Volatile
     private var evictor: SmartCacheEvictor? = null
     private var appContext: Context? = null
@@ -80,6 +87,28 @@ object PlaybackCache {
     private var limitCache = CacheSettings.DEFAULT_LIMIT_BYTES
 
     private val protectedKeys: MutableSet<String> = Collections.newSetFromMap(ConcurrentHashMap())
+
+    /** The key each owner holds (see [hold]); an owner holds at most one key. */
+    private val holders = ConcurrentHashMap<Any, String>()
+
+    /**
+     * Guards taking a hold or a protection ([hold], [protect]) and the decision to remove one
+     * duplicate copy in [evictDuplicateProviders] or one key of a size trim ([claimForTrim]). The
+     * removal checks that no owner holds the key and marks the key as being removed ([removing])
+     * under this lock, then removes its spans outside it. No cache operation runs while this lock
+     * is held, so the size trim may take it inside the cache's own lock. Nothing waits for a removal: a hold of a key that is being removed is taken at
+     * once and reports that the key's cached copy cannot be relied on, so the caller (often on
+     * the main thread) does not block and does not play from that copy.
+     */
+    private val holdLock = ReentrantLock()
+
+    /** Keys whose duplicate copy is being removed; guarded by [holdLock]. */
+    private val removing = HashSet<String>()
+
+    /** Test hook: runs after a copy was claimed for removal (see [removeCopy]) and before it is checked and removed. */
+    @androidx.annotation.VisibleForTesting
+    @Volatile
+    internal var beforeDuplicateRemoval: ((String) -> Unit)? = null
     private val protectedTracks = ConcurrentHashMap<String, Long>()
     @Volatile
     private var likedTracks: Set<String> = emptySet()
@@ -103,11 +132,15 @@ object PlaybackCache {
     }
     private val sweepScheduled = AtomicBoolean(false)
 
-    /** The media cache, created on first use. */
-    fun cache(context: Context): SimpleCache {
-        instance?.let { return it }
+    /**
+     * The media cache, created on first use. Read-only questions asked on the main thread are
+     * answered without waiting for the cache's own lock (see [MainThreadCache]); everything else
+     * goes to the Media3 cache.
+     */
+    fun cache(context: Context): Cache {
+        facade?.let { return it }
         synchronized(this) {
-            instance?.let { return it }
+            facade?.let { return it }
             val app = context.applicationContext
             appContext = app
             ListeningSignals.initialize(app)
@@ -120,19 +153,38 @@ object PlaybackCache {
                 valueOf = { key -> spotifyIdOf(key)?.let(ListeningSignals::affinityFast) ?: 0.0 },
                 isProtected = ::isProtectedKey,
                 keepIntro = { key -> spotifyIdOf(key) in likedTracks },
+                claim = ::claimForTrim,
+                finish = ::finishTrim,
+                mirror = mirror,
             )
+            // The constructor returns while a Media3 thread still indexes the folder under the
+            // cache's lock. Nothing here waits for that, so a caller on the main thread that
+            // arrives first is not held up behind it.
             val cache = SimpleCache(folder, created, StandaloneDatabaseProvider(app))
+            val wrapped = MainThreadCache(cache, mirror)
             evictor = created
             instance = cache
+            facade = wrapped
             scheduleSweep(5_000L)
             worker.scheduleWithFixedDelay({ runCatching { sweep(app) } }, 10, 10, TimeUnit.MINUTES)
-            Log.i(TAG, "media cache ready: ${CacheSettings.format(cache.cacheSpace)} in ${cache.keys.size} songs")
-            return cache
+            worker.execute {
+                val started = android.os.SystemClock.elapsedRealtime()
+                runCatching {
+                    // Waits for the index on this worker thread.
+                    val keys = cache.keys.size
+                    Log.i(
+                        TAG,
+                        "media cache ready: ${CacheSettings.format(cache.cacheSpace)} in $keys songs " +
+                            "(waited ${android.os.SystemClock.elapsedRealtime() - started} ms)",
+                    )
+                }
+            }
+            return wrapped
         }
     }
 
     /** The write sink used for every cached stream, with [FRAGMENT_BYTES] files. */
-    fun sinkFactory(cache: SimpleCache): CacheDataSink.Factory =
+    fun sinkFactory(cache: Cache): CacheDataSink.Factory =
         CacheDataSink.Factory().setCache(cache).setFragmentSize(FRAGMENT_BYTES)
 
     // ------------------------------------------------------------------------------------
@@ -145,7 +197,12 @@ object PlaybackCache {
      */
     fun extensionKey(providerId: String, tier: String, canonicalTrack: String, asset: String): String {
         // Earlier YouTube matches may have been accepted on duration alone.
-        val matcherVersion = if (providerId == ProviderDefaults.YOUTUBE_ID) "match-v2:" else ""
+        // Older archive streams had no seek index, so they cannot seek.
+        val matcherVersion = when (providerId) {
+            ProviderDefaults.YOUTUBE_ID -> "match-v2:"
+            "com.music.spotui.plugin.ak1ra" -> "alac-v2:"
+            else -> ""
+        }
         return "extension|$providerId|$tier|$canonicalTrack|$matcherVersion$asset"
     }
 
@@ -190,13 +247,30 @@ object PlaybackCache {
         return length > 0L && cachedPrefixBytes(context, key) >= length
     }
 
+    /**
+     * True when the cached bytes of [key] were written by a non-seekable pipe stream and no
+     * later seekable stream has supplied the file length. A new play of such a source always
+     * starts at the first byte, so a partial copy is not enough for an instant start.
+     */
+    fun isPipeOnly(context: Context, key: String): Boolean = runCatching {
+        cache(context).getContentMetadata(key).get(META_PIPE_ONLY, "") == "1"
+    }.getOrDefault(false)
+
+    /**
+     * True when [key] can start a song at once: the copy is complete, or enough of its opening
+     * is cached from a seekable source that can supply the rest when playback reaches it.
+     */
+    fun hasInstantStart(context: Context, key: String): Boolean =
+        isFullyCached(context, key) ||
+            (!isPipeOnly(context, key) && cachedPrefixBytes(context, key) >= INSTANT_START_BYTES)
+
     /** Returns Spotify track IDs that currently have a complete cached stream on disk. */
     fun completeSpotifyTrackIds(context: Context): Set<String> {
         val cache = runCatching { cache(context) }.getOrNull() ?: return emptySet()
         val keys = runCatching { cache.keys.toList() }.getOrDefault(emptyList())
         val out = HashSet<String>()
         for (key in keys) {
-            if (!key.startsWith("extension|") || key.startsWith("extension|${ProviderDefaults.RETIRED_OCTAVE_ID}|")) continue
+            if (!key.startsWith("extension|")) continue
             val id = spotifyIdOf(key) ?: continue
             if (id !in out && isFullyCached(context, key)) {
                 out.add(id)
@@ -210,7 +284,11 @@ object PlaybackCache {
         recordStreamMetadata(context, key, length)
     }
 
-    /** Records total length and audio stream attributes in SimpleCache metadata for restart reuse. */
+    /**
+     * Records total length and audio stream attributes in SimpleCache metadata for restart reuse.
+     * [pipeOnly] marks a copy written by a non-seekable pipe stream (true) or clears that mark
+     * when a seekable stream supplies the same file (false); null leaves the mark unchanged.
+     */
     fun recordStreamMetadata(
         context: Context,
         key: String,
@@ -218,8 +296,10 @@ object PlaybackCache {
         mimeType: String? = null,
         qualityLabel: String? = null,
         container: String? = null,
+        pipeOnly: Boolean? = null,
     ) {
-        val hasExtras = !mimeType.isNullOrBlank() || !qualityLabel.isNullOrBlank() || !container.isNullOrBlank()
+        val hasExtras = !mimeType.isNullOrBlank() || !qualityLabel.isNullOrBlank() ||
+            !container.isNullOrBlank() || pipeOnly != null
         if (length <= 0L && !hasExtras) return
         runCatching {
             val cache = cache(context)
@@ -242,6 +322,13 @@ object PlaybackCache {
                 mutations.set(META_CONTAINER, container)
                 changed = true
             }
+            if (pipeOnly != null) {
+                val marked = meta.get(META_PIPE_ONLY, "") == "1"
+                if (marked != pipeOnly) {
+                    if (pipeOnly) mutations.set(META_PIPE_ONLY, "1") else mutations.remove(META_PIPE_ONLY)
+                    changed = true
+                }
+            }
             if (changed) {
                 cache.applyContentMetadataMutations(key, mutations)
             }
@@ -262,7 +349,8 @@ object PlaybackCache {
 
     /**
      * Removes redundant unprotected cache entries for [spotifyTrackId] from other providers or
-     * quality tiers once [keepKey] holds a complete copy on disk.
+     * quality tiers once [keepKey] holds a complete copy on disk. Entries that a player reads
+     * (protected or held, see [hold]) stay.
      */
     fun evictDuplicateProviders(context: Context, spotifyTrackId: String?, keepKey: String) {
         val id = spotifyTrackId?.takeIf { it.length == 22 } ?: return
@@ -272,10 +360,9 @@ object PlaybackCache {
         for (key in keys) {
             if (key == keepKey || !key.startsWith("extension|")) continue
             if (spotifyIdOf(key) != id) continue
-            if (key in protectedKeys) continue
-            if (runCatching { cache.removeResource(key); true }.getOrDefault(false)) {
-                removed++
-            }
+            // Only the entries themselves count here: a protected track keeps its other copies
+            // out of trimming, not out of this duplicate removal.
+            if (removeCopy(context, key)) removed++
         }
         if (removed > 0) {
             Log.i(TAG, "removed $removed duplicate cached copies for track=$id")
@@ -283,31 +370,109 @@ object PlaybackCache {
     }
 
     /**
-     * Removes [key] when the length of the stream about to be played differs from the length
-     * recorded with the cached bytes. Different lengths mean a different file, and mixing its
-     * bytes with the cached ones would corrupt playback.
+     * Decides whether a stream of [streamLength] bytes may be cached under [key]. Different
+     * lengths mean a different file, and mixing its bytes with the cached ones would corrupt
+     * playback, so a copy of another length is removed first (see [removeCopy]). While that copy
+     * is in use (a player holds or protects it) it stays, and false is returned: the caller then
+     * does not write the stream under [key]. True when the stream may be written there.
      */
-    fun dropIfDifferentFile(context: Context, key: String, streamLength: Long): Boolean {
-        if (streamLength <= 0L) return false
+    fun admitStream(context: Context, key: String, streamLength: Long): Boolean {
+        if (streamLength <= 0L) return true
         val known = contentLength(context, key)
-        if (known <= 0L || known == streamLength) return false
-        Log.w(TAG, "cached copy of $key has length $known, stream has $streamLength; removing it")
-        runCatching { cache(context).removeResource(key) }
-        return true
+        if (known <= 0L || known == streamLength) return true
+        if (removeCopy(context, key, expectedLength = known)) {
+            Log.w(TAG, "cached copy of $key has length $known, stream has $streamLength; removed it")
+            return true
+        }
+        // The other copy may have gone or been replaced by one of this length meanwhile.
+        val now = contentLength(context, key)
+        if (now <= 0L || now == streamLength) return true
+        Log.w(TAG, "cached copy of $key has length $known and is in use; the stream of length $streamLength is not cached under it")
+        return false
+    }
+
+    /**
+     * The one way to remove a single cached copy outside the size trim (duplicate copies, a
+     * file that changed, a copy found wrong after an error, Settings). The key is claimed under
+     * [holdLock] first; the claim fails while a player holds or protects the key, or another
+     * removal has it, and with [trackProtection] also while its track is protected (see
+     * [protectTracks]). Once claimed, the copy is checked again: with [expectedLength] its
+     * recorded length must still be that length, so a replacement written under the key since
+     * the caller decided stays. The spans are then removed outside the lock, so no hold waits
+     * for the deletion; a hold taken meanwhile reports the removal (see [hold]). Returns true
+     * when the copy was removed.
+     */
+    fun removeCopy(context: Context, key: String, expectedLength: Long = -1L, trackProtection: Boolean = false): Boolean {
+        val cache = runCatching { cache(context) }.getOrNull() ?: return false
+        val claimed = holdLock.withLock {
+            val inUse = if (trackProtection) isProtectedKey(key) else key in protectedKeys || isHeld(key)
+            if (inUse || key in removing) false else removing.add(key)
+        }
+        if (!claimed) return false
+        return try {
+            beforeDuplicateRemoval?.invoke(key)
+            if (expectedLength > 0L && contentLength(context, key) != expectedLength) {
+                false
+            } else {
+                runCatching { cache.removeResource(key); true }.getOrDefault(false)
+            }
+        } finally {
+            holdLock.withLock { removing.remove(key) }
+        }
     }
 
     // ------------------------------------------------------------------------------------
     // Protection
     // ------------------------------------------------------------------------------------
 
-    /** Keeps [key] from eviction until [release] is called with it. */
-    fun protect(key: String?) {
-        if (!key.isNullOrBlank()) protectedKeys.add(key)
+    /**
+     * Keeps [key] from eviction until [release] is called with it. Returns false when a duplicate
+     * copy under [key] is being removed right now, so its cached bytes cannot be relied on.
+     */
+    fun protect(key: String?): Boolean {
+        if (key.isNullOrBlank()) return true
+        return holdLock.withLock {
+            protectedKeys.add(key)
+            key !in removing
+        }
     }
 
     fun release(key: String?) {
         if (!key.isNullOrBlank()) protectedKeys.remove(key)
     }
+
+    /**
+     * Keeps [key] from eviction for [owner] (the active player route or a prepared standby)
+     * until [drop] is called for [owner] or [owner] holds another key; a null [key] ends the
+     * owner's hold. A key stays protected while any owner holds it, so two owners that share a
+     * key (the same song in two queue rows) never end each other's protection.
+     *
+     * The hold never waits. It returns false when a duplicate copy under [key] is being removed
+     * right now (see [evictDuplicateProviders]): the hold is taken, but the key's cached bytes
+     * cannot be relied on, so the caller does not play from them alone. Returns true otherwise,
+     * and for a null [key].
+     */
+    fun hold(owner: Any, key: String?): Boolean {
+        return holdLock.withLock {
+            if (key.isNullOrBlank()) {
+                holders.remove(owner)
+                true
+            } else {
+                holders[owner] = key
+                (key !in removing).also { free ->
+                    if (!free) Log.w(TAG, "hold of $key taken while its duplicate copy is being removed")
+                }
+            }
+        }
+    }
+
+    /** Ends the hold of [owner]. Calling it again, or for an owner without a hold, does nothing. */
+    fun drop(owner: Any?) {
+        if (owner != null) holders.remove(owner)
+    }
+
+    /** Whether any owner holds [key] (see [hold]). */
+    fun isHeld(key: String): Boolean = holders.containsValue(key)
 
     /**
      * Keeps every cached copy of the songs in [spotifyIds] from eviction for [forMs], for the
@@ -318,8 +483,22 @@ object PlaybackCache {
         for (id in spotifyIds) if (id.isNotBlank()) protectedTracks[id] = until
     }
 
+    /**
+     * Claims [key] for removal by the size trim, which calls it inside the cache's lock right
+     * before removing the key's spans: false when a player holds or protects the key or another
+     * removal has it. A hold taken until [finishTrim] reports the removal (see [hold]).
+     */
+    private fun claimForTrim(key: String): Boolean = holdLock.withLock {
+        if (isProtectedKey(key) || key in removing) false else removing.add(key)
+    }
+
+    /** Ends the claim [claimForTrim] made for [key]. */
+    private fun finishTrim(key: String) {
+        holdLock.withLock { removing.remove(key) }
+    }
+
     private fun isProtectedKey(key: String): Boolean {
-        if (key in protectedKeys) return true
+        if (key in protectedKeys || holders.containsValue(key)) return true
         val id = spotifyIdOf(key) ?: return false
         val until = protectedTracks[id] ?: return false
         if (System.currentTimeMillis() < until) return true
@@ -377,7 +556,7 @@ object PlaybackCache {
             copies -= trimCopies(app, copies - copyBudget)
         }
         externalBytes = intros + copies
-        runCatching { evictor?.trim(cache) }
+        runCatching { instance?.let { evictor?.trim(it) } }
         Log.i(
             TAG,
             "sweep: media=${CacheSettings.format(runCatching { cache.cacheSpace }.getOrDefault(0L))} " +
@@ -406,8 +585,7 @@ object PlaybackCache {
         val app = context.applicationContext
         val cache = cache(app)
         for (key in runCatching { cache.keys.toList() }.getOrDefault(emptyList())) {
-            if (isProtectedKey(key)) continue
-            runCatching { cache.removeResource(key) }
+            removeCopy(app, key, trackProtection = true)
         }
         introFolder(app).listFiles()?.forEach { file -> if (file.name.endsWith(".intro")) file.delete() }
         val cutoff = System.currentTimeMillis() - 5 * 60_000L
@@ -453,6 +631,7 @@ object PlaybackCache {
     private const val META_MIME = "spotishit_mime"
     private const val META_QUALITY = "spotishit_quality"
     private const val META_CONTAINER = "spotishit_container"
+    private const val META_PIPE_ONLY = "spotishit_pipe_only"
 
     internal fun isCopyFile(file: File): Boolean =
         file.isFile && (file.name.endsWith(".wav") || file.name.endsWith(".m4a"))

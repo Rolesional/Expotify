@@ -62,8 +62,214 @@ object BundledExtensions {
         minHostApi = 1,
     )
 
-    /** No content extensions are bundled inside the framework APK by default. */
-    val ALL: List<Spec> = emptyList()
+    /**
+     * JioSaavn catalogue source. Its `.sxt` is not part of the public repository; a build lists it
+     * only when the file is placed in `assets/extensions/`. It is offered in Discover, never
+     * installed without the listener's tap.
+     */
+    val JIOSAAVN: Spec = Spec(
+        id = ProviderDefaults.JIOSAAVN_ID,
+        name = "JioSaavn",
+        version = "1.0.0",
+        assetPath = "extensions/com.music.spotui.plugin.jiosaavn.sxt",
+        sha256 = "c2d4cb3a09a71d58918109d1ff9563961709b437d02673bc4ef06becc7b03e82",
+        sizeBytes = 46_441L,
+        brandColor = 0xFF1CA08CL,
+        tagline = "AAC audio up to 320 kbps from the JioSaavn catalogue",
+        description = "Matches each song in the JioSaavn catalogue by title, artist and length and plays the same " +
+            "recording. Songs without an exact match go to the next source in the play order. The catalogue " +
+            "offered depends on your region.",
+        features = setOf(ExtensionFeature.Play, ExtensionFeature.Download),
+        sites = listOf("jiosaavn.com", "saavncdn.com"),
+        minHostApi = 5,
+    )
+
+    /**
+     * Home Server (WebDAV): lists and plays the listener's own music files from a WebDAV server
+     * they add under Library, Your servers (plugin API 1.6, "library"). Like JioSaavn, a build
+     * lists it only when the file is placed in `assets/extensions/`.
+     */
+    val WEBDAV: Spec = Spec(
+        id = "com.music.spotui.plugin.webdav",
+        name = "Home Server (WebDAV)",
+        version = "1.0.0",
+        assetPath = "extensions/com.music.spotui.plugin.webdav.sxt",
+        sha256 = "9286e80ca6c9ace6f9c53651c5c92d98183a4babac72eab9934025fc9cf142d2",
+        sizeBytes = 56_450L,
+        brandColor = 0xFF5B4FD6L,
+        tagline = "Play the music files on your own server",
+        description = "Browse, search and play the music files on a WebDAV server you add, for example Nextcloud, " +
+            "ownCloud or a NAS. Add the server under Library, Your servers. Only HTTPS servers are supported, and " +
+            "Spotishit plays each file straight from your server.",
+        features = emptySet(),
+        sites = emptyList(),
+        minHostApi = 7,
+    )
+
+    /**
+     * Tidal: plays the matching recording from the listener's own paid Tidal subscription, signed in
+     * with a code on Tidal's page. Like JioSaavn, a build lists it only when the file is placed in
+     * `assets/extensions/`.
+     */
+    val TIDAL: Spec = Spec(
+        id = "com.music.spotui.plugin.tidal",
+        name = "Tidal",
+        version = "1.0.0",
+        assetPath = "extensions/com.music.spotui.plugin.tidal.sxt",
+        sha256 = "c786be924e812080de6d0535cd6d575da288af538f24f5342a72947c8d3aeed5",
+        sizeBytes = 61_418L,
+        brandColor = 0xFF2B2F3AL,
+        tagline = "Lossless FLAC from your Tidal subscription",
+        description = "Matches each song in Tidal's catalogue by ISRC, or by title, artist and length, and plays " +
+            "the same recording from your own Tidal subscription: FLAC (16-bit, 44.1 kHz) at Lossless quality or " +
+            "higher, AAC otherwise. A paid Tidal subscription is needed; you sign in on Tidal's page with a code.",
+        features = setOf(ExtensionFeature.Play),
+        sites = listOf("tidal.com"),
+        minHostApi = 7,
+    )
+
+    /**
+     * Qobuz: plays the matching recording from the listener's own paid Qobuz subscription, signed in
+     * on Qobuz's page. Like JioSaavn, a build lists it only when the file is placed in `assets/extensions/`.
+     */
+    val QOBUZ: Spec = Spec(
+        id = "com.music.spotui.plugin.qobuz",
+        name = "Qobuz",
+        version = "1.0.0",
+        assetPath = "extensions/com.music.spotui.plugin.qobuz.sxt",
+        sha256 = "dd6718330e4ec0651f48ff35bed1a6d17497ca5a2088256a10d10bd6797024d0",
+        sizeBytes = 67_384L,
+        brandColor = 0xFF1F3A73L,
+        tagline = "Lossless and hi-res FLAC from your Qobuz subscription",
+        description = "Matches each song in Qobuz's catalogue by ISRC, or by title, artist and length, and plays " +
+            "the same recording from your own Qobuz subscription: FLAC up to 24-bit and 192 kHz at Hi-Res quality, " +
+            "16-bit FLAC at Lossless, MP3 320 kbps otherwise. A paid Qobuz subscription is needed; you sign in on " +
+            "Qobuz's page.",
+        features = setOf(ExtensionFeature.Play),
+        sites = listOf("qobuz.com"),
+        minHostApi = 7,
+    )
+
+    /**
+     * ARCOD: plays the matching recording from ARCOD Player with the listener's ARCOD account, signed
+     * in on ARCOD's page. Like JioSaavn, a build lists it only when the file is placed in `assets/extensions/`.
+     */
+    val ARCOD: Spec = Spec(
+        id = ProviderDefaults.ARCOD_ID,
+        name = "ARCOD",
+        version = "1.0.1",
+        assetPath = "extensions/com.music.spotui.plugin.arcod.sxt",
+        sha256 = "94be823d2a10ab0184192a4bba49953c10708ee49e586b37a3ffa1e238d01a7d",
+        sizeBytes = 52_145L,
+        brandColor = 0xFF3A165CL,
+        tagline = "Lossless and hi-res FLAC from ARCOD Player",
+        description = "Finds each song in ARCOD Player's catalogue by ISRC, or by title, artist and length, and plays " +
+            "the matching recording: FLAC up to 24-bit and 192 kHz at Hi-Res quality, 16-bit FLAC at Lossless, MP3 " +
+            "320 kbps otherwise. An ARCOD account is needed; you sign in on ARCOD's own page.",
+        features = setOf(ExtensionFeature.Play),
+        sites = listOf("arcod.xyz"),
+        minHostApi = 7,
+    )
+
+    /**
+     * Cyan: finds each song in Amazon Music's catalogue through cyan-dl.pages.dev and plays and saves
+     * the matching recording as lossless FLAC. Like JioSaavn, a build lists it only when the file is
+     * placed in `assets/extensions/`.
+     */
+    val CYAN: Spec = Spec(
+        id = ProviderDefaults.CYAN_ID,
+        name = "Cyan",
+        version = "1.0.3",
+        assetPath = "extensions/com.music.spotui.plugin.cyan.sxt",
+        sha256 = "2334c8d57a059f877b164c14f0cc366c4391eae2ea0d6aaf0132dff3d084ec54",
+        sizeBytes = 78_103L,
+        brandColor = 0xFF0E9BB8L,
+        tagline = "Lossless FLAC from Amazon Music through Cyan",
+        description = "Finds each song in Amazon Music's catalogue through cyan-dl.pages.dev by title, artist and " +
+            "length, then plays and saves the matching recording as lossless FLAC. Spotishit's lossless check " +
+            "verifies the audio while it plays. No account is needed.",
+        features = setOf(ExtensionFeature.Play, ExtensionFeature.Download),
+        sites = listOf("cyan-dl.pages.dev", "d17vo8z6jop21h.cloudfront.net"),
+        minHostApi = 7,
+    )
+
+    /**
+     * Ak1ra: plays and saves the matching recording from the Ak1ra lossless archive through
+     * music.ak1ra.de5.net. Like JioSaavn, a build lists it only when the file is placed in
+     * `assets/extensions/`.
+     */
+    val AK1RA: Spec = Spec(
+        id = ProviderDefaults.AK1RA_ID,
+        name = "Ak1ra",
+        version = "1.0.2",
+        assetPath = "extensions/com.music.spotui.plugin.ak1ra.sxt",
+        sha256 = "77267b2f3f392bedf16d69164fecfd25aa566bef3e79672003d6f8c5856bbc47",
+        sizeBytes = 130_041L,
+        brandColor = 0xFF19344AL,
+        tagline = "Lossless ALAC playback and downloads from the Ak1ra archive",
+        description = "Matches each song in the Ak1ra lossless archive by ISRC, or by title, artist and length, and " +
+            "plays and saves the matching lossless ALAC stream through music.ak1ra.de5.net. Playback can start " +
+            "while the recording is being prepared, and the lossless check verifies its audio. No account is needed; " +
+            "the archive's quick browser check runs out of sight when possible.",
+        features = setOf(ExtensionFeature.Play, ExtensionFeature.Download),
+        sites = listOf("ak1ra.de5.net", "archive-catalogue-host", "archive-audio-cdn"),
+        minHostApi = 7,
+    )
+
+    /**
+     * SpotiFLAC: matches each song in Qobuz's public catalogue and requests the FLAC file through
+     * SpotiFLAC's provider gateway after a one-time device verification. Like JioSaavn, a build lists
+     * it only when the file is placed in `assets/extensions/`.
+     */
+    val SPOTIFLAC: Spec = Spec(
+        id = ProviderDefaults.SPOTIFLAC_ID,
+        name = "SpotiFLAC",
+        version = "1.1.3",
+        assetPath = "extensions/com.music.spotui.plugin.spotiflac.sxt",
+        sha256 = "af09e37e2c978a3cbefa91dc38c37045f4cf2cf496bf467db49b3adfa1ec4b52",
+        sizeBytes = 77_845L,
+        brandColor = 0xFF1DB954L,
+        tagline = "Lossless FLAC playback and downloads",
+        description = "Matches each song in Qobuz's public catalogue by ISRC, or by title and artist, and requests " +
+            "the FLAC file through SpotiFLAC's provider gateway (api.zarz.moe). It plays that file and saves it as a " +
+            "download. The gateway asks for a device verification once; Spotishit runs that browser check out of " +
+            "sight when it can and shows the page only if Cloudflare needs an answer.",
+        features = setOf(ExtensionFeature.Play, ExtensionFeature.Download),
+        sites = listOf("api.zarz.moe", "www.qobuz.com", "akamaized.net"),
+        minHostApi = 7,
+    )
+
+    /**
+     * Monochrome 1.0.6 for Monochrome's current service: audio needs a session, which Monochrome
+     * issues for the result of its browser check on monochrome.st/challenge. The app runs that
+     * check out of sight ([AutomaticChecks]); no account is involved. 1.0.6 also accepts the
+     * signed Cloudflare R2 addresses (`r2.cloudflarestorage.com`) that many of Monochrome's
+     * playback grants now return; 1.0.5 refused them as outside its allowed sites. Preferred over
+     * the catalog's older 1.0.2, which still uses the retired address.
+     */
+    val MONOCHROME: Spec = Spec(
+        id = ProviderDefaults.MONOCHROME_ID,
+        name = "Monochrome",
+        version = "1.0.6",
+        assetPath = "extensions/com.music.spotui.plugin.monochrome.sxt",
+        sha256 = "b66e344e0f870ad6303b4ae737e93b697220faa7770ede942ad263bf0432c3f5",
+        sizeBytes = 92_125L,
+        brandColor = 0xFF9AA0A6L,
+        tagline = "Lossless and hi-res FLAC streaming, downloads and lyrics",
+        description = "Matches tracks in Monochrome's catalog by ISRC, or by title, version, artist and length, then " +
+            "plays and saves the FLAC audio Monochrome serves. Monochrome asks each device to pass a short browser " +
+            "check on monochrome.st before it serves audio. No account is needed: Spotishit runs the check out of " +
+            "sight when the extension asks for it, and shows it only if it needs an answer.",
+        features = setOf(ExtensionFeature.Play, ExtensionFeature.Download, ExtensionFeature.Lyrics),
+        sites = listOf("monochrome.st", "r2.cloudflarestorage.com", "lrc.red", "lyrics-api.binimum.org"),
+        minHostApi = 7,
+    )
+
+    /**
+     * Bundled extensions this build can offer. Each is listed only when its asset is present in the
+     * APK, so the public framework build, which ships no content extension, lists none.
+     */
+    val ALL: List<Spec> = listOf(SPOTIFLAC, MONOCHROME, JIOSAAVN, WEBDAV, TIDAL, QOBUZ, ARCOD, CYAN, AK1RA)
 
     /** Earlier YouTube releases used weaker recording checks. */
     internal val previousYouTubeVersions = setOf("1.0.0", "1.0.1", "1.0.2")
@@ -101,6 +307,7 @@ object BundledExtensions {
         hasSettings = false,
         publisherName = CatalogIndex.OFFICIAL_PUBLISHER_NAME,
         publisherKind = ExtensionPublisherKind.Official,
+        lossless = ProviderDefaults.returnsLossless(spec.id),
     )
 
     /**

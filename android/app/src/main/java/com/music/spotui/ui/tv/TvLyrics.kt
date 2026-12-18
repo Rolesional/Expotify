@@ -81,7 +81,7 @@ import java.util.WeakHashMap
 
 /**
  * Marks the lyrics views created by the TV interface, so the shared lyrics renderer lays them
- * out in its full-screen desktop mode (lyrics only, transparent background).
+ * out in its wide full-screen layout (lyrics only, transparent background).
  */
 object TvLyricsBridge {
     private val owned: MutableSet<View> = Collections.newSetFromMap(WeakHashMap())
@@ -132,7 +132,7 @@ internal fun rememberArtworkTones(url: String): TvArtworkTones {
 }
 
 /**
- * Full-screen lyrics on the TV, laid out like the full-screen player of the desktop build:
+ * Full-screen lyrics on the TV, in a wide two-column layout:
  * artwork, progress, title and artist on the left, the synced lyrics on the right, over a dark
  * background tinted with the artwork's colours.
  *

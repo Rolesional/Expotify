@@ -11,7 +11,6 @@
 
 package com.music.spotui.stream;
 
-import android.content.Context;
 import android.util.Log;
 import com.music.spotui.lyrics.TtmlLyrics;
 import java.io.ByteArrayOutputStream;
@@ -32,9 +31,8 @@ import org.json.JSONObject;
 public final class LyricsProviders {
     private static final String TAG = "SpotishitLyricSources";
     private static final long HIT_TTL = 6L * 60 * 60 * 1000;
-    private static final long MISS_TTL = 2L * 60 * 60 * 1000;
+    private static final long MISS_TTL = 2L * 60 * 1000;
     private static final long TOLERANCE = 2500;
-    private static final Map<String, Meta> META = lru(96);
     private static final Map<String, Cached> RESULTS = lru(96);
     private static final Map<String, String[]> IDENTITY = lru(256);
     static volatile Http http = LyricsProviders::get;
@@ -57,46 +55,14 @@ public final class LyricsProviders {
     private static final class Cached {
         final JSONObject data;
         final long at;
-        Cached(JSONObject data, long at) { this.data = data; this.at = at; }
+        final java.util.List<JSONObject> found;
+        Cached(JSONObject data, long at, java.util.List<JSONObject> found) { this.data = data; this.at = at; this.found = found; }
     }
 
     private static <V> Map<String, V> lru(final int size) {
         return java.util.Collections.synchronizedMap(new LinkedHashMap<String, V>(16, 0.75f, true) {
             protected boolean removeEldestEntry(Map.Entry<String, V> eldest) { return size() > size; }
         });
-    }
-
-    public static void remember(String id, String title, String artist, String album, long duration) {
-        if (id == null || !id.matches("[A-Za-z0-9]{22}") || title == null || title.trim().isEmpty()) return;
-        Meta previous = META.get(id);
-        if (duration <= 0 && previous != null) duration = previous.duration;
-        META.put(id, new Meta(title, artist, album, duration));
-        BY_NAME.put(nameKey(title, artist), id);
-    }
-
-    public static void refreshStale(Context context, String id) {
-        try {
-            java.io.File file = new java.io.File(new java.io.File(context.getFilesDir(), "spicy-lyrics"), id + ".json");
-            if (!file.isFile()) return;
-            android.util.AtomicFile atomic = new android.util.AtomicFile(file);
-            JSONObject data = new JSONObject(new String(atomic.readFully(), StandardCharsets.UTF_8));
-            long now = System.currentTimeMillis();
-            if (!staleForExtras(data, now)) return;
-            data.put("extraCheckedAt", now).put("lookupAfter", 0);
-            java.io.FileOutputStream output = atomic.startWrite();
-            try { output.write(data.toString().getBytes(StandardCharsets.UTF_8)); atomic.finishWrite(output); }
-            catch (IOException error) { atomic.failWrite(output); throw error; }
-            com.music.spotui.lyrics.SpicyData.trim();
-            Log.i(TAG, "cached " + data.optString("mode") + " lyrics from " + data.optString("source") + " queued for extra sources track=" + id);
-        } catch (Throwable error) {
-            Log.w(TAG, "cache refresh skipped " + error.getClass().getSimpleName());
-        }
-    }
-
-    static boolean staleForExtras(JSONObject data, long now) {
-        if (data == null || data.optBoolean("imported") || rank(data) >= 300) return false;
-        if (now - data.optLong("extraCheckedAt", 0) < HIT_TTL) return false;
-        return data.optLong("lookupAfter", 0) > now;
     }
 
     static int rank(JSONObject data) {
@@ -113,22 +79,6 @@ public final class LyricsProviders {
         return mode.equals("Line") ? 200 : 100;
     }
 
-    public static JSONObject after(Context context, String id, JSONObject spicy, Throwable error) throws Exception {
-        if (spicy != null && rank(spicy) >= 300) return spicy;
-        JSONObject extra = null;
-        try { extra = fetch(context, id, spicy == null ? 0 : rank(spicy)); }
-        catch (Throwable failure) { Log.w(TAG, "extra lyric sources failed " + failure.getClass().getSimpleName()); }
-        long now = System.currentTimeMillis();
-        if (extra != null && (spicy == null || rank(extra) > rank(spicy))) return extra.put("extraCheckedAt", now);
-        if (spicy != null) return spicy.put("extraCheckedAt", now);
-        if (error instanceof Exception) throw (Exception) error;
-        if (error instanceof Error) throw (Error) error;
-        return null;
-    }
-
-    static volatile long grace = 900;
-    static volatile long held = 1200;
-    static volatile long cap = 14000;
     private static final Map<String, Lookup> INFLIGHT = new java.util.HashMap<String, Lookup>();
     private static final java.util.concurrent.ThreadPoolExecutor SOURCES = new java.util.concurrent.ThreadPoolExecutor(0, 16, 20, java.util.concurrent.TimeUnit.SECONDS,
             new java.util.concurrent.SynchronousQueue<Runnable>(), runnable -> {
@@ -136,28 +86,25 @@ public final class LyricsProviders {
                 thread.setDaemon(true);
                 return thread;
             });
-    private static volatile Context app;
-    private static volatile boolean widened;
+
+    interface Original { JSONObject get() throws Exception; }
 
     static final class Lookup {
         final String id;
         final long started = System.currentTimeMillis();
         JSONObject best;
         int bestSource = Integer.MAX_VALUE;
-        long firstUsable;
         int pending = 4;
-        boolean returned;
+        final java.util.List<JSONObject> found = new java.util.ArrayList<JSONObject>();
         Lookup(String id) { this.id = id; }
 
         synchronized void offer(int source, JSONObject found, long length) {
+            if (found != null && fits(found, length)) this.found.add(found);
             if (found != null && fits(found, length)) {
                 int ours = rank(found), theirs = rank(best);
-                if (ours > 0 && (ours > theirs || ours == theirs && source < bestSource)) {
-                    if (best == null) firstUsable = System.currentTimeMillis();
-                    boolean late = returned && ours > theirs;
+                if (better(found, best) || ours > 0 && ours == theirs && exact(found) == exact(best) && source < bestSource) {
                     best = found;
                     bestSource = source;
-                    if (late) upgradeLater(id);
                 }
             }
             notifyAll();
@@ -166,90 +113,61 @@ public final class LyricsProviders {
         synchronized void finish() {
             pending--;
             if (pending == 0) {
-                RESULTS.put(id, new Cached(best, started));
+                RESULTS.put(id, new Cached(best, started, new java.util.ArrayList<JSONObject>(found)));
                 synchronized (INFLIGHT) { if (INFLIGHT.get(id) == this) INFLIGHT.remove(id); }
-                if (best != null) note(false, "extra lyrics track=" + id + " source=" + best.optString("source") + " mode=" + best.optString("mode") + " exact=" + best.optBoolean("exactMatch") + " ms=" + (System.currentTimeMillis() - started));
+                if (best != null) note(false, "Public lyrics track=" + id + " source=" + best.optString("source") + " mode=" + best.optString("mode") + " exact=" + exact(best) + " ms=" + (System.currentTimeMillis() - started));
             }
             notifyAll();
         }
 
-        synchronized JSONObject await(int have, long limit) throws Exception {
-            long called = System.currentTimeMillis();
-            while (true) {
-                long now = System.currentTimeMillis();
-                if (rank(best) >= 300 || pending <= 0) break;
-                long wait;
-                if (have > 0) wait = called + held - now;
-                else if (best != null) wait = firstUsable + grace - now;
-                else wait = called + limit - now;
-                if (wait <= 0) break;
-                wait(wait);
+        synchronized JSONObject await() throws Exception {
+            long deadline = System.currentTimeMillis() + 9000;
+            while (pending > 0 && !(rank(best) >= 300 && exact(best))) {
+                long remaining = deadline - System.currentTimeMillis();
+                if (remaining <= 0) break;
+                wait(remaining);
             }
-            returned = true;
-            note(false, "extra lookup track=" + id + " waited=" + (System.currentTimeMillis() - called) + "ms age=" + (System.currentTimeMillis() - started) + "ms pending=" + pending + " rank=" + rank(best));
             return best == null ? null : new JSONObject(best.toString());
         }
     }
 
-    public static void prewarm(Context context, String id) {
-        try {
-            if (context != null) app = context.getApplicationContext();
-            widen();
-            if (id == null || !id.matches("[A-Za-z0-9]{22}")) return;
-            Cached cached = RESULTS.get(id);
-            long now = System.currentTimeMillis();
-            if (cached != null && now - cached.at < (cached.data == null ? MISS_TTL : HIT_TTL)) return;
-            if (context != null) {
-                java.io.File file = new java.io.File(new java.io.File(context.getFilesDir(), "spicy-lyrics"), id + ".json");
-                if (file.isFile()) {
-                    JSONObject saved = new JSONObject(new String(new android.util.AtomicFile(file).readFully(), StandardCharsets.UTF_8));
-                    if (rank(saved) >= 300 || saved.optLong("lookupAfter", 0) > now) return;
-                }
-            }
-            start(id);
-        } catch (Throwable error) {
-            note(true, "lyric prewarm skipped " + error.getClass().getSimpleName());
-        }
+    public static boolean exact(JSONObject data) {
+        return data != null && data.optBoolean("exactMatch");
     }
 
-    static void widen() {
-        if (widened) return;
-        widened = true;
-        try {
-            java.lang.reflect.Field field = com.music.spotui.lyrics.SpicyData.class.getDeclaredField("WORK");
-            field.setAccessible(true);
-            java.util.concurrent.ThreadPoolExecutor work = (java.util.concurrent.ThreadPoolExecutor) field.get(null);
-            if (work.getMaximumPoolSize() < 4) {
-                work.setMaximumPoolSize(4);
-                work.setCorePoolSize(4);
-            }
-            note(false, "lyric workers=" + work.getMaximumPoolSize());
-        } catch (Throwable error) {
-            note(true, "lyric pool unchanged " + error.getClass().getSimpleName());
-        }
+    public static boolean better(JSONObject candidate, JSONObject current) {
+        int rank = rank(candidate), existing = rank(current);
+        return rank > existing || rank > 0 && rank == existing && exact(candidate) && !exact(current);
     }
 
-    static void upgradeLater(String id) {
-        Context context = app;
-        if (context == null) return;
-        try {
-            java.io.File file = new java.io.File(new java.io.File(context.getFilesDir(), "spicy-lyrics"), id + ".json");
-            if (!file.isFile()) return;
-            android.util.AtomicFile atomic = new android.util.AtomicFile(file);
-            JSONObject data = new JSONObject(new String(atomic.readFully(), StandardCharsets.UTF_8));
-            if (rank(data) >= 300) return;
-            data.put("lookupAfter", 0);
-            java.io.FileOutputStream output = atomic.startWrite();
-            try { output.write(data.toString().getBytes(StandardCharsets.UTF_8)); atomic.finishWrite(output); }
-            catch (IOException error) { atomic.failWrite(output); throw error; }
-            com.music.spotui.lyrics.SpicyData.trim();
-            note(false, "better lyrics arrived late; next open upgrades track=" + id);
-        } catch (Throwable error) {
-            note(true, "late upgrade skipped " + error.getClass().getSimpleName());
+    /**
+     * Every result the last lookup of [id] found, as timing references for
+     * {@link com.music.spotui.lyrics.LyricsTiming#verify}. They count as votes rather than as the
+     * recording's own timing, because several of them can copy the same source. Empty when the
+     * track was not looked up recently.
+     */
+    public static java.util.List<com.music.spotui.lyrics.LyricsTiming.Reference> references(String id) {
+        java.util.List<com.music.spotui.lyrics.LyricsTiming.Reference> out = new java.util.ArrayList<>();
+        Cached cached = id == null ? null : RESULTS.get(id);
+        if (cached == null || cached.found == null) return out;
+        for (JSONObject data : cached.found) {
+            try {
+                out.add(new com.music.spotui.lyrics.LyricsTiming.Reference(new JSONObject(data.toString()), data.optString("source"), false));
+            } catch (Exception ignored) { }
         }
+        return out;
     }
 
-    static Lookup start(String id) {
+    public static JSONObject fetch(String id, String title, String artist, String album, long duration) throws Exception {
+        if (id == null || !id.matches("[A-Za-z0-9]{22}")) return null;
+        Cached cached = RESULTS.get(id);
+        if (cached != null && System.currentTimeMillis() - cached.at < (cached.data == null ? MISS_TTL : HIT_TTL)) {
+            return cached.data == null ? null : new JSONObject(cached.data.toString());
+        }
+        return start(id, new Meta(title, artist, album, duration)).await();
+    }
+
+    private static Lookup start(String id, Meta meta) {
         final Lookup lookup;
         synchronized (INFLIGHT) {
             Lookup existing = INFLIGHT.get(id);
@@ -257,32 +175,24 @@ public final class LyricsProviders {
             lookup = new Lookup(id);
             INFLIGHT.put(id, lookup);
         }
-        final Meta meta = META.get(id);
-        final long known = meta != null && meta.duration > 0 ? meta.duration : 0;
-        final java.util.concurrent.CountDownLatch identified = new java.util.concurrent.CountDownLatch(1);
-        final String[][] identity = {{null, null}};
-        try {
-            SOURCES.execute(() -> {
-                try { identity[0] = identity(id); } catch (Throwable ignored) { } finally { identified.countDown(); }
-                String isrc = identity[0][0];
-                long duration = known > 0 ? known : parseLong(identity[0][1]);
-                run(lookup, 0, duration, () -> lrcRed(isrc, duration));
-                run(lookup, 2, duration, () -> meta == null ? null : unison(meta, isrc, duration));
-                attempt(lookup, 3, duration, () -> meta == null ? null : lrcMux(meta, isrc, duration));
-            });
-        } catch (java.util.concurrent.RejectedExecutionException error) {
-            synchronized (INFLIGHT) { INFLIGHT.remove(id); }
-            note(true, "lyric sources busy; serial fallback");
-            return null;
-        }
-        run(lookup, 1, -1, () -> {
-            long duration = known;
-            if (duration <= 0) {
-                identified.await(10, java.util.concurrent.TimeUnit.SECONDS);
-                duration = parseLong(identity[0][1]);
+        // Sources matched by name, length and artist, each of which the listener can switch off.
+        final java.util.List<Integer> extras = new java.util.ArrayList<Integer>();
+        for (int i = 0; i < LyricsMoreSources.IDS.length; i++) if (LyricsMoreSources.enabled(LyricsMoreSources.IDS[i])) extras.add(i);
+        synchronized (lookup) { lookup.pending += extras.size(); }
+        run(lookup, 1, meta.duration, () -> amll(id));
+        run(lookup, 0, meta.duration, () -> {
+            String[] identity = identity(id);
+            long duration = meta.duration > 0 ? meta.duration : parseLong(identity[1]);
+            run(lookup, 2, duration, () -> unison(id, identity[0]));
+            run(lookup, 3, duration, () -> lrcMux(meta, identity[0], duration));
+            Meta known = new Meta(meta.title, meta.artist, meta.album, duration);
+            for (int extra : extras) run(lookup, 4 + extra, duration, () -> LyricsMoreSources.fetch(extra, known, identity[0]));
+            JSONObject found = lrcRed(identity[0], duration);
+            if (found == null && identity[0] == null) {
+                found = lrcRed(lrcRedMatch(meta), duration);
+                if (found != null) found.put("exactMatch", false);
             }
-            JSONObject found = amll(id, duration);
-            return found != null && fits(found, duration) ? found : null;
+            return found;
         });
         return lookup;
     }
@@ -306,123 +216,9 @@ public final class LyricsProviders {
         try { if (warn) Log.w(TAG, text); else Log.i(TAG, text); } catch (Throwable ignored) { }
     }
 
-    static JSONObject fetch(Context context, String id) throws Exception {
-        return fetch(context, id, 0);
-    }
-
-    static JSONObject fetch(Context context, String id, int have) throws Exception {
-        if (id == null || !id.matches("[A-Za-z0-9]{22}")) return null;
-        if (context != null) app = context.getApplicationContext();
-        long now = System.currentTimeMillis();
-        Cached cached = RESULTS.get(id);
-        if (cached != null && now - cached.at < (cached.data == null ? MISS_TTL : HIT_TTL)) return cached.data == null ? null : new JSONObject(cached.data.toString());
-        Lookup lookup = start(id);
-        if (lookup != null) return lookup.await(have, cap);
-        return serial(id);
-    }
-
-    private static final Map<String, String> BY_NAME = lru(256);
-
-    static String nameKey(String title, String artist) {
-        return normalize(title == null ? "" : title) + "|" + normalize(artist == null ? "" : artist);
-    }
-
-    static JSONObject known(String title, String artist) {
-        try {
-            String id = BY_NAME.get(nameKey(title, artist));
-            if (id == null) return null;
-            Cached cached = RESULTS.get(id);
-            long now = System.currentTimeMillis();
-            if (cached != null && now - cached.at < (cached.data == null ? MISS_TTL : HIT_TTL)) return cached.data == null ? null : new JSONObject(cached.data.toString()).put("extraCheckedAt", now);
-            Lookup lookup;
-            synchronized (INFLIGHT) { lookup = INFLIGHT.get(id); }
-            if (lookup == null) return null;
-            JSONObject found = lookup.await(0, 3000);
-            return found == null ? null : found.put("extraCheckedAt", now);
-        } catch (Throwable error) {
-            note(true, "extra lyric reuse skipped " + error.getClass().getSimpleName());
-            return null;
-        }
-    }
-
-    static JSONObject serial(String id) throws Exception {
-        long now = System.currentTimeMillis();
-        Meta meta = META.get(id);
-        String[] identity = identity(id);
-        String isrc = identity[0];
-        long duration = meta != null && meta.duration > 0 ? meta.duration : parseLong(identity[1]);
-        JSONObject best = null;
-        for (int source = 0; source < 4 && rank(best) < 300; source++) {
-            JSONObject found = null;
-            try {
-                if (source == 0) found = lrcRed(isrc, duration);
-                else if (source == 1) found = amll(id, duration);
-                else if (source == 2 && meta != null) found = unison(meta, isrc, duration);
-                else if (source == 3 && meta != null) found = lrcMux(meta, isrc, duration);
-            } catch (Throwable failure) {
-                Log.w(TAG, "source " + source + " unavailable " + failure.getClass().getSimpleName());
-            }
-            if (found != null && fits(found, duration) && rank(found) > rank(best)) best = found;
-        }
-        RESULTS.put(id, new Cached(best, now));
-        return best == null ? null : new JSONObject(best.toString());
-    }
-
-    interface Original { JSONObject get() throws Exception; }
-
-    public static JSONObject lrclib(String title, String artist, String album, long duration) throws Exception {
-        JSONObject reused = known(title, artist);
-        if (reused != null) return reused;
-        java.lang.reflect.Method method = com.music.spotui.lyrics.SpicyData.class.getDeclaredMethod("lrclib", String.class, String.class, String.class, long.class);
-        method.setAccessible(true);
-        java.lang.reflect.Field retry = com.music.spotui.lyrics.SpicyData.class.getDeclaredField("serviceRetry");
-        retry.setAccessible(true);
-        Original original = () -> {
-            long before = retry.getLong(null);
-            try { return (JSONObject) method.invoke(null, title, artist, album, duration); }
-            catch (java.lang.reflect.InvocationTargetException error) {
-                Throwable cause = error.getCause();
-                if (cause instanceof Exception) throw (Exception) cause;
-                throw error;
-            } finally {
-                retry.setLong(null, before);
-            }
-        };
-        return lrclibGuarded(original, title, artist, duration, 700);
-    }
-
-    static JSONObject lrclibGuarded(Original original, String title, String artist, long duration, long pause) throws Exception {
-        Exception last = null;
-        for (int attempt = 0; attempt < 2; attempt++) {
-            try { return original.get(); }
-            catch (Exception error) {
-                last = error;
-                if (!busy(error)) break;
-                if (attempt == 0 && pause > 0) Thread.sleep(pause);
-            }
-        }
-        try {
-            JSONObject searched = lrclibSearch(title, artist, duration);
-            if (searched != null) return searched;
-        } catch (Exception error) {
-            if (!busy(error) && !busy(last)) throw last;
-        }
-        if (busy(last)) {
-            try { Log.w(TAG, "LRCLIB busy; treated as no lyrics " + last.getMessage()); } catch (Throwable ignored) { }
-            return null;
-        }
-        throw last;
-    }
-
-    static boolean busy(Throwable error) {
-        if (error == null) return false;
-        if (error instanceof java.net.SocketTimeoutException) return true;
-        String message = String.valueOf(error.getMessage());
-        return message.matches(".*HTTP (429|5\\d\\d).*");
-    }
-
-    static JSONObject lrclibSearch(String title, String artist, long duration) throws Exception {
-        String body = http.get("https://lrclib.net/api/search?track_name=" + encode(title) + "&artist_name=" + encode(artist.split(",")[0].trim()));
+    public static JSONObject lrclibSearch(String title, String artist, long duration) throws Exception {
+        if (title.trim().isEmpty() || artist.trim().isEmpty() || duration <= 0) return null;
+        String body = http.get("https://lrclib.net/api/search?track_name=" + encode(title) + "&artist_name=" + encode(primaryArtist(artist)));
         if (body == null) return null;
         JSONArray results = new JSONArray(body);
         JSONObject best = null;
@@ -430,18 +226,67 @@ public final class LyricsProviders {
         for (int i = 0; i < results.length(); i++) {
             JSONObject item = results.optJSONObject(i);
             if (item == null || !sameTitle(item.optString("trackName"), title) || !sameArtist(item.optString("artistName"), artist)) continue;
+            if (!com.music.spotui.lyrics.LyricsMatch.sameVersion(item.optString("trackName"), title)) continue;
             double seconds = item.optDouble("duration", 0);
-            double gap = duration > 0 ? Math.abs(seconds - duration / 1000.0) : 0;
-            if (duration > 0 && (seconds <= 0 || gap > 4)) continue;
-            boolean synced = !item.optString("syncedLyrics").trim().isEmpty();
-            boolean bestSynced = best != null && !best.optString("syncedLyrics").trim().isEmpty();
-            if (item.optString("plainLyrics").trim().isEmpty() && !synced) continue;
+            double gap = Math.abs(seconds - duration / 1000.0);
+            if (!com.music.spotui.lyrics.LyricsMatch.sameLength(Math.round(seconds * 1000), duration)) continue;
+            boolean synced = !text(item, "syncedLyrics").isEmpty();
+            boolean bestSynced = best != null && !text(best, "syncedLyrics").isEmpty();
+            if (text(item, "plainLyrics").isEmpty() && !synced) continue;
             if (best == null || synced && !bestSynced || synced == bestSynced && gap < bestGap) { best = item; bestGap = gap; }
         }
         if (best == null) return null;
-        String synced = best.optString("syncedLyrics");
-        JSONObject data = TtmlLyrics.parseLrc(synced.trim().isEmpty() ? best.optString("plainLyrics") : synced, "LRCLIB");
-        return data == null || !fits(data, duration) ? null : data.put("source", "LRCLIB");
+        String synced = text(best, "syncedLyrics");
+        JSONObject data = TtmlLyrics.parseLrc(synced.isEmpty() ? text(best, "plainLyrics") : synced, "LRCLIB");
+        if (data == null) return null;
+        JSONArray lines = data.getJSONArray("lines");
+        JSONObject last = lines.getJSONObject(lines.length() - 1);
+        if (last.optLong("start") > duration) return null;
+        if (last.optLong("end") > duration) last.put("end", duration);
+        return data.put("refDurationMs", Math.round(best.optDouble("duration", 0) * 1000));
+    }
+
+    /**
+     * Line-timed lyrics from LRCLIB for a recording of [durationMs], for example an upload that
+     * is longer than the catalog version. Only an entry within two seconds of that length, with
+     * the same title, artist and version words, is returned. Used to measure how far the catalog
+     * lyrics must move to follow the recording that is playing.
+     */
+    public static JSONObject lrclibRecording(String title, String artist, String album, long durationMs) throws Exception {
+        if (title == null || title.trim().isEmpty() || artist == null || artist.trim().isEmpty() || durationMs <= 0) return null;
+        String address = "https://lrclib.net/api/get?track_name=" + encode(title) + "&artist_name=" + encode(primaryArtist(artist))
+                + "&duration=" + Math.round(durationMs / 1000.0);
+        JSONObject chosen = null;
+        String body = http.get(address);
+        if (body != null) {
+            JSONObject found = new JSONObject(body);
+            if (recordingEntry(found, title, artist, durationMs)) chosen = found;
+        }
+        if (chosen == null) {
+            String listing = http.get("https://lrclib.net/api/search?track_name=" + encode(title) + "&artist_name=" + encode(primaryArtist(artist)));
+            JSONArray results = listing == null ? null : new JSONArray(listing);
+            double bestGap = Double.MAX_VALUE;
+            for (int i = 0; results != null && i < results.length(); i++) {
+                JSONObject item = results.optJSONObject(i);
+                if (!recordingEntry(item, title, artist, durationMs)) continue;
+                double gap = Math.abs(item.optDouble("duration", 0) * 1000 - durationMs);
+                if (gap < bestGap) { chosen = item; bestGap = gap; }
+            }
+        }
+        if (chosen == null) return null;
+        JSONObject data = TtmlLyrics.parseLrc(text(chosen, "syncedLyrics"), "LRCLIB");
+        return data == null ? null : data.put("refDurationMs", Math.round(chosen.optDouble("duration", 0) * 1000));
+    }
+
+    private static boolean recordingEntry(JSONObject item, String title, String artist, long durationMs) {
+        if (item == null || text(item, "syncedLyrics").isEmpty()) return false;
+        if (!sameTitle(item.optString("trackName"), title) || !sameArtist(item.optString("artistName"), artist)) return false;
+        if (!com.music.spotui.lyrics.LyricsMatch.sameVersion(item.optString("trackName"), title)) return false;
+        return Math.abs(item.optDouble("duration", 0) * 1000 - durationMs) <= 2000;
+    }
+
+    private static String text(JSONObject data, String key) {
+        return data.isNull(key) ? "" : data.optString(key).trim();
     }
 
     static boolean fits(JSONObject data, long duration) {
@@ -503,10 +348,41 @@ public final class LyricsProviders {
         double seconds = song.optDouble("duration", 0);
         if (duration > 0 && seconds > 0 && Math.abs(seconds * 1000 - duration) > TOLERANCE) return null;
         boolean model = song.optBoolean("byModel") || "true".equalsIgnoreCase(song.optString("byModel"));
-        return label(TtmlLyrics.parse(ttml).data, model ? "lrc.red (AI sync)" : "Apple Music via lrc.red", true);
+        return label(TtmlLyrics.parse(ttml).data, model ? "lrc.red (AI sync)" : "lrc.red", true)
+                .put("sourceUrl", "https://lrc.red/s/" + isrc)
+                .put("credits", song.optJSONArray("songwriters"));
     }
 
-    static JSONObject amll(String id, long duration) throws Exception {
+    static String lrcRedMatch(Meta meta) throws Exception {
+        if (meta.title.isEmpty() || meta.artist.isEmpty() || meta.duration <= 0) return null;
+        String body = http.get("https://lrc.red/search.json?q=" + encode(meta.title + " " + primaryArtist(meta.artist)));
+        return body == null ? null : lrcRedMatch(meta, new JSONObject(body).optJSONArray("hits"));
+    }
+
+    static String lrcRedMatch(Meta meta, JSONArray hits) {
+        if (hits == null || meta.duration <= 0) return null;
+        String best = null;
+        boolean bestAlbum = false;
+        double bestGap = TOLERANCE;
+        for (int i = 0; i < hits.length(); i++) {
+            JSONObject hit = hits.optJSONObject(i);
+            if (hit == null) continue;
+            String isrc = hit.optString("isrc");
+            if (!isrc.matches("[A-Z0-9]{12}") || !sameTitle(hit.optString("title"), meta.title)
+                    || !sameArtist(hit.optString("artist"), meta.artist)) continue;
+            double gap = Math.abs(hit.optDouble("duration") * 1000 - meta.duration);
+            if (!Double.isFinite(gap) || gap > TOLERANCE) continue;
+            boolean album = sameTitle(hit.optString("album"), meta.album);
+            if (best == null || album && !bestAlbum || album == bestAlbum && gap < bestGap) {
+                best = isrc;
+                bestAlbum = album;
+                bestGap = gap;
+            }
+        }
+        return best;
+    }
+
+    static JSONObject amll(String id) throws Exception {
         String body = http.get("https://raw.githubusercontent.com/amll-dev/amll-ttml-db/refs/heads/main/spotify-lyrics/" + id + ".ttml");
         if (body == null || !body.contains("<tt")) return null;
         TtmlLyrics.Parsed parsed = TtmlLyrics.parse(body);
@@ -514,33 +390,26 @@ public final class LyricsProviders {
         return label(parsed.data, "AMLL TTML DB", true);
     }
 
-    static JSONObject unison(Meta meta, String isrc, long duration) throws Exception {
-        String body = http.get("https://unison.boidu.dev/lyrics/search?q=" + encode(meta.artist.split(",")[0].trim() + " " + meta.title));
+    static JSONObject unison(String id, String isrc) throws Exception {
+        String query = isrc == null ? "spotify=" + id : "isrc=" + isrc;
+        String body = http.get("https://unison.boidu.dev/lyrics?" + query);
         if (body == null) return null;
-        JSONArray results = new JSONObject(body).optJSONArray("data");
-        String chosen = null;
-        boolean exact = false;
-        for (int i = 0; results != null && i < results.length() && chosen == null; i++) {
-            JSONObject item = results.optJSONObject(i);
-            if (item == null) continue;
-            String theirIsrc = item.optString("isrc");
-            if (isrc != null && isrc.equalsIgnoreCase(theirIsrc)) { chosen = item.optString("id"); exact = true; continue; }
-            if (isrc != null && !theirIsrc.isEmpty()) continue;
-            if (!sameTitle(item.optString("song"), meta.title) || !sameArtist(item.optString("artist"), meta.artist)) continue;
-            long theirs = Math.round(item.optDouble("duration", 0) * 1000);
-            if (duration > 0 && (theirs <= 0 || Math.abs(theirs - duration) > 3000)) continue;
-            chosen = item.optString("id");
+        JSONObject response = new JSONObject(body);
+        JSONObject data = response.optJSONObject("data");
+        if (!response.optBoolean("success") || data == null || !"isrc".equals(data.optString("matchedBy"))) return null;
+        if (isrc != null && !isrc.equalsIgnoreCase(data.optString("isrc"))) return null;
+        String video = data.optString("videoId"), lyrics = data.optString("lyrics");
+        if (!video.matches("[A-Za-z0-9_-]{11}") || lyrics.isEmpty()) return null;
+        JSONObject parsed = "ttml".equals(data.optString("format")) ? TtmlLyrics.parse(lyrics).data : TtmlLyrics.parseLrc(lyrics, "Unison");
+        if (parsed == null) return null;
+        parsed.put("sourceUrl", "https://unison.boidu.dev/song/" + video);
+        JSONObject submitter = data.optJSONObject("submitter");
+        if (submitter != null) {
+            parsed.put("submitterName", submitter.optString("displayName"));
+            String key = submitter.optString("keyId");
+            if (key.matches("[a-f0-9]{64}")) parsed.put("submitterUrl", "https://unison.boidu.dev/curator/" + key);
         }
-        if (chosen == null || !chosen.matches("[A-Za-z0-9_-]{1,64}")) return null;
-        String detail = http.get("https://unison.boidu.dev/lyrics/" + chosen);
-        if (detail == null) return null;
-        JSONObject data = new JSONObject(detail).optJSONObject("data");
-        if (data == null) return null;
-        String lyrics = data.optString("lyrics");
-        if (lyrics.isEmpty()) return null;
-        String format = data.optString("format").toLowerCase(Locale.ROOT);
-        JSONObject parsed = format.equals("ttml") || lyrics.contains("<tt") ? TtmlLyrics.parse(lyrics).data : TtmlLyrics.parseLrc(lyrics, "Unison");
-        return label(parsed, "Unison", exact);
+        return label(parsed, "Unison", true);
     }
 
     static JSONObject lrcMux(Meta meta, String isrc, long duration) throws Exception {
@@ -556,8 +425,10 @@ public final class LyricsProviders {
         if (!exact) {
             if (isrc != null && !theirIsrc.isEmpty()) return null;
             if (!sameTitle(track.optString("title"), meta.title) || !sameArtist(track.optString("artist"), meta.artist)) return null;
+            if (!com.music.spotui.lyrics.LyricsMatch.sameVersion(track.optString("title"), meta.title)) return null;
             long theirs = Math.round(track.optDouble("duration", 0) * 1000);
-            if (duration > 0 && (theirs <= 0 || Math.abs(theirs - duration) > 3000)) return null;
+            // A name match without a known length can be any version of the song.
+            if (!com.music.spotui.lyrics.LyricsMatch.sameLength(theirs, duration)) return null;
         }
         JSONArray lines = root.optJSONArray("lines");
         if (lines == null || lines.length() == 0) return null;
@@ -613,12 +484,15 @@ public final class LyricsProviders {
 
     static boolean sameArtist(String theirs, String ours) {
         String candidate = normalize(theirs);
-        if (candidate.isEmpty()) return false;
-        for (String part : ours.split(",|\\s&\\s|\\sfeat\\.?\\s|\\sx\\s")) {
-            String artist = normalize(part);
-            if (!artist.isEmpty() && (candidate.equals(artist) || (" " + candidate + " ").contains(" " + artist + " ") || (" " + artist + " ").contains(" " + candidate + " "))) return true;
+        if (!candidate.isEmpty() && candidate.equals(normalize(ours))) return true;
+        for (String part : theirs.split(",\\s*|\\s+&\\s+|\\s+feat\\.?\\s+")) {
+            if (!part.trim().isEmpty() && normalize(part).equals(normalize(primaryArtist(ours)))) return true;
         }
         return false;
+    }
+
+    private static String primaryArtist(String artist) {
+        return artist.split(",", 2)[0].trim();
     }
 
     private static String encode(String value) throws IOException {
@@ -627,10 +501,10 @@ public final class LyricsProviders {
 
     static String get(String address) throws IOException {
         HttpURLConnection connection = (HttpURLConnection) new URL(address).openConnection();
-        connection.setConnectTimeout(5000);
-        connection.setReadTimeout(8000);
+        connection.setConnectTimeout(3000);
+        connection.setReadTimeout(4000);
         connection.setInstanceFollowRedirects(false);
-        connection.setRequestProperty("User-Agent", "Spotishit/1.8.506 (lyrics)");
+        connection.setRequestProperty("User-Agent", "Spotishit/2.0 (https://github.com/obeliskbots/spotishit; obelisk.bots@gmail.com)");
         connection.setRequestProperty("Accept", "application/json, application/ttml+xml, text/plain");
         try {
             int code = connection.getResponseCode();

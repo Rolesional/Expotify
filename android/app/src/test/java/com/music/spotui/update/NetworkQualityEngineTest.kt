@@ -200,6 +200,51 @@ class NetworkQualityEngineTest {
     }
 
     @Test
+    fun slowSourcesOnAWorkingConnectionAreNotReportedAsAWeakConnection() {
+        val engine = NetworkQualityEngine()
+        engine.updateConnectivity(fastOnline, 1_000L)
+        engine.recordTimeout(2_000L, sourceSide = true)
+        engine.recordTimeout(4_000L, sourceSide = true)
+        engine.recordTimeout(6_000L, sourceSide = true)
+        val sources = engine.evaluate(6_000L)
+        assertEquals(NetworkState.LIMITED, sources.state)
+        assertTrue(sources.slowSourceOnly)
+
+        // A timeout from the app's own services within the window points at the connection.
+        engine.recordTimeout(7_000L)
+        assertFalse(engine.evaluate(7_000L).slowSourceOnly)
+        // It stops counting once it leaves the window.
+        assertTrue(engine.evaluate(7_000L + NetworkQualityEngine.DEFAULT_TIMEOUT_WINDOW_MS + 1L).let {
+            it.state != NetworkState.LIMITED || it.slowSourceOnly
+        })
+    }
+
+    @Test
+    fun stuckStartIsASlowSourceUnlessTheLinkIsSlow() {
+        val engine = NetworkQualityEngine()
+        engine.updateConnectivity(fastOnline, 1_000L)
+        engine.onPlaybackStartRequested(token = 3L, songTitle = "Never Say Never", isLocal = false, nowMs = 1_000L)
+        val stuck = engine.evaluate(11_000L)
+        assertEquals(NetworkState.LIMITED, stuck.state)
+        assertTrue(stuck.slowSourceOnly)
+
+        engine.updateConnectivity(fastOnline.copy(downstreamKbps = 100), 11_100L)
+        val slowLink = engine.evaluate(11_100L)
+        assertEquals(NetworkState.LIMITED, slowLink.state)
+        assertFalse(slowLink.slowSourceOnly)
+    }
+
+    @Test
+    fun slowLibraryResponsesCountAsConnectionTrouble() {
+        val engine = NetworkQualityEngine()
+        engine.updateConnectivity(fastOnline, 1_000L)
+        engine.recordSlowFirstBytes(elapsedMs = 12_500L, nowMs = 2_000L)
+        val eval = engine.evaluate(2_000L)
+        assertEquals(NetworkState.LIMITED, eval.state)
+        assertFalse(eval.slowSourceOnly)
+    }
+
+    @Test
     fun interruptedIoExceptionIsNotCountedAsNetworkTimeout() {
         assertFalse(NetworkTimingDataSourceFactory.isTimeoutFailure(java.io.InterruptedIOException("cancelled")))
         assertTrue(NetworkTimingDataSourceFactory.isTimeoutFailure(java.net.SocketTimeoutException("timed out")))

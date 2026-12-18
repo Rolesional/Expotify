@@ -376,6 +376,40 @@ public final class ConnectState {
         notifyListeners();
     }
 
+    /** Raised at each account change, so a Connect transfer answered afterwards is not shown (M45). */
+    private static volatile long accountMark;
+
+    /** The account mark now, read before a transfer starts (see {@link #accountChanged}). */
+    static long accountMark() {
+        return accountMark;
+    }
+
+    /** True when the account changed since [mark] was read with {@link #accountMark}. */
+    static boolean accountChanged(long mark) {
+        return accountMark != mark;
+    }
+
+    /**
+     * Forgets the Spotify Connect output of the account that was signed in, without sending a
+     * command to the device, when the account data is retired (sign-in, sign-out, switch). A paired
+     * Spotishit TV or a speaker chosen as output is not an account's device and stays (M45).
+     */
+    static void forgetAccountRemote() {
+        boolean cleared = false;
+        synchronized (ConnectState.class) {
+            accountMark++;
+            Remote previous = remote;
+            if (previous != null
+                    && !previous.id.startsWith(com.music.spotui.tvsync.TvCast.OUTPUT_PREFIX)
+                    && !previous.id.startsWith(com.music.spotui.cast.SpeakerCast.OUTPUT_PREFIX)) {
+                remote = null;
+                remoteGeneration++;
+                cleared = true;
+            }
+        }
+        if (cleared) notifyListeners();
+    }
+
     static void clearRemote(boolean pauseRemote) {
         Remote previous;
         synchronized (ConnectState.class) {
@@ -387,6 +421,10 @@ public final class ConnectState {
         notifyListeners();
         if (previous.id.startsWith(com.music.spotui.tvsync.TvCast.OUTPUT_PREFIX)) {
             com.music.spotui.tvsync.TvCast.INSTANCE.onOutputCleared(pauseRemote);
+            return;
+        }
+        if (previous.id.startsWith(com.music.spotui.cast.SpeakerCast.OUTPUT_PREFIX)) {
+            com.music.spotui.cast.SpeakerCast.INSTANCE.onOutputCleared(pauseRemote);
             return;
         }
         if (pauseRemote) {

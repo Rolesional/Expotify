@@ -54,9 +54,9 @@ public final class NativePrefetch {
         volatile Runnable task, expiry;
         Intro(Context context, Object song, String query) throws Exception {
             this.context = context; this.song = song; this.query = query;
-            account = account(); bearer = NbStream.bearer();
+            account = account(); bearer = PlaybackAccounts.bearer();
         }
-        boolean current() { return account.equals(account()) && !NbStream.bearer().isEmpty(); }
+        boolean current() { return account.equals(account()) && !PlaybackAccounts.bearer().isEmpty(); }
     }
 
     static String account() {
@@ -69,7 +69,7 @@ public final class NativePrefetch {
             return context != null && !PlaybackOfflineNetwork.offline()
                     && Boolean.TRUE.equals(PlaybackReflect.stat("com.music.spotui.data.preferences.SettingsPrefKt", "isPreloadEnabled", context))
                     && Boolean.TRUE.equals(PlaybackReflect.stat("com.music.spotui.data.preferences.SettingsPrefKt", "isSpotifyPlaybackCacheEnabled", context))
-                    && (!PlaybackAccounts.configured() || PlaybackAccounts.fresh()) && !NbStream.bearer().isEmpty();
+                    && (!PlaybackAccounts.configured() || PlaybackAccounts.fresh()) && !PlaybackAccounts.bearer().isEmpty();
         } catch (Throwable ignored) { return false; }
     }
 

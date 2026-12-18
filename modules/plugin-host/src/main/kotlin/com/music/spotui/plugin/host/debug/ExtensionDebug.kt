@@ -20,6 +20,7 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -53,6 +54,15 @@ object ExtensionDebug {
     private const val MAX_EVENTS = 400
     private const val MAX_MESSAGE_CHARS = 600
     private const val REPORT_DELAY_MS = 1_500L
+
+    /**
+     * Delay for a report after routine events (calls, playback decisions and requests that
+     * succeeded). Streaming produces a request every few seconds, and each report reads the
+     * extension log and rewrites the whole file, so routine changes are written at most once a
+     * minute. Warnings, errors, crashes and lifecycle events are still written after
+     * [REPORT_DELAY_MS].
+     */
+    private const val ROUTINE_REPORT_DELAY_MS = 60_000L
 
     /** What part of the extension's life an [Event] describes. */
     enum class Kind { CALL, PLAYBACK, NETWORK, LIFECYCLE, CRASH, NOTE }
@@ -105,7 +115,7 @@ object ExtensionDebug {
 
     @Volatile
     private var reportDir: File? = null
-    private val pendingReports = ConcurrentHashMap.newKeySet<String>()
+    private val pendingReports = HashMap<String, ScheduledFuture<*>>()
     private val writer = Executors.newSingleThreadScheduledExecutor { runnable ->
         Thread(runnable, "ext-debug-report").apply { isDaemon = true }
     }
@@ -184,7 +194,8 @@ object ExtensionDebug {
             }
         }
         _changes.value = _changes.value + 1
-        scheduleReport(extensionId)
+        val urgent = level == Level.WARN || level == Level.ERROR || kind == Kind.CRASH || kind == Kind.LIFECYCLE
+        scheduleReport(extensionId, urgent)
     }
 
     private fun update(stats: Stats, event: Event): Stats {
@@ -313,15 +324,27 @@ object ExtensionDebug {
         }
     }
 
-    private fun scheduleReport(extensionId: String) {
+    private fun scheduleReport(extensionId: String, urgent: Boolean = true) {
         if (reportDir == null) return
-        if (!pendingReports.add(extensionId)) return
-        runCatching {
-            writer.schedule({
-                pendingReports.remove(extensionId)
-                writeReport(extensionId)
-            }, REPORT_DELAY_MS, TimeUnit.MILLISECONDS)
-        }.onFailure { pendingReports.remove(extensionId) }
+        val delayMs = if (urgent) REPORT_DELAY_MS else ROUTINE_REPORT_DELAY_MS
+        synchronized(pendingReports) {
+            val pending = pendingReports[extensionId]
+            // A report that is already due no later than this one covers the change.
+            if (pending != null && !pending.isDone && pending.getDelay(TimeUnit.MILLISECONDS) <= delayMs) return
+            pending?.cancel(false)
+            runCatching {
+                pendingReports[extensionId] = writer.schedule({
+                    synchronized(pendingReports) {
+                        // Keep the entry when a newer report replaced this one while it waited.
+                        val current = pendingReports[extensionId]
+                        if (current == null || current.getDelay(TimeUnit.MILLISECONDS) <= 0L) {
+                            pendingReports.remove(extensionId)
+                        }
+                    }
+                    writeReport(extensionId)
+                }, delayMs, TimeUnit.MILLISECONDS)
+            }.onFailure { pendingReports.remove(extensionId) }
+        }
     }
 
     /** Writes the report of [extensionId] to the report folder now and returns the file. */

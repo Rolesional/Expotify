@@ -14,13 +14,19 @@ package com.music.spotui.ui.screens
 import android.content.Context
 import android.view.View
 
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.viewinterop.AndroidView
-import com.music.spotui.desk.Desk
+import com.music.spotui.stream.NowLayout
 import com.music.spotui.stream.PlaybackTrackInfo
 import com.music.spotui.stream.SpeedCard
 
@@ -47,8 +53,7 @@ fun LyricsScreen(
 
 /**
  * Inline lyrics card for the Now Playing scroll. The Spicy lyrics view is wrapped by the
- * track-info and speed card helpers, and the Desk lyrics card decorates the result. Tapping
- * the card calls [onExpand].
+ * track-info and speed card helpers. Tapping the card calls [onExpand].
  */
 @Composable
 fun InlineLyrics(
@@ -58,19 +63,48 @@ fun InlineLyrics(
     accentColor: Color,
     onExpand: () -> Unit,
 ) {
+    val shown = remember { arrayOfNulls<View>(1) }
+    @Suppress("UNCHECKED_CAST")
+    val create = SpeedCard.factory(
+        PlaybackTrackInfo.factory(
+            SpicyHook.create(SpicyHook.MODE_CREATE, true, title, artist, album, onExpand),
+        ),
+    ) as (Context) -> View
     AndroidView(
-        factory = Desk.lyricsCard(
-            SpeedCard.factory(
-                PlaybackTrackInfo.factory(
-                    SpicyHook.create(SpicyHook.MODE_CREATE, true, title, artist, album, onExpand),
-                ),
-            ),
-        ) as (Context) -> View,
-        modifier = Modifier.fillMaxWidth(),
+        factory = { context -> create(context).also { shown[0] = it } },
+        modifier = Modifier
+            .fillMaxWidth()
+            .tapsTakenByTheList { at -> NowLayout.tapHeaderAt(shown[0], at.x, at.y) },
         update = SpeedCard.update(
             PlaybackTrackInfo.update(
                 SpicyHook.create(SpicyHook.MODE_BIND, true, title, artist, album, onExpand),
             ),
         ) as (View) -> Unit,
     )
+}
+
+/**
+ * Calls [onTap] with the position of a tap that a scrolling parent took for itself.
+ *
+ * While the Now Playing list is still moving after a scroll, Compose gives the next touch to the
+ * list in the first pass of the event, and the list stops; the views inside this card never see
+ * the touch. When that finger lifts again without moving further than the touch slop and before
+ * a long press, the position is reported here, so the card can act on a tap on one of its
+ * headers. Touches the list did not take reach the views as usual and are not reported.
+ */
+private fun Modifier.tapsTakenByTheList(onTap: (Offset) -> Unit): Modifier = pointerInput(Unit) {
+    awaitEachGesture {
+        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+        if (!down.isConsumed) return@awaitEachGesture
+        val slop = viewConfiguration.touchSlop
+        while (true) {
+            val event = awaitPointerEvent(PointerEventPass.Final)
+            val change = event.changes.firstOrNull { it.id == down.id } ?: return@awaitEachGesture
+            if ((change.position - down.position).getDistance() > slop) return@awaitEachGesture
+            if (!change.pressed) {
+                if (change.uptimeMillis - down.uptimeMillis <= viewConfiguration.longPressTimeoutMillis) onTap(down.position)
+                return@awaitEachGesture
+            }
+        }
+    }
 }

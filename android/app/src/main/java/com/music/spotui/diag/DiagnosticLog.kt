@@ -20,7 +20,6 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
 import android.util.Log
-import android.widget.Toast
 import com.music.spotui.stream.Lang
 import java.io.File
 import java.text.SimpleDateFormat
@@ -81,10 +80,10 @@ object DiagnosticLog {
             }
             main.post {
                 if (uri == null) {
-                    Toast.makeText(app, Lang.t("Couldn't save the log"), Toast.LENGTH_SHORT).show()
+                    com.music.spotui.update.AppNotice.error(Lang.t("Couldn't save the log"))
                     return@post
                 }
-                Toast.makeText(app, Lang.t("Log saved to Downloads"), Toast.LENGTH_SHORT).show()
+                com.music.spotui.update.AppNotice.success(Lang.t("Log saved to Downloads"))
                 val send = Intent(Intent.ACTION_SEND)
                     .setType("text/plain")
                     .putExtra(Intent.EXTRA_STREAM, uri)

@@ -18,6 +18,7 @@ import com.music.spotui.connect.net.ConnectHttpClient
 import com.music.spotui.connect.protocol.JsonCodec
 import com.music.spotui.connect.protocol.JsonValue
 import com.music.spotui.connect.protocol.TrackUri
+import com.music.spotui.connect.protocol.TransferState
 import java.nio.charset.StandardCharsets
 import java.util.Base64
 
@@ -236,12 +237,19 @@ object RemoteCommandParser {
     private fun mapTransfer(command: JsonValue.Obj): ConnectCommand {
         val options = command.optObject("options")
         val restorePaused = options?.optString("restore_paused")
+        // Spotify clients send the playback being handed over as a protobuf in "data"; an
+        // older JSON "playback" object is still read when present.
+        val transferred = TransferState.decode(command.optStringOrNull("data"), System.currentTimeMillis())
         val startPaused = restorePaused.equals("pause", ignoreCase = true) ||
-            (options?.optBoolean("initially_paused", false) ?: false)
+            (options?.optBoolean("initially_paused", false) ?: false) ||
+            (transferred?.paused == true && !restorePaused.equals("resume", ignoreCase = true))
         val targetDeviceId = command.optStringOrNull("to_device_id")
         val trackUri = command.optObject("playback")?.optStringOrNull("track_uri")
+            ?: TrackUri.toTrackUri(transferred?.trackId)
         val trackId = TrackUri.extractTrackId(trackUri)
-        val positionMs = command.optObject("playback")?.optLong("position_ms", 0L)?.coerceAtLeast(0L) ?: 0L
+        val positionMs = command.optObject("playback")?.optLong("position_ms", -1L)?.takeIf { it >= 0L }
+            ?: transferred?.positionMs?.takeIf { !restorePaused.equals("beginning", ignoreCase = true) }
+            ?: 0L
         return ConnectCommand(
             commandType = ConnectCommandType.TRANSFER,
             trackUri = trackUri,
@@ -249,6 +257,7 @@ object RemoteCommandParser {
             positionMs = positionMs,
             targetDeviceId = targetDeviceId,
             boolValue = startPaused,
+            contextUri = transferred?.contextUri,
         )
     }
 

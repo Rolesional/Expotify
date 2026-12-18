@@ -24,7 +24,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.State
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -55,14 +55,80 @@ import com.music.spotui.stream.NowArtwork
 import com.music.spotui.stream.PlaybackArtwork
 import com.music.spotui.stream.PlaybackOfflineSignal
 import com.music.spotui.R
+import com.music.spotui.update.NetworkBannerState
 import com.music.spotui.update.NetworkNoticeStore
 import com.music.spotui.update.NetworkState
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlin.math.PI
 import kotlin.math.min
 import kotlin.math.sin
 
 private const val ARTWORK_LOADING_DELAY_MS = 500L
+
+/**
+ * Decoding rules for artwork shown through Compose image surfaces.
+ *
+ * The Compose image already crops to its box when it draws ([ContentScale.Crop]), so the request
+ * itself carries no crop step. Without that step the image loader can decode straight into a
+ * GPU-resident bitmap, which is stored once instead of as a CPU copy plus an uploaded GPU
+ * texture. The image loader only does so when a request asks for it, so [apply] asks for it; it
+ * still decodes into ordinary memory whenever a later step in the request needs the pixels.
+ * The decoded size follows [NoUpscale]: an image larger than its box is reduced to cover
+ * the box, and a smaller one keeps its own size and is scaled when drawn, which looks the same as
+ * enlarging it while decoding but uses less memory (a 640 px cover in a 1,000 px box takes 1.6 MB
+ * instead of 4 MB).
+ */
+internal object LeanArtwork {
+    /** Covers the target box like a centre crop but never enlarges the source image. */
+    object NoUpscale : com.bumptech.glide.load.resource.bitmap.DownsampleStrategy() {
+        override fun getScaleFactor(sourceWidth: Int, sourceHeight: Int, requestedWidth: Int, requestedHeight: Int): Float {
+            if (sourceWidth <= 0 || sourceHeight <= 0) return 1f
+            val cover = maxOf(requestedWidth.toFloat() / sourceWidth, requestedHeight.toFloat() / sourceHeight)
+            return min(1f, cover)
+        }
+
+        override fun getSampleSizeRounding(
+            sourceWidth: Int,
+            sourceHeight: Int,
+            requestedWidth: Int,
+            requestedHeight: Int,
+        ): SampleSizeRounding = SampleSizeRounding.QUALITY
+    }
+
+    /** Applies the rules to [request]; the caller's Compose image must use [ContentScale.Crop]. */
+    fun <T> apply(request: RequestBuilder<T>): RequestBuilder<T> =
+        request.dontTransform()
+            .downsample(NoUpscale)
+            .set(com.bumptech.glide.load.resource.bitmap.Downsampler.ALLOW_HARDWARE_CONFIG, true)
+
+    /** The same rules as a request change for `GlideImage`; one shared instance keeps requests stable. */
+    val transform: (RequestBuilder<Drawable>) -> RequestBuilder<Drawable> = { request -> apply(request) }
+}
+
+/**
+ * The parts of [NetworkNoticeStore]'s state that artwork uses, held in one snapshot state for all
+ * covers. Each cover reads it instead of collecting the store, so a list of covers starts no
+ * collector per cover and recomposes only when one of these values changes.
+ */
+private object ArtworkNetwork {
+    /** Connection state, whether only saved copies can be used, and the connectivity generation. */
+    data class Value(val state: NetworkState, val offline: Boolean, val connectivityGeneration: Int)
+
+    private fun of(banner: NetworkBannerState) = Value(banner.state, banner.offline, banner.connectivityGeneration)
+
+    /** Created on first use on the main thread and kept for the life of the process. */
+    val current: State<Value> by lazy {
+        val holder = mutableStateOf(of(NetworkNoticeStore.state.value))
+        CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate).launch {
+            NetworkNoticeStore.state.collect { holder.value = of(it) }
+        }
+        holder
+    }
+}
 
 /**
  * Remembers which artwork addresses have been shown before, across app restarts.
@@ -101,6 +167,16 @@ internal object ArtworkSeen {
             }
             file = target
         }
+    }
+
+    /**
+     * Reads the file on the writer thread, so the first cover drawn after start-up does not read
+     * it on the main thread. A cover that asks before the read has finished waits for it.
+     */
+    fun preload(context: android.content.Context) {
+        if (file != null) return
+        val app = context.applicationContext
+        writer.execute { load(app) }
     }
 
     fun contains(context: android.content.Context, url: String): Boolean {
@@ -298,7 +374,7 @@ fun ResilientArtworkImage(
     // placeholder: the space stays empty for that moment instead of flashing a loading card.
     val seenBefore = remember(cleanUrl) { ArtworkSeen.contains(context, cleanUrl) }
     val offlineVersion = PlaybackOfflineSignal.currentVersion()
-    val network by NetworkNoticeStore.state.collectAsState()
+    val network = ArtworkNetwork.current.value
 
     var isLoaded by remember(cleanUrl) { mutableStateOf(false) }
     var retryGen by remember(cleanUrl) { mutableIntStateOf(0) }
@@ -308,8 +384,10 @@ fun ResilientArtworkImage(
     var failed by remember(resolvedModel, retryGen, cacheOnly, requestHighRes) { mutableStateOf(false) }
     var autoRetried by remember(cleanUrl, network.connectivityGeneration) { mutableStateOf(false) }
 
-    LaunchedEffect(failed, isLoaded, network.state, cacheOnly) {
-        if (failed && !isLoaded && !autoRetried && !cacheOnly && network.state == NetworkState.ONLINE) {
+    // Both waits below exist only while their condition holds, so a cover that has loaded, or
+    // one shown before, runs no coroutine of its own.
+    if (failed && !isLoaded && !autoRetried && !cacheOnly && network.state == NetworkState.ONLINE) {
+        LaunchedEffect(Unit) {
             delay(2_000)
             autoRetried = true
             retryGen++
@@ -317,8 +395,8 @@ fun ResilientArtworkImage(
     }
 
     var showLoading by remember(cleanUrl, retryGen, cacheOnly, failed) { mutableStateOf(false) }
-    LaunchedEffect(cleanUrl, retryGen, isLoaded, cacheOnly, failed) {
-        if (!isLoaded && cleanUrl.isNotEmpty() && !cacheOnly && !failed && !seenBefore) {
+    if (!isLoaded && cleanUrl.isNotEmpty() && !cacheOnly && !failed && !seenBefore) {
+        LaunchedEffect(cleanUrl, retryGen) {
             delay(ARTWORK_LOADING_DELAY_MS)
             showLoading = true
         }
@@ -375,7 +453,7 @@ fun ResilientArtworkImage(
                             }
                         }
                         { builder: RequestBuilder<Drawable> ->
-                            typed(builder.addListener(listener))
+                            typed(LeanArtwork.apply(builder).addListener(listener))
                         }
                     },
                     contentScale = ContentScale.Crop,

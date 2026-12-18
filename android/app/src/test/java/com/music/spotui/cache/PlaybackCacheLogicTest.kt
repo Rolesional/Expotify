@@ -270,4 +270,25 @@ class PlaybackCacheLogicTest {
         assertEquals("42", PlaybackCache.copySongId("42.m4a"))
         assertEquals("42", PlaybackCache.copySongId("42.wav"))
     }
+
+    @Test
+    fun ak1raExtensionKeysUseTheSeekIndexedStreamFormat() {
+        val asset = PlaybackCache.externalAssetKey(
+            providerId = "com.music.spotui.plugin.ak1ra",
+            tier = "lossless",
+            trackId = "0k07mOoAIXT30aLfi4exjP",
+        )
+        val key = PlaybackCache.extensionKey(
+            providerId = "com.music.spotui.plugin.ak1ra",
+            tier = "lossless",
+            canonicalTrack = "spotify:track:0k07mOoAIXT30aLfi4exjP",
+            asset = asset,
+        )
+        assertEquals(
+            "extension|com.music.spotui.plugin.ak1ra|lossless|spotify:track:0k07mOoAIXT30aLfi4exjP|" +
+                "alac-v2:$asset",
+            key,
+        )
+        assertEquals("0k07mOoAIXT30aLfi4exjP", PlaybackCache.spotifyIdOf(key))
+    }
 }

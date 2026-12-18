@@ -29,7 +29,7 @@ public final class ForegroundTrim implements Application.ActivityLifecycleCallba
     private static boolean installed;
     private static boolean lowEnd;
     private static WeakReference<View> decor = new WeakReference<View>(null);
-    private static long lastInteraction;
+    private static volatile long lastInteraction;
     private static boolean trimmed = true;
     private static final Runnable CHECK = new Runnable() {
         public void run() {
@@ -59,12 +59,21 @@ public final class ForegroundTrim implements Application.ActivityLifecycleCallba
     }
 
     public static void interacted() {
+        lastInteraction = SystemClock.uptimeMillis();
         // The synchronous render requests can block the main thread for several frames.
         if (lowEnd) return;
-        lastInteraction = SystemClock.uptimeMillis();
         trimmed = false;
         MAIN.removeCallbacks(CHECK);
         MAIN.postDelayed(CHECK, QUIET_MS);
+    }
+
+    /**
+     * The {@link SystemClock#uptimeMillis()} time of the last touch on an app window or of the
+     * last activity resume, or 0 before the first. The idle allocator purge
+     * ({@link com.music.spotui.ui.IdleCollect}) waits for a quiet interval after it.
+     */
+    public static long lastInteractionAt() {
+        return lastInteraction;
     }
 
     public void onActivityResumed(Activity activity) {

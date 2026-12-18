@@ -76,14 +76,17 @@ import com.music.spotui.data.preferences.isSongLiked
 import com.music.spotui.di.SongPlayer
 import com.music.spotui.play.LikeBus
 import com.music.spotui.stream.ArtistUi
+import com.music.spotui.stream.Lang
 import com.music.spotui.stream.LookUi
 import com.music.spotui.stream.NativePrefetch
 import com.music.spotui.stream.PlaybackArtists
 import com.music.spotui.ui.components.BeatReactiveTrackTitle
 import com.music.spotui.ui.components.offlineUnavailableContent
 import com.music.spotui.ui.components.Loader
+import com.music.spotui.ui.extensions.langFormat
 import com.music.spotui.ui.navigation.Routes
 import com.music.spotui.ui.navigation.albumRoute
+import com.music.spotui.ui.navigation.artistReleasesRoute
 import com.music.spotui.ui.navigation.artistRoute
 import com.music.spotui.ui.theme.AppBackground
 import com.music.spotui.ui.theme.AppPalette
@@ -182,6 +185,7 @@ private fun ArtistOverviewContent(
                 .height(340.dp)
             ) {
                 GlideImage(
+                    requestBuilderTransform = com.music.spotui.ui.components.LeanArtwork.transform,
                     modifier = Modifier.fillMaxSize(),
                     model = overview.headerImage.ifBlank { overview.avatarImage },
                     contentScale = ContentScale.Crop,
@@ -376,13 +380,15 @@ private fun ArtistOverviewContent(
             item { SectionHeader("Popular releases") }
             itemsIndexed(overview.popularReleases.take(4)) { _, album ->
                 ReleaseRow(album) {
-                    navController.navigate(albumRoute(album.name, album.artists.ifBlank { displayName }))
+                    navController.navigate(albumRoute(album.name, album.artists.ifBlank { displayName }, album.time.take(4)))
                 }
             }
-            if (overview.popularReleases.size > 4) {
+            // The full discography arrives after the overview; "Show all" opens it whenever it
+            // holds more than the releases shown here.
+            if (overview.popularReleases.size > 4 || overview.discography.size > 4) {
                 item {
                     ShowAllButton {
-                        navController.navigate("${Routes.ArtistReleases.route}/$artistName")
+                        navController.navigate(artistReleasesRoute(artistName, overview.id))
                     }
                 }
             }
@@ -406,6 +412,7 @@ private fun ArtistOverviewContent(
                     Column {
                         if (overview.avatarImage.isNotBlank()) {
                             GlideImage(
+                                requestBuilderTransform = com.music.spotui.ui.components.LeanArtwork.transform,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(200.dp),
@@ -507,6 +514,7 @@ private fun PopularTrackRow(
                 .offlineUnavailableContent(offlineUnavailable),
         )
         GlideImage(
+            requestBuilderTransform = com.music.spotui.ui.components.LeanArtwork.transform,
             modifier = Modifier
                 .padding(8.dp, 0.dp, 12.dp, 0.dp)
                 .size(48.dp)
@@ -590,6 +598,7 @@ private fun ReleaseCard(album: AlbumsModel, onClick: () -> Unit) {
             ) { onClick() },
     ) {
         GlideImage(
+            requestBuilderTransform = com.music.spotui.ui.components.LeanArtwork.transform,
             modifier = Modifier
                 .size(132.dp)
                 .clip(LookUi.round(6f)),
@@ -624,6 +633,7 @@ private fun ReleaseRow(album: AlbumsModel, onClick: () -> Unit) {
             ) { onClick() },
     ) {
         GlideImage(
+            requestBuilderTransform = com.music.spotui.ui.components.LeanArtwork.transform,
             modifier = Modifier
                 .size(88.dp)
                 .clip(LookUi.round(4f)),
@@ -636,7 +646,7 @@ private fun ReleaseRow(album: AlbumsModel, onClick: () -> Unit) {
         Spacer(Modifier.width(14.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(text = album.name, color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold, maxLines = 1)
-            val kind = album.type.replaceFirstChar { it.uppercase() }.ifBlank { "" }
+            val kind = if (album.type.equals("ep", ignoreCase = true)) "EP" else album.type.replaceFirstChar { it.uppercase() }
             val year = releaseYear(album)
             Text(
                 text = listOf(year, kind).filter { it.isNotBlank() }.joinToString(" • "),
@@ -670,11 +680,11 @@ private fun releaseYear(album: AlbumsModel): String = album.time.take(4)
 
 @OptIn(ExperimentalGlideComposeApi::class)
 @Composable
-fun ArtistReleasesScreen(navController: NavController, artistName: String) {
+fun ArtistReleasesScreen(navController: NavController, artistName: String, artistId: String = "") {
     val artistViewModel: ArtistViewModel = hiltViewModel()
     val overview by artistViewModel.overview.collectAsState()
 
-    LaunchedEffect(artistName) { artistViewModel.loadArtistOverview(artistName) }
+    LaunchedEffect(artistName, artistId) { artistViewModel.loadArtistOverview(artistName, artistId) }
 
     Surface(
         modifier = LookUi.bgd(
@@ -686,7 +696,10 @@ fun ArtistReleasesScreen(navController: NavController, artistName: String) {
         )
     ) {
         val data = (overview as? Response.Success)?.data
-        val releases = data?.popularReleases ?: emptyList()
+        // The complete discography replaces the overview's first page as soon as it arrives.
+        val releases = (data?.discography?.ifEmpty { null } ?: data?.popularReleases ?: emptyList())
+            .sortedByDescending { it.time }
+        val loadingAll = data?.discographyPending == true
         val featuredOn = data?.appearsOn ?: emptyList()
         // Spotify's Releases view: filter chips + a "Latest release" spotlight,
         // then releases grouped by kind, newest first.
@@ -694,10 +707,10 @@ fun ArtistReleasesScreen(navController: NavController, artistName: String) {
         val singles = releases.filter { it.type == "single" || it.type == "ep" }
         val untyped = releases.filter { it.type.isBlank() }
         val latest = releases.maxByOrNull { it.time }
-        var filter by remember { mutableStateOf("") } // "" | "albums" | "singles" | "featured"
+        var filter by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf("") } // "" | "albums" | "singles" | "featured"
 
         fun openAlbum(album: AlbumsModel) {
-            navController.navigate(albumRoute(album.name, album.artists.ifBlank { artistName }))
+            navController.navigate(albumRoute(album.name, album.artists.ifBlank { artistName }, album.time.take(4)))
         }
 
         LazyColumn(
@@ -729,12 +742,30 @@ fun ArtistReleasesScreen(navController: NavController, artistName: String) {
                             ) { navController.navigateUp() },
                     )
                     Spacer(Modifier.width(16.dp))
-                    Text(
-                        text = "Releases",
-                        color = Color.White,
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
+                    Column {
+                        Text(
+                            text = Lang.t("Discography"),
+                            color = Color.White,
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        val subtitle = when {
+                            loadingAll -> Lang.t("Loading all releases")
+                            releases.isNotEmpty() -> langFormat("{} releases", releases.size)
+                            else -> ""
+                        }
+                        if (subtitle.isNotEmpty()) {
+                            Text(text = subtitle, color = Color.Gray, fontSize = 12.sp, maxLines = 1)
+                        }
+                    }
+                    if (loadingAll) {
+                        Spacer(Modifier.weight(1f))
+                        androidx.compose.material3.CircularProgressIndicator(
+                            color = Color.White,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
                 }
             }
             item {
@@ -837,6 +868,7 @@ private fun RelatedArtistCard(artist: ArtistsModel, onClick: () -> Unit) {
             ) { onClick() },
     ) {
         GlideImage(
+            requestBuilderTransform = com.music.spotui.ui.components.LeanArtwork.transform,
             modifier = Modifier
                 .size(122.dp)
                 .clip(CircleShape),

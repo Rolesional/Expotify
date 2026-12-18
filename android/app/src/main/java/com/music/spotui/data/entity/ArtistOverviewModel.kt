@@ -28,6 +28,11 @@ data class ArtistOverviewModel(
     val popularReleases: List<AlbumsModel> = emptyList(),
     val appearsOn: List<AlbumsModel> = emptyList(),
     val relatedArtists: List<ArtistsModel> = emptyList(),
+    // Every release by the artist, newest first, loaded after the overview. Empty until then
+    // or when the request fails; the curated [popularReleases] stay the page preview.
+    val discography: List<AlbumsModel> = emptyList(),
+    // True while [discography] is still being requested after the overview was shown.
+    val discographyPending: Boolean = false,
 )
 
 /** One popular track on an artist page, with its play count when the provider reports one. */

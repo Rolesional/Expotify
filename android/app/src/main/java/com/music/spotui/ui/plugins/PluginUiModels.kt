@@ -159,6 +159,11 @@ object PluginCapabilityCatalog {
             "Offers an alternative source for a track.",
         ),
         PluginCapabilityDescription(
+            PluginContract.Capability.CAP_RADIO,
+            "Live radio",
+            "Lists radio stations; Spotishit plays their live streams from the stations' own servers.",
+        ),
+        PluginCapabilityDescription(
             PluginContract.Capability.CAP_DANGEROUS_IN_PROCESS,
             "Runs inside Spotishit",
             "Requests in-process execution with access to Spotishit data and network.",

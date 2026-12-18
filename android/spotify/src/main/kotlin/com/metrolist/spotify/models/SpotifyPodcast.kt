@@ -49,3 +49,68 @@ data class SpotifyPodcastSearchResult(
     val shows: SpotifyPaging<SpotifyShow>? = null,
     val episodes: SpotifyPaging<SpotifyEpisode>? = null,
 )
+
+/**
+ * A podcast show as the web player's catalog queries describe it (`queryShowMetadataV2`, library
+ * rows). [saved] is true when the show is in the listener's library. Audiobooks use the same
+ * query: [audiobook] is true for them, with their [authors] and [narrators] when the answer
+ * names them.
+ */
+@Serializable
+data class SpotifyShowDetails(
+    val id: String = "",
+    val name: String = "",
+    val publisher: String = "",
+    val description: String = "",
+    val images: List<SpotifyImage> = emptyList(),
+    val saved: Boolean = false,
+    val rating: Double? = null,
+    val topics: List<String> = emptyList(),
+    val uri: String = "",
+    val audiobook: Boolean = false,
+    val authors: List<String> = emptyList(),
+    val narrators: List<String> = emptyList(),
+)
+
+/**
+ * One podcast episode from the catalog queries (`queryPodcastEpisodes`, `getEpisodeOrChapter`).
+ * [playedPositionMs] and [played] are the listening state the service stores for the account.
+ */
+@Serializable
+data class SpotifyEpisodeDetails(
+    val id: String = "",
+    val name: String = "",
+    val description: String = "",
+    val durationMs: Long = 0,
+    /** ISO 8601 release date, for example "2026-12-01T05:00:00Z", or "" when unknown. */
+    val releaseDate: String = "",
+    val images: List<SpotifyImage> = emptyList(),
+    val showId: String = "",
+    val showName: String = "",
+    val showImages: List<SpotifyImage> = emptyList(),
+    val playedPositionMs: Long = 0,
+    val played: Boolean = false,
+    val explicit: Boolean = false,
+    val playable: Boolean = true,
+    val uri: String = "",
+)
+
+/** One page of a show's episodes, newest first, with the offset of the next page or null. */
+@Serializable
+data class SpotifyEpisodePage(
+    val items: List<SpotifyEpisodeDetails> = emptyList(),
+    val total: Int = 0,
+    val nextOffset: Int? = null,
+)
+
+/**
+ * Where an episode's audio can be fetched. [url] is the publisher's own unencrypted file, present
+ * when the service reports that one may be used ([passthrough] is not "NONE"). [format] is the
+ * service's format name, for example "MP3_128".
+ */
+@Serializable
+data class SpotifyEpisodeAudio(
+    val url: String? = null,
+    val passthrough: String = "NONE",
+    val format: String = "",
+)

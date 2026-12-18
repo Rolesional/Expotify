@@ -41,19 +41,20 @@ public final class SpicyBackdrop extends FrameLayout implements TextureView.Surf
     public SpicyBackdrop(Context context,boolean shaded,boolean full){
         super(context);this.full=full;setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);setFocusable(false);setClickable(false);setBackgroundColor(SpicyPalette.seed());
         preview=new ImageView(context);preview.setScaleType(ImageView.ScaleType.CENTER_CROP);ColorMatrix color=new ColorMatrix();color.setSaturation(1.5f);color.postConcat(new ColorMatrix(new float[]{.65f,0,0,0,0,0,.65f,0,0,0,0,0,.65f,0,0,0,0,0,1,0}));preview.setColorFilter(new ColorMatrixColorFilter(color));addView(preview,new LayoutParams(-1,-1));
-        texture=new TextureView(context);texture.setOpaque(true);texture.setAlpha(0);texture.setSurfaceTextureListener(this);if(com.music.spotui.desk.Desk.isActive()){}else if(Build.VERSION.SDK_INT>=33){try{canvas=new SpicyCanvas(context,this::fallback);addView(canvas,new LayoutParams(-1,-1));}catch(Throwable error){android.util.Log.w("SpicyRenderer","Canvas backdrop initialization unavailable",error);canvas=null;addView(texture,new LayoutParams(-1,-1));}}else addView(texture,new LayoutParams(-1,-1));
+        texture=new TextureView(context);texture.setOpaque(true);texture.setAlpha(0);texture.setSurfaceTextureListener(this);if(Build.VERSION.SDK_INT>=33){try{canvas=new SpicyCanvas(context,this::fallback,this::covered);addView(canvas,new LayoutParams(-1,-1));}catch(Throwable error){android.util.Log.w("SpicyRenderer","Canvas backdrop initialization unavailable",error);canvas=null;addView(texture,new LayoutParams(-1,-1));}}else addView(texture,new LayoutParams(-1,-1));
         if(shaded){View shade=new View(context);GradientDrawable gradient=new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,new int[]{0x30000000,0x00000000,0x20080610,0xB0080610});gradient.setColors(new int[]{0x30000000,0x00000000,0x20080610,0xB0080610},new float[]{0,.34f,.62f,1});shade.setBackground(gradient);addView(shade,new LayoutParams(-1,-1));}
         refresh();
     }
     /**
      * Whether the backdrop moves. It is a slow ambient effect, so it keeps moving when the system
      * animation scale is set to zero (often done only to make a slow phone feel faster), and it
-     * stays still while Battery Saver is on.
+     * stays still while Battery Saver is on or while the phone is warm (see ThermalGuard).
      */
     static boolean motion(Context context){
+        if(com.music.spotui.cache.ThermalGuard.still(context))return false;
         try{android.os.PowerManager power=(android.os.PowerManager)context.getSystemService(Context.POWER_SERVICE);return power==null||!power.isPowerSaveMode();}catch(Throwable ignored){return true;}
     }
-    private void fallback(){if(canvas==null)return;canvas.release();removeView(canvas);canvas=null;addView(texture,1,new LayoutParams(-1,-1));}
+    private void fallback(){if(canvas==null)return;canvas.release();removeView(canvas);canvas=null;covered(false);addView(texture,1,new LayoutParams(-1,-1));}
     private void refresh(){
         final String next=SpicyArt.address();if(next.equals(address))return;address=next;SpicyArt.Entry cached=SpicyArt.cached(next);if(cached!=null){apply(cached);return;}
         final WeakReference<SpicyBackdrop> receiver=new WeakReference<SpicyBackdrop>(this);
@@ -63,7 +64,7 @@ public final class SpicyBackdrop extends FrameLayout implements TextureView.Surf
     private boolean visible(){return attached&&SpicyPerformance.screenInteractive()&&getWindowVisibility()==VISIBLE&&isShown()&&(full||!SpicyLyrics.fullForeground())&&getGlobalVisibleRect(visibleRect);}
     private final Runnable ticker=new Runnable(){public void run(){if(!attached)return;boolean visible=visible();float target=.1f;if(visible){long now=SystemClock.uptimeMillis();if(now-identityAt>=750){identityAt=now;refresh();}playing=Boolean.TRUE.equals(SpicyData.call(SpicyData.player(),"isPlaying"));target=playing?.65f:.1f;
         if(playing)try{PlaybackVisualizerFrame frame=PlaybackVisualizer.INSTANCE.getFrames().getValue();float mean=frame.getBass()+frame.getLowMid()+frame.getMid()+frame.getHighMid()+frame.getTreble();float loudness=20*(float)Math.log10(Math.max(.01f,mean/5));float beat=frame.getBeat();target=Math.max(.65f,Math.min(3,.5f+Math.max(0,(loudness+40)/40)*.7f+(beat>.15?beat*1.5f:0)));}catch(Throwable ignored){}
-        }boolean animated=motion(getContext());if(!animated)target=.1f;if(gpu!=null)gpu.state(visible,playing&&animated,target);if(canvas!=null)canvas.state(visible,playing&&animated,target);if(getWindowVisibility()==VISIBLE&&getVisibility()==VISIBLE&&SpicyPerformance.screenInteractive())main.postDelayed(this,com.music.spotui.desk.Desk.backdropInterval(visible?200:650));
+        }boolean animated=motion(getContext());if(!animated)target=.1f;if(gpu!=null)gpu.state(visible,playing&&animated,target);if(canvas!=null)canvas.state(visible,playing&&animated,target);if(getWindowVisibility()==VISIBLE&&getVisibility()==VISIBLE&&SpicyPerformance.screenInteractive())main.postDelayed(this,(visible?200:650));
     }};
     /**
      * Highest drift speed with lighter effects: the backdrop keeps a slow movement but no longer
@@ -86,7 +87,7 @@ public final class SpicyBackdrop extends FrameLayout implements TextureView.Surf
      * The rendered backdrop is opaque and fills the view, so while it shows, the still preview and
      * the background colour beneath it are hidden instead of being drawn and then painted over.
      */
-    private void covered(boolean covered){preview.setVisibility(covered?INVISIBLE:VISIBLE);if(covered)setBackground(null);else setBackgroundColor(SpicyPalette.seed());}
+    private void covered(boolean covered){if(canvas==null&&texture.getAlpha()==0&&covered)return;preview.setVisibility(covered?INVISIBLE:VISIBLE);if(covered)setBackground(null);else setBackgroundColor(SpicyPalette.seed());}
     protected void onLayout(boolean changed,int left,int top,int right,int bottom){super.onLayout(changed,left,top,right,bottom);if(canvas!=null&&attached){main.removeCallbacks(ticker);main.post(ticker);}}
     protected void onAttachedToWindow(){super.onAttachedToWindow();attached=true;ATTACHED.add(this);main.removeCallbacks(ticker);main.post(ticker);}
     protected void onDetachedFromWindow(){attached=false;ATTACHED.remove(this);main.removeCallbacks(ticker);if(gpu!=null)gpu.state(false,false,.1f);if(canvas!=null)canvas.state(false,false,.1f);super.onDetachedFromWindow();}

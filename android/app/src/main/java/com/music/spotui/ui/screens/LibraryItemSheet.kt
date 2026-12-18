@@ -13,12 +13,11 @@ package com.music.spotui.ui.screens
 
 import android.content.Context
 import android.content.Intent
-import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -26,31 +25,24 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -59,37 +51,23 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.text.TextRange
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.input.KeyboardCapitalization
-import androidx.compose.ui.text.input.TextFieldValue
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import androidx.navigation.NavController
 import com.bumptech.glide.integration.compose.ExperimentalGlideComposeApi
 import com.bumptech.glide.integration.compose.GlideImage
@@ -97,9 +75,11 @@ import com.metrolist.spotify.Spotify
 import com.music.spotui.data.api.Api
 import com.music.spotui.data.api.SpotifyTokenProvider
 import com.music.spotui.data.api.SpotifySync
-import com.music.spotui.ui.create.EdgeToEdgeWindow
+import com.music.spotui.stream.Lang
+import com.music.spotui.playlistedit.PlaylistEdit
+import com.music.spotui.playlistedit.PlaylistEditLogic
+import com.music.spotui.playlistedit.PlaylistVisibility
 import com.music.spotui.ui.navigation.artistRoute
-import com.music.spotui.ui.theme.AppBackground
 import com.music.spotui.ui.theme.AppPalette
 import com.music.spotui.ui.theme.ZiroRed
 import com.music.spotui.ui.theme.ZiroSurface
@@ -180,37 +160,54 @@ fun LibraryItemSheet(
         }
     }
 
-    var confirmRemove by remember { mutableStateOf(false) }
-    var editing by remember { mutableStateOf(false) }
+    // The playlist page's editing tools decide from the same lookup, so a playlist that offers
+    // Edit there offers it here too, even when the subtitle does not name the account.
+    var role by remember(item.stableKey) { mutableStateOf(playlistId?.let { PlaylistEdit.knownRole(it) }) }
+    LaunchedEffect(playlistId, "role") {
+        if (playlistId == null) return@LaunchedEffect
+        val found = PlaylistEdit.role(context, playlistId)
+        role = found
+        if (found.canEdit) owned = true
+    }
+    // Public or private, read with the listener's account; the row appears once it is known.
+    var visibility by remember(item.stableKey) { mutableStateOf(playlistId?.let { PlaylistEdit.knownVisibility(it) }) }
+    LaunchedEffect(playlistId, "visibility") {
+        if (playlistId == null) return@LaunchedEffect
+        PlaylistEdit.visibility(context, playlistId)?.let { visibility = it }
+    }
+    val canEdit = kind == RowKind.PLAYLIST && (owned || role?.canEdit == true)
+    val canAdd = kind == RowKind.PLAYLIST && (canEdit || role?.canAdd == true)
 
-    if (editing && entry != null) {
-        PlaylistDetailsEditor(
-            name = entry.value.name,
-            description = description.orEmpty(),
-            cover = entry.value.coverUri,
-            onSave = { name, text ->
-                editing = false
-                onDismiss()
-                val id = entry.value.spotifyId
-                if (name != entry.value.name) viewModel.renameEntryLocally(id, name)
-                scope.launch {
-                    val ok = SpotifyTokenProvider.ensureToken(context.applicationContext) &&
-                        Spotify.editPlaylistAttributes(
-                            id,
-                            newName = name.takeIf { it != entry.value.name },
-                            newDescription = text.takeIf { it != description.orEmpty() },
-                        ).isSuccess
-                    onMessage(if (ok) "Saved changes to $name" else "Couldn't save the changes")
-                    if (!ok && name != entry.value.name) viewModel.renameEntryLocally(id, entry.value.name)
-                }
-            },
-            onDismiss = { editing = false },
-        )
-        return
+    // Opens Add songs or Edit playlist for this row. The playlist's first songs are read first, so
+    // Add songs can mark the songs already in it and the cover art editor can offer their artwork.
+    fun openEditing(edit: Boolean) {
+        val id = playlistId ?: return
+        val current = entry ?: return
+        onDismiss()
+        scope.launch {
+            val details = if (description == null) Spotify.playlist(id).getOrNull() else null
+            val tracks = Spotify.playlistTracks(id, limit = 50).getOrNull()?.items.orEmpty().mapNotNull { it.track }
+            val target = PlaylistEdit.Target(
+                id = id,
+                name = current.value.name,
+                description = description ?: details?.description.orEmpty(),
+                cover = current.value.coverUri,
+                trackIds = tracks.map { it.id }.filter { it.isNotBlank() },
+                artwork = tracks.asSequence()
+                    .mapNotNull { track -> track.album?.images?.maxByOrNull { it.width ?: 0 }?.url }
+                    .filter { it.isNotBlank() }
+                    .distinct()
+                    .take(12)
+                    .toList(),
+            )
+            if (edit) PlaylistEdit.openEdit(target) else PlaylistEdit.openAdd(target)
+        }
     }
 
+    var confirmRemove by remember { mutableStateOf(false) }
+
     if (confirmRemove) {
-        val deleting = kind == RowKind.PLAYLIST && owned
+        val deleting = kind == RowKind.PLAYLIST && canEdit
         AlertDialog(
             onDismissRequest = { confirmRemove = false },
             containerColor = ZiroSurfaceRaised,
@@ -241,13 +238,14 @@ fun LibraryItemSheet(
         return
     }
 
-    ModalBottomSheet(
+    com.music.spotui.ui.components.AppModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         containerColor = ZiroSurface,
     ) {
-        Column(Modifier.navigationBarsPadding().padding(bottom = 10.dp)) {
-            SheetHeader(item, kind, ownerName, owned)
+        // The rows scroll when the screen is too short for all of them (car head units).
+        Column(Modifier.verticalScroll(rememberScrollState()).navigationBarsPadding().padding(bottom = 10.dp)) {
+            SheetHeader(item, kind, ownerName, canEdit)
             HorizontalDivider(color = ZiroSurfaceRaised)
             Spacer(Modifier.height(6.dp))
 
@@ -262,9 +260,31 @@ fun LibraryItemSheet(
                     onDismiss()
                 }
             }
-            if (kind == RowKind.PLAYLIST && owned) {
-                MenuRow(icon = { Icon(Icons.Outlined.Edit, null, tint = ZiroTextPrimary, modifier = Modifier.size(26.dp)) }, label = "Name & details") {
-                    editing = true
+            if (canAdd) {
+                MenuRow(icon = { Icon(Icons.Filled.Add, null, tint = ZiroTextPrimary, modifier = Modifier.size(26.dp)) }, label = Lang.t("Add songs")) {
+                    openEditing(edit = false)
+                }
+            }
+            if (canEdit) {
+                MenuRow(icon = { Icon(Icons.Outlined.Edit, null, tint = ZiroTextPrimary, modifier = Modifier.size(26.dp)) }, label = Lang.t("Edit playlist")) {
+                    openEditing(edit = true)
+                }
+            }
+            if (kind == RowKind.PLAYLIST && playlistId != null && PlaylistEditLogic.offersVisibilityChange(role, visibility)) {
+                val makePublic = visibility == PlaylistVisibility.PRIVATE
+                MenuRow(
+                    icon = {
+                        if (makePublic) {
+                            GlobeGlyph(Modifier.size(24.dp), ZiroTextPrimary)
+                        } else {
+                            Icon(Icons.Outlined.Lock, null, tint = ZiroTextPrimary, modifier = Modifier.size(26.dp))
+                        }
+                    },
+                    label = Lang.t(if (makePublic) "Make public" else "Make private"),
+                ) {
+                    onDismiss()
+                    // The sheet's scope outlives the sheet, so the change finishes after it closes.
+                    scope.launch { PlaylistEdit.setPublic(context, playlistId, makePublic) }
                 }
             }
             val pinned = isPinnedItem(item)
@@ -293,7 +313,7 @@ fun LibraryItemSheet(
                 }
             }
             when (kind) {
-                RowKind.PLAYLIST -> if (owned) {
+                RowKind.PLAYLIST -> if (canEdit) {
                     MenuRow(icon = { Icon(Icons.Outlined.Delete, null, tint = ZiroTextPrimary, modifier = Modifier.size(26.dp)) }, label = "Delete playlist") {
                         confirmRemove = true
                     }
@@ -318,6 +338,25 @@ fun LibraryItemSheet(
                     label = "Unfollow",
                 ) { confirmRemove = true }
                 RowKind.SHORTCUT -> Unit
+            }
+            val extensionKind = when (kind) {
+                RowKind.PLAYLIST -> "playlist"
+                RowKind.ALBUM -> "album"
+                RowKind.ARTIST -> "artist"
+                RowKind.SHORTCUT -> null
+            }
+            val extensionId = when (item) {
+                is LibraryUiItem.Entry -> item.value.spotifyId
+                is LibraryUiItem.Artist -> item.value.id
+            }
+            if (extensionKind != null && extensionId.isNotBlank()) {
+                com.music.spotui.ui.extensions.OrpheonMenuEntries(
+                    kind = extensionKind,
+                    uri = "spotify:$extensionKind:$extensionId",
+                    title = item.title,
+                    subtitle = item.subtitle,
+                    onDone = onDismiss,
+                )
             }
         }
     }
@@ -345,12 +384,14 @@ private fun remove(
             val id = item.value.spotifyId
             if (!deleting) viewModel.removeEntryLocally(id)
             scope.launch {
+                // Read before the request: the in-memory library changes only for this account.
+                val account = Api.HomeCache.scope(app)
                 val ok = SpotifyTokenProvider.ensureToken(app) && when (kind) {
                     RowKind.PLAYLIST -> Spotify.removePlaylist(id).isSuccess
                     else -> Spotify.removeFromLibrary(listOf("spotify:album:$id")).isSuccess
                 }
                 if (ok) {
-                    Api.HomeCache.library = Api.HomeCache.library?.filterNot { it.spotifyId == id }
+                    Api.HomeCache.editLibrary(app, account) { entries -> entries.filterNot { it.spotifyId == id } }
                     if (deleting) {
                         viewModel.removeEntryLocally(id)
                         LibraryPins.forget(app, item.stableKey)
@@ -430,6 +471,22 @@ private fun MenuRow(icon: @Composable () -> Unit, label: String, onClick: () -> 
     }
 }
 
+/** A globe outline, for the "Make public" action. */
+@Composable
+private fun GlobeGlyph(modifier: Modifier, color: Color) {
+    Canvas(modifier) {
+        val w = size.width
+        val stroke = Stroke(width = (w * 0.08f).coerceAtLeast(1.2f))
+        val r = w * 0.42f
+        val c = Offset(w / 2f, size.height / 2f)
+        drawCircle(color, r, c, style = stroke)
+        // Two meridians and the equator.
+        drawOval(color, Offset(c.x - r * 0.45f, c.y - r), androidx.compose.ui.geometry.Size(r * 0.9f, r * 2f), style = stroke)
+        drawLine(color, Offset(c.x - r, c.y), Offset(c.x + r, c.y), stroke.width)
+        drawLine(color, Offset(c.x, c.y - r), Offset(c.x, c.y + r), stroke.width)
+    }
+}
+
 /** A push pin, outlined or filled, for the pin and unpin actions and pinned rows. */
 @Composable
 fun PinGlyph(modifier: Modifier, color: Color, filled: Boolean = true) {
@@ -455,143 +512,5 @@ fun PinGlyph(modifier: Modifier, color: Color, filled: Boolean = true) {
         }
         if (filled) drawPath(head, color) else drawPath(head, color, style = Stroke(stroke, join = StrokeJoin.Round))
         drawLine(color, Offset(w * 0.30f, h * 0.70f), Offset(w * 0.08f, h * 0.92f), stroke * 1.1f, StrokeCap.Round)
-    }
-}
-
-/**
- * Full-screen editor for a playlist's name and description, laid out like the official app's
- * "Edit playlist" page, on the page background.
- */
-@OptIn(ExperimentalGlideComposeApi::class)
-@Composable
-private fun PlaylistDetailsEditor(
-    name: String,
-    description: String,
-    cover: String,
-    onSave: (String, String) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    val keyboard = LocalSoftwareKeyboardController.current
-    val focus = remember { FocusRequester() }
-    var title by remember { mutableStateOf(TextFieldValue(name, TextRange(name.length))) }
-    var about by remember(description) { mutableStateOf(description) }
-    val changed = title.text.trim().isNotEmpty() && (title.text.trim() != name || about.trim() != description.trim())
-    LaunchedEffect(Unit) {
-        delay(150)
-        runCatching { focus.requestFocus() }
-        keyboard?.show()
-    }
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false),
-    ) {
-        EdgeToEdgeWindow(resize = true)
-        Column(
-            Modifier
-                .fillMaxSize()
-                .background(AppBackground)
-                .statusBarsPadding()
-                .navigationBarsPadding()
-                .imePadding(),
-        ) {
-            Row(
-                Modifier.fillMaxWidth().height(60.dp).padding(horizontal = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                TextButton(onClick = { keyboard?.hide(); onDismiss() }) {
-                    Text("Cancel", color = ZiroTextPrimary, fontSize = 16.sp)
-                }
-                Text(
-                    "Edit playlist",
-                    color = ZiroTextPrimary,
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.Bold,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.weight(1f),
-                )
-                TextButton(
-                    enabled = changed,
-                    onClick = {
-                        keyboard?.hide()
-                        onSave(title.text.trim(), about.trim())
-                    },
-                ) {
-                    Text("Save", color = if (changed) ZiroTextPrimary else ZiroTextSecondary.copy(alpha = 0.5f), fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                }
-            }
-            Column(
-                Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 28.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                Spacer(Modifier.height(18.dp))
-                Box(
-                    Modifier.size(170.dp).clip(RoundedCornerShape(6.dp)).background(ZiroSurfaceRaised),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    if (cover.isNotBlank()) {
-                        GlideImage(model = cover, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
-                    } else {
-                        NotesMark(Modifier.size(64.dp))
-                    }
-                }
-                Spacer(Modifier.height(30.dp))
-                BasicTextField(
-                    value = title,
-                    onValueChange = { if (it.text.length <= 100) title = it },
-                    singleLine = true,
-                    cursorBrush = SolidColor(ZiroTextPrimary),
-                    textStyle = TextStyle(color = ZiroTextPrimary, fontSize = 26.sp, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center),
-                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences, imeAction = ImeAction.Next),
-                    modifier = Modifier.fillMaxWidth().focusRequester(focus),
-                    decorationBox = { inner ->
-                        Column {
-                            Box(Modifier.fillMaxWidth().padding(bottom = 8.dp), contentAlignment = Alignment.Center) { inner() }
-                            Box(Modifier.fillMaxWidth().height(1.dp).background(ZiroTextSecondary.copy(alpha = 0.5f)))
-                        }
-                    },
-                )
-                Spacer(Modifier.height(28.dp))
-                BasicTextField(
-                    value = about,
-                    onValueChange = { if (it.length <= 300) about = it },
-                    cursorBrush = SolidColor(ZiroTextPrimary),
-                    textStyle = TextStyle(color = ZiroTextPrimary, fontSize = 15.sp, lineHeight = 21.sp),
-                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences),
-                    modifier = Modifier.fillMaxWidth(),
-                    decorationBox = { inner ->
-                        Box(
-                            Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 96.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(ZiroSurfaceRaised)
-                                .border(1.dp, Color.White.copy(alpha = 0.06f), RoundedCornerShape(8.dp))
-                                .padding(14.dp),
-                        ) {
-                            if (about.isEmpty()) Text("Add an optional description", color = ZiroTextSecondary, fontSize = 15.sp)
-                            inner()
-                        }
-                    },
-                )
-                Spacer(Modifier.height(24.dp))
-            }
-        }
-    }
-}
-
-/** Two beamed notes, shown for a playlist without a picture. */
-@Composable
-private fun NotesMark(modifier: Modifier) {
-    Canvas(modifier) {
-        val stroke = size.width * 0.06f
-        val w = size.width
-        val h = size.height
-        val r = w * 0.14f
-        val c = ZiroTextSecondary
-        drawCircle(c, r, Offset(w * 0.26f, h * 0.78f), style = Stroke(stroke))
-        drawCircle(c, r, Offset(w * 0.74f, h * 0.70f), style = Stroke(stroke))
-        drawLine(c, Offset(w * 0.40f, h * 0.78f), Offset(w * 0.40f, h * 0.16f), stroke, StrokeCap.Round)
-        drawLine(c, Offset(w * 0.88f, h * 0.70f), Offset(w * 0.88f, h * 0.08f), stroke, StrokeCap.Round)
-        drawLine(c, Offset(w * 0.40f, h * 0.16f), Offset(w * 0.88f, h * 0.08f), stroke, StrokeCap.Round)
     }
 }

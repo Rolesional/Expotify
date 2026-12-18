@@ -29,6 +29,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
 /**
@@ -75,7 +76,8 @@ class HomeViewModel @Inject constructor(
             delay(1_200L)
             val cached = runCatching { repository.getCachedLikedSongs() }.getOrNull().orEmpty()
             if (cached.isNotEmpty()) {
-                SongPlayer.prefetchSongs(cached, appContext, count = 12)
+                // Only the first rows are warmed, so only they are registered.
+                SongPlayer.prefetchSongs(cached.take(12), appContext, count = 12)
             }
         }
     }
@@ -85,22 +87,38 @@ class HomeViewModel @Inject constructor(
         const val REFRESH_INTERVAL_MS: Long = 30_000L
     }
 
+    /**
+     * After a sign-in, sign-out or switch, the feeds of the previous account are dropped and
+     * loaded again for the account signed in now; loads that were running for the previous one
+     * keep nothing (see [fetchHome]).
+     */
+    private val accountRetired = Runnable {
+        viewModelScope.launch(Dispatchers.Main) {
+            _home.value = Response.Loading()
+            _artists.value = Response.Loading()
+            _albums.value = Response.Loading()
+            load(force = false)
+        }
+    }
+
     init {
-        refresh()
+        Api.HomeCache.addRetireListener(accountRetired)
+        // The first load may share the request the start-up warm-up already sent.
+        load(force = false)
+    }
+
+    override fun onCleared() {
+        Api.HomeCache.removeRetireListener(accountRetired)
+        super.onCleared()
     }
 
     /**
      * Cancels any in-flight loads and starts fresh ones for the home feed, the
-     * artists and the albums.
+     * artists and the albums. A result shared from the last few seconds is not
+     * reused, because the listener asked for new data.
      */
     fun refresh() {
-        lastRefreshStartedAt = System.currentTimeMillis()
-        homeRefresh?.cancel()
-        artistRefresh?.cancel()
-        albumRefresh?.cancel()
-        homeRefresh = fetchHome()
-        artistRefresh = fetchArtists()
-        albumRefresh = fetchAlbums()
+        load(force = true)
     }
 
     /** Refreshes when the last home answer was an error or older than five minutes. */
@@ -108,19 +126,42 @@ class HomeViewModel @Inject constructor(
         if (_home.value is Response.Error ||
             System.currentTimeMillis() - lastRefreshStartedAt >= 300_000L
         ) {
-            refresh()
+            load(force = false)
         }
     }
 
-    private fun fetchHome(): Job = viewModelScope.launch(Dispatchers.IO) {
-        repository.provideHomeFeed().collect { _home.value = it }
+    private fun load(force: Boolean) {
+        lastRefreshStartedAt = System.currentTimeMillis()
+        homeRefresh?.cancel()
+        artistRefresh?.cancel()
+        albumRefresh?.cancel()
+        homeRefresh = fetchHome(force)
+        artistRefresh = fetchArtists(force)
+        albumRefresh = fetchAlbums(force)
     }
 
-    private fun fetchArtists(): Job = viewModelScope.launch(Dispatchers.IO) {
-        repository.provideArtists().collect { _artists.value = it }
+    // Each load keeps only answers given while the account data generation it started under is
+    // still current: a value read for the previous account (from memory, the offline catalog or
+    // the network) and emitted after a sign-in, sign-out or switch is dropped. The check and the
+    // assignment run together on the main thread, where the reset after an account change runs,
+    // so a value that passed the check is never assigned after that reset (M42).
+
+    private suspend fun publishIfCurrent(generation: Long, block: () -> Unit) {
+        withContext(Dispatchers.Main.immediate) { if (Api.HomeCache.generation() == generation) block() }
     }
 
-    private fun fetchAlbums(): Job = viewModelScope.launch(Dispatchers.IO) {
-        repository.provideAlbums().collect { _albums.value = it }
+    private fun fetchHome(force: Boolean): Job = viewModelScope.launch(Dispatchers.IO) {
+        val generation = Api.HomeCache.generation()
+        repository.provideHomeFeed(force).collect { publishIfCurrent(generation) { _home.value = it } }
+    }
+
+    private fun fetchArtists(force: Boolean): Job = viewModelScope.launch(Dispatchers.IO) {
+        val generation = Api.HomeCache.generation()
+        repository.provideArtists(force).collect { publishIfCurrent(generation) { _artists.value = it } }
+    }
+
+    private fun fetchAlbums(force: Boolean): Job = viewModelScope.launch(Dispatchers.IO) {
+        val generation = Api.HomeCache.generation()
+        repository.provideAlbums(force).collect { publishIfCurrent(generation) { _albums.value = it } }
     }
 }

@@ -127,10 +127,102 @@ class ProviderOrderingStore(
         ProviderDefaults.seedFor(capability, qualityTier).takeIf { it.isNotEmpty() }
     }
 
+    /**
+     * Returns the order the listener saved for [capability] at [qualityTier], falling back to the
+     * capability-wide order, or null when neither was saved (the [ProviderDefaults] seed applies).
+     */
+    fun getSavedOrder(capability: ProviderCapability, qualityTier: String? = null): List<String>? = synchronized(lock) {
+        if (!qualityTier.isNullOrBlank()) {
+            storage.getOrder(storageKey(capability, qualityTier))?.let { return it }
+        }
+        storage.getOrder(storageKey(capability, null))
+    }
+
+    /**
+     * Sources the listener removed from the order of [capability] at [qualityTier] (see
+     * [ProviderLineup]). They stay installed but are not asked at that tier until added back.
+     */
+    fun getLeftOut(capability: ProviderCapability, qualityTier: String? = null): Set<String> = synchronized(lock) {
+        storage.getOrder(leftOutKey(capability, qualityTier))?.toSet().orEmpty()
+    }
+
+    /**
+     * Saves the sources asked at [qualityTier] for [capability] ([order]) together with the
+     * installed sources the listener keeps out of it ([leftOut]), as one change.
+     */
+    fun setLineup(
+        capability: ProviderCapability,
+        order: List<String>,
+        leftOut: Collection<String>,
+        qualityTier: String? = null,
+    ) {
+        synchronized(lock) {
+            val kept = order.distinct()
+            storage.setOrder(storageKey(capability, qualityTier), kept)
+            storage.setOrder(leftOutKey(capability, qualityTier), leftOut.distinct().filter { it !in kept })
+        }
+    }
+
+    /** Forgets the saved order and the removed sources of [capability] at [qualityTier], so the seed applies again. */
+    fun resetLineup(capability: ProviderCapability, qualityTier: String? = null) {
+        synchronized(lock) {
+            storage.clearOrder(storageKey(capability, qualityTier))
+            storage.clearOrder(leftOutKey(capability, qualityTier))
+        }
+    }
+
+    /**
+     * Places a newly installed [providerId] in every saved order for [capability] that does not
+     * list it yet: the capability-wide order and the order of each tier in [qualityTiers]. It goes
+     * right before [before] when that provider is listed after [after] (or [after] is absent), else
+     * right after [after], else at the end. Saved orders that already list [providerId] are left as
+     * the user arranged them, and tiers with no saved order keep using the [ProviderDefaults] seed.
+     * An order that lists [providerId] among its removed sources is not changed either.
+     *
+     * @return the number of saved orders that changed.
+     */
+    fun placeNewProvider(
+        capability: ProviderCapability,
+        providerId: String,
+        after: String,
+        before: String,
+        qualityTiers: Collection<String>,
+    ): Int = synchronized(lock) {
+        var changed = 0
+        for (tier in listOf<String?>(null) + qualityTiers) {
+            val key = storageKey(capability, tier)
+            val saved = storage.getOrder(key) ?: continue
+            if (providerId in saved) continue
+            if (providerId in (storage.getOrder(leftOutKey(capability, tier)) ?: emptyList())) continue
+            storage.setOrder(key, placed(saved, providerId, after, before))
+            changed++
+        }
+        changed
+    }
+
+    private fun leftOutKey(capability: ProviderCapability, qualityTier: String?): String =
+        storageKey(capability, qualityTier) + "_left_out"
+
     private fun storageKey(capability: ProviderCapability, qualityTier: String?): String =
         if (qualityTier.isNullOrBlank()) {
             "cap_${capability.name}"
         } else {
             "cap_${capability.name}_tier_${qualityTier.lowercase()}"
         }
+
+    internal companion object {
+        /** Returns [order] with [providerId] inserted by the rule described on [placeNewProvider]. */
+        fun placed(order: List<String>, providerId: String, after: String, before: String): List<String> {
+            val out = order.filter { it != providerId }.toMutableList()
+            val afterAt = out.indexOf(after)
+            val beforeAt = out.indexOf(before)
+            val at = when {
+                beforeAt >= 0 && beforeAt > afterAt -> beforeAt
+                afterAt >= 0 -> afterAt + 1
+                else -> out.size
+            }
+            out.add(at, providerId)
+            return out
+        }
+    }
 }

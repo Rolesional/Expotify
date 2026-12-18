@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -67,7 +68,6 @@ import androidx.core.graphics.drawable.toBitmap
 import com.bumptech.glide.integration.compose.ExperimentalGlideComposeApi
 import com.bumptech.glide.integration.compose.GlideImage
 import com.music.spotui.data.entity.AccountModel
-import com.music.spotui.desk.Desk
 import com.music.spotui.stream.HomeGlow
 import com.music.spotui.stream.PluginRoutes
 import com.music.spotui.stream.SettingsHome
@@ -94,68 +94,6 @@ private val Gray = Color(0xFF6B7280)
 private val Pink = Color(0xFFE2457A)
 
 /**
- * Slide-out profile drawer with the shipped signature, kept so the reflection-based desk host
- * keeps resolving this entry point. Appearance, Spotishit TV, Extensions and About open Settings there; the
- * library shortcuts it was given are no longer shown.
- */
-@Composable
-fun SpotuiProfilePanel(
-    account: AccountModel,
-    onSettings: () -> Unit,
-    onHistory: () -> Unit,
-    onRefresh: () -> Unit,
-    onAccount: () -> Unit,
-    onLikedSongs: () -> Unit,
-    onDownloads: () -> Unit,
-    onSearch: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    SpotuiProfileHub(
-        account = account,
-        onAccount = onAccount,
-        onSettings = onSettings,
-        onAppearance = onSettings,
-        onTv = onSettings,
-        onExtensions = onSettings,
-        onHistory = onHistory,
-        onRefresh = onRefresh,
-        onAbout = onSettings,
-        modifier = modifier,
-    )
-}
-
-/**
- * Overload used by the Compose shell, which also has a close action for the surrounding overlay.
- * It delegates to the shipped panel signature so the desk host keeps resolving that entry point.
- */
-@Composable
-fun SpotuiProfilePanel(
-    account: AccountModel,
-    onSettings: () -> Unit,
-    onHistory: () -> Unit,
-    onRefresh: () -> Unit,
-    onAccount: () -> Unit,
-    onLikedSongs: () -> Unit,
-    onDownloads: () -> Unit,
-    onSearch: () -> Unit,
-    onClose: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    SpotuiProfilePanel(
-        account = account,
-        onSettings = onSettings,
-        onHistory = onHistory,
-        onRefresh = onRefresh,
-        onAccount = onAccount,
-        onLikedSongs = onLikedSongs,
-        onDownloads = onDownloads,
-        onSearch = onSearch,
-        modifier = modifier,
-    )
-}
-
-
-/**
  * The profile sidebar: the account header (opens the account page), rows for Appearance,
  * Spotishit TV with its live state, Extensions, Listening history and Settings, and at the bottom
  * a slim library sync line and a one-line About entry. Rows slide in one after another.
@@ -172,6 +110,7 @@ fun SpotuiProfileHub(
     onRefresh: () -> Unit,
     onAbout: () -> Unit,
     modifier: Modifier = Modifier,
+    onReplay: () -> Unit = {},
 ) {
     val context = LocalContext.current
     var shown by remember { mutableStateOf(false) }
@@ -184,7 +123,7 @@ fun SpotuiProfileHub(
     val sources = remember {
         runCatching {
             PluginRoutes.sourceRows(context).take(2).joinToString(" › ") { it.displayName }
-        }.getOrDefault("").ifBlank { "Sources and play order" }
+        }.getOrDefault("")
     }
     val version = remember {
         runCatching {
@@ -193,11 +132,11 @@ fun SpotuiProfileHub(
     }
 
     val paired by TvSyncStore.pairedTvsFlow.collectAsState()
-    val castName by TvCast.activeName.collectAsState()
+    val castName by TvCast.tvName.collectAsState()
     LaunchedEffect(Unit) { runCatching { TvSyncStore.pairedTvs(context) } }
     val tvStatus = when {
         castName != null -> "Playing on ${TvMode.friendlyName(castName)}"
-        paired.isEmpty() -> "Play on your TV"
+        paired.isEmpty() -> ""
         paired.size == 1 -> "${TvMode.friendlyName(paired.first().tvName)} is ready"
         else -> "${paired.size} TVs ready"
     }
@@ -207,10 +146,10 @@ fun SpotuiProfileHub(
         color = ZiroBackground,
         contentColor = ZiroTextPrimary,
     ) {
-        Column(modifier = Desk.noNavigationBarsPadding(Modifier.fillMaxSize()) as Modifier) {
+        Column(modifier = Modifier.fillMaxSize().navigationBarsPadding()) {
             ProfileHeader(account = account, glow = glow, onAccount = onAccount)
             Entrance(shown, 0) {
-                HubRow("Appearance", "Style, colours, seek bar and app icon", "palette", Pink, onAppearance)
+                HubRow("Appearance", "", "palette", Pink, onAppearance)
             }
             Entrance(shown, 0) {
                 HubRow("Spotishit TV", tvStatus, "tv", Red, onTv, live = castName != null)
@@ -225,7 +164,7 @@ fun SpotuiProfileHub(
                 HubRow(
                     "Spotify accounts",
                     when (extra) {
-                        0 -> "Let extensions take turns"
+                        0 -> ""
                         1 -> "Main account + 1 more"
                         else -> "Main account + $extra more"
                     },
@@ -235,10 +174,19 @@ fun SpotuiProfileHub(
                 )
             }
             Entrance(shown, 2) {
-                HubRow("Listening history", "Everything you played lately", "history", Amber, onHistory)
+                HubRow("Listening history", "", "history", Amber, onHistory)
+            }
+            Entrance(shown, 2) {
+                HubRow(
+                    com.music.spotui.stream.Lang.t("Replay"),
+                    "",
+                    "spark",
+                    Violet,
+                    onReplay,
+                )
             }
             Entrance(shown, 3) {
-                HubRow("Settings", "Appearance, sound, playback and more", "gear", Gray, onSettings)
+                HubRow("Settings", "", "gear", Gray, onSettings)
             }
             Spacer(Modifier.weight(1f))
             Entrance(shown, 4) {
@@ -481,14 +429,17 @@ private fun HubRow(
                 Text(title, color = ZiroTextPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
                 if (live) LivePill()
             }
-            Text(
-                subtitle,
-                color = ZiroTextSecondary,
-                fontSize = 13.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(top = 2.dp),
-            )
+            // Only live state is shown under a title; a blank subtitle leaves the row a single line.
+            if (subtitle.isNotBlank()) {
+                Text(
+                    subtitle,
+                    color = ZiroTextSecondary,
+                    fontSize = 13.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+            }
         }
         Text("›", color = ZiroTextSecondary, fontSize = 20.sp, modifier = Modifier.padding(start = 8.dp))
     }

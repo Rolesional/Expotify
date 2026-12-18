@@ -12,7 +12,7 @@
 package com.music.spotui.ui.create
 
 import android.view.WindowManager
-import android.widget.Toast
+import com.music.spotui.stream.Lang
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloat
@@ -111,6 +111,9 @@ object CreateFlow {
     var ai by mutableStateOf(false)
     var defaultName by mutableStateOf("My playlist")
 
+    /** The playlist file being imported, or null when the import screen is closed. */
+    var importUri by mutableStateOf<android.net.Uri?>(null)
+
     /** Increases after a playlist is created, so the Library can reload its list. */
     var revision by mutableIntStateOf(0)
 
@@ -135,6 +138,11 @@ object CreateFlow {
 /** Draws whichever part of the create flow is open. Placed once at the root of the app. */
 @Composable
 fun CreateFlowHost(navController: NavController) {
+    // The system file picker for "Import from file". Several providers label CSV files as plain
+    // text or as a generic binary type, so those types are offered too.
+    val pickFile = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.OpenDocument(),
+    ) { uri -> if (uri != null) CreateFlow.importUri = uri }
     if (CreateFlow.menu) {
         CreateMenu(
             onPlaylist = {
@@ -145,7 +153,32 @@ fun CreateFlowHost(navController: NavController) {
                 CreateFlow.menu = false
                 CreateFlow.ai = true
             },
+            onImport = {
+                CreateFlow.menu = false
+                runCatching { pickFile.launch(ImportMimeTypes) }.onFailure {
+                    com.music.spotui.update.AppNotice.error(Lang.t("No file picker is available on this device."))
+                }
+            },
             onDismiss = { CreateFlow.menu = false },
+        )
+    }
+    CreateFlow.importUri?.let { uri ->
+        val context = LocalContext.current
+        val player: com.music.spotui.ui.viewmodel.PlayerViewModel = androidx.hilt.navigation.compose.hiltViewModel()
+        ImportPlaylistScreen(
+            uri = uri,
+            onSaved = { id, name ->
+                CreateFlow.importUri = null
+                CreateFlow.revision++
+                navController.navigate(playlistRoute(id, name))
+            },
+            onPlay = { songs, index ->
+                val song = songs[index]
+                player.updateQueue(songs)
+                player.updateSongState(song.coverUri, song.title, song.singer, true, song.id, index, song.album)
+                com.music.spotui.di.SongPlayer.playSong(song.url, context)
+            },
+            onDismiss = { CreateFlow.importUri = null },
         )
     }
     if (CreateFlow.naming) {
@@ -186,6 +219,17 @@ private val CardColor = Color(0xFF262626)
 private val RowIconColor = Color(0xFF3A3A3A)
 private val Muted = Color(0xFFB3B3B3)
 
+/** Document types offered by the file picker for playlist imports. */
+private val ImportMimeTypes = arrayOf(
+    "text/csv",
+    "text/comma-separated-values",
+    "text/tab-separated-values",
+    "text/plain",
+    "application/csv",
+    "application/vnd.ms-excel",
+    "application/octet-stream",
+)
+
 /** Makes a full-screen dialog window draw edge to edge without the platform dim. */
 @Composable
 internal fun EdgeToEdgeWindow(resize: Boolean) {
@@ -218,7 +262,7 @@ internal fun glowColor(): Color {
  * create a playlist. The page behind stays as it is; a tap anywhere outside the card closes it.
  */
 @Composable
-private fun CreateMenu(onPlaylist: () -> Unit, onAi: () -> Unit, onDismiss: () -> Unit) {
+private fun CreateMenu(onPlaylist: () -> Unit, onAi: () -> Unit, onImport: () -> Unit, onDismiss: () -> Unit) {
     var shown by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     LaunchedEffect(Unit) { shown = true }
@@ -273,6 +317,12 @@ private fun CreateMenu(onPlaylist: () -> Unit, onAi: () -> Unit, onDismiss: () -
                         badge = true,
                         icon = { SparkleGlyph(Modifier.size(28.dp), Color.White) },
                         onClick = { close(onAi) },
+                    )
+                    MenuRow(
+                        title = Lang.t("Import from file"),
+                        subtitle = Lang.t("Turn a CSV export from another service into a playlist"),
+                        icon = { ImportGlyph(Modifier.size(28.dp)) },
+                        onClick = { close(onImport) },
                     )
                 }
             }
@@ -357,6 +407,30 @@ internal fun DrawScope.drawSparkle(color: Color) {
     star(w * 0.84f, size.height * 0.18f, w * 0.17f)
 }
 
+/** A document with an arrow into it, the import option's icon. */
+@Composable
+private fun ImportGlyph(modifier: Modifier) {
+    Canvas(modifier) {
+        val stroke = 2.2.dp.toPx()
+        val w = size.width
+        val h = size.height
+        val fold = w * 0.22f
+        val page = Path().apply {
+            moveTo(w * 0.22f, h * 0.06f)
+            lineTo(w * 0.78f - fold, h * 0.06f)
+            lineTo(w * 0.78f, h * 0.06f + fold)
+            lineTo(w * 0.78f, h * 0.94f)
+            lineTo(w * 0.22f, h * 0.94f)
+            close()
+        }
+        drawPath(page, Color.White, style = Stroke(stroke, join = androidx.compose.ui.graphics.StrokeJoin.Round))
+        val cx = w * 0.5f
+        drawLine(Color.White, Offset(cx, h * 0.34f), Offset(cx, h * 0.74f), stroke, StrokeCap.Round)
+        drawLine(Color.White, Offset(cx - w * 0.14f, h * 0.60f), Offset(cx, h * 0.74f), stroke, StrokeCap.Round)
+        drawLine(Color.White, Offset(cx + w * 0.14f, h * 0.60f), Offset(cx, h * 0.74f), stroke, StrokeCap.Round)
+    }
+}
+
 /** A beamed pair of music notes, the plain playlist option's icon. */
 @Composable
 private fun NoteGlyph(modifier: Modifier) {
@@ -403,7 +477,7 @@ private fun NamePlaylistScreen(initial: String, onCreated: (String, String) -> U
         keyboard?.show()
     }
 
-    fun create() {
+    fun create(designCover: Boolean = false) {
         val name = value.text.trim().ifEmpty { initial }
         if (creating) return
         creating = true
@@ -418,8 +492,14 @@ private fun NamePlaylistScreen(initial: String, onCreated: (String, String) -> U
                 error = "Couldn't create the playlist. Check your connection and try again."
             } else {
                 keyboard?.hide()
-                Toast.makeText(context, "Playlist created", Toast.LENGTH_SHORT).show()
+                com.music.spotui.update.AppNotice.success(Lang.t("Playlist created"))
                 onCreated(id, name)
+                if (designCover) {
+                    // The cover art editor opens over the new playlist's page and uploads on Save.
+                    com.music.spotui.playlistedit.PlaylistEdit.openCoverEditor(
+                        com.music.spotui.playlistedit.PlaylistEdit.Target(id = id, name = name, description = "", cover = "", trackIds = emptyList()),
+                    )
+                }
             }
         }
     }
@@ -519,6 +599,23 @@ private fun NamePlaylistScreen(initial: String, onCreated: (String, String) -> U
                             Text("Create", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
                         }
                     }
+                }
+                Spacer(Modifier.height(18.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .clickable(enabled = !creating, role = Role.Button) { create(designCover = true) }
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                ) {
+                    SparkleGlyph(Modifier.size(16.dp), Color.White.copy(alpha = 0.85f))
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        Lang.t("Create and design a cover"),
+                        color = Color.White.copy(alpha = 0.85f),
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
                 }
             }
         }

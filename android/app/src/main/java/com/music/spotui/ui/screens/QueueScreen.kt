@@ -38,13 +38,41 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextAlign
+import com.music.spotui.queue.QueueTools
+import com.music.spotui.stream.Lang
+import com.music.spotui.update.AppNotice
+import kotlinx.coroutines.launch
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.contentColorFor
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
@@ -101,6 +129,7 @@ import com.music.spotui.stream.PlayerContextLink
 import com.music.spotui.stream.QueueActions
 import com.music.spotui.stream.SleepTimer
 import com.music.spotui.ui.theme.AppPalette
+import com.music.spotui.ui.components.InWindowBottomSheet
 import com.music.spotui.ui.viewmodel.PlayerViewModel
 import kotlinx.coroutines.delay
 
@@ -130,15 +159,21 @@ fun QueueScreen(navController: NavController) {
     }
 }
 
-/** The play queue as a sheet over Now Playing, like the official app's queue. */
-@OptIn(ExperimentalMaterial3Api::class)
+/**
+ * The play queue as a sheet over Now Playing, like the official app's queue.
+ *
+ * The App shell draws it above the screens while Now Playing is shown. It is drawn in the
+ * activity window ([InWindowBottomSheet]) rather than in a separate window, which saves a full
+ * set of window buffers while the queue is open.
+ */
 @Composable
 fun QueueSheet(navController: NavController, onDismiss: () -> Unit) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    ModalBottomSheet(
+    InWindowBottomSheet(
         onDismissRequest = onDismiss,
-        sheetState = sheetState,
         containerColor = SheetColor,
+        // The colour the sheet's content inherited when it was hosted inside Now Playing, which
+        // sits in the shell Scaffold on the theme background.
+        contentColor = contentColorFor(MaterialTheme.colorScheme.background),
         shape = RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp),
     ) {
         Box(modifier = Modifier.fillMaxWidth().fillMaxHeight(0.9f)) {
@@ -155,6 +190,8 @@ private data class QueueRow(val song: SongsModel, val ticket: Long, val position
 @OptIn(ExperimentalGlideComposeApi::class)
 @Composable
 private fun QueueContent(navController: NavController, onClose: () -> Unit) {
+    // The queue's search, selection and edits are not part of the saved state.
+    com.music.spotui.ui.HiddenUiRelease.KeepWhile(true, "queue")
     val context = LocalContext.current
     val vm: PlayerViewModel = hiltViewModel()
     val queue = vm.queue.value
@@ -189,6 +226,11 @@ private fun QueueContent(navController: NavController, onClose: () -> Unit) {
     var editing by remember { mutableStateOf(false) }
     val selected = remember { mutableStateListOf<String>() }
     var timerOpen by remember { mutableStateOf(false) }
+    // Search inside the queue, and the Save as playlist dialog.
+    var searching by remember { mutableStateOf(false) }
+    var query by remember { mutableStateOf("") }
+    var moreOpen by remember { mutableStateOf(false) }
+    var saveOpen by remember { mutableStateOf(false) }
     val accent = Color(AppPalette.toArgb())
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -214,10 +256,44 @@ private fun QueueContent(navController: NavController, onClose: () -> Unit) {
                 }
                 QueueDeviceLine(context, accent)
             }
+            if (!editing) {
+                QueueRoundButton(
+                    label = Lang.t("Search the queue"),
+                    active = searching,
+                    onClick = {
+                        searching = !searching
+                        if (!searching) query = ""
+                    },
+                ) { tint -> Icon(Icons.Default.Search, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp)) }
+                Box {
+                    QueueRoundButton(label = Lang.t("More options"), active = false, onClick = { moreOpen = true }) { tint ->
+                        Icon(Icons.Default.MoreVert, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp))
+                    }
+                    DropdownMenu(expanded = moreOpen, onDismissRequest = { moreOpen = false }, shape = RoundedCornerShape(14.dp)) {
+                        DropdownMenuItem(
+                            text = { Text(Lang.t("Save as playlist")) },
+                            leadingIcon = { Icon(Icons.Default.Add, contentDescription = null) },
+                            enabled = current != null,
+                            onClick = {
+                                moreOpen = false
+                                saveOpen = true
+                            },
+                        )
+                    }
+                }
+                Spacer(Modifier.width(6.dp))
+            }
             QueuePill(if (editing) "Done" else "Edit", filled = editing) {
                 editing = !editing
                 selected.clear()
+                if (editing) {
+                    searching = false
+                    query = ""
+                }
             }
+        }
+        if (searching) {
+            QueueSearchField(query = query, onQuery = { query = it }, onClose = { searching = false; query = "" })
         }
 
         val listState = rememberLazyListState()
@@ -235,6 +311,12 @@ private fun QueueContent(navController: NavController, onClose: () -> Unit) {
             }
         }
         val offlineUnavailableIds = com.music.spotui.ui.components.rememberOfflineUnavailableTrackIds(allQueueSongs)
+        // While a search is typed, only matching rows show and reordering is off, because a
+        // drag across hidden rows would not show where the song lands.
+        val filtering = searching && query.isNotBlank()
+        val manualShown = if (filtering) manualOrder.filter { QueueTools.matches(it.song, query) } else manualOrder
+        val contextShown = if (filtering) contextOrder.filter { QueueTools.matches(it.song, query) } else contextOrder
+        val currentShown = current != null && (!filtering || QueueTools.matches(current, query))
 
         fun dragHandle(row: QueueRow, list: MutableList<QueueRow>): Modifier = Modifier.pointerInput(row.key, manualRows, contextRows) {
             detectDragGestures(
@@ -268,7 +350,7 @@ private fun QueueContent(navController: NavController, onClose: () -> Unit) {
         }
 
         LazyColumn(state = listState, modifier = Modifier.weight(1f).fillMaxWidth()) {
-            if (current != null) {
+            if (current != null && currentShown) {
                 item(key = "now") {
                     QueueTrackRow(
                         song = current,
@@ -295,31 +377,66 @@ private fun QueueContent(navController: NavController, onClose: () -> Unit) {
                     )
                 }
             }
-            if (manualOrder.isNotEmpty()) {
+            if (manualShown.isNotEmpty()) {
                 item(key = "manual-head") {
-                    QueueSection("Next in queue", action = "Clear queue") { PlaybackQueue.clearManual(); version++ }
+                    if (filtering) {
+                        QueueSection(Lang.t("Next in queue"))
+                    } else {
+                        QueueSection("Next in queue", action = "Clear queue") { PlaybackQueue.clearManual(); version++ }
+                    }
                 }
-                itemsIndexed(manualOrder, key = { _, row -> row.key }) { _, row ->
+                itemsIndexed(manualShown, key = { _, row -> row.key }) { _, row ->
                     QueueEditableRow(
-                        row, editing, selected, draggingKey, dragOffset, dragHandle(row, manualOrder),
+                        row, editing, selected, draggingKey, dragOffset,
+                        if (filtering) Modifier else dragHandle(row, manualOrder),
+                        showHandle = !filtering,
                         offlineUnavailable = row.song.id in offlineUnavailableIds,
                     ) {
                         PlaybackQueue.playManual(row.ticket)
                     }
                 }
             }
-            if (contextOrder.isNotEmpty()) {
+            if (contextShown.isNotEmpty()) {
                 item(key = "context-head") {
                     val from = PlayerContextLink.title(vm.currentSongAlbum.value).ifBlank { "your music" }
                     QueueSection("Next from: $from")
                 }
-                itemsIndexed(contextOrder, key = { _, row -> row.key }) { _, row ->
+                itemsIndexed(contextShown, key = { _, row -> row.key }) { _, row ->
                     QueueEditableRow(
-                        row, editing, selected, draggingKey, dragOffset, dragHandle(row, contextOrder),
+                        row, editing, selected, draggingKey, dragOffset,
+                        if (filtering) Modifier else dragHandle(row, contextOrder),
+                        showHandle = !filtering,
                         offlineUnavailable = row.song.id in offlineUnavailableIds,
                     ) {
                         vm.updateSongState(row.song.coverUri, row.song.title, row.song.singer, true, row.song.id, row.position, row.song.album)
+                        // A queue row tap is the listener's choice (see SongPlayer.playSong).
+                        SongPlayer.markNextPlayOrigin("user")
                         SongPlayer.playSong(row.song.url, context)
+                    }
+                }
+            }
+            if (filtering && !currentShown && manualShown.isEmpty() && contextShown.isEmpty()) {
+                item(key = "no-match") {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 32.dp, vertical = 40.dp),
+                    ) {
+                        Icon(Icons.Default.Search, contentDescription = null, tint = Muted, modifier = Modifier.size(36.dp))
+                        Text(
+                            Lang.t("No songs in the queue match “{}”").replace("{}", query.trim()),
+                            color = Color.White,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(top = 12.dp),
+                        )
+                        Text(
+                            Lang.t("Try a title, an artist or an album."),
+                            color = Muted,
+                            fontSize = 14.sp,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(top = 4.dp),
+                        )
                     }
                 }
             }
@@ -389,7 +506,7 @@ private fun QueueContent(navController: NavController, onClose: () -> Unit) {
                 }
                 QueueTile(repeat.label, repeat != com.music.spotui.di.TrackRepeat.OFF, accent, Modifier.weight(1f), icon = { tint ->
                     Icon(
-                        painterResource(if (repeat == com.music.spotui.di.TrackRepeat.ONCE) R.drawable.ic_repeat_one else R.drawable.ic_repeat),
+                        painterResource(repeatIcon(repeat)),
                         contentDescription = null,
                         tint = tint,
                         modifier = Modifier.size(22.dp),
@@ -410,6 +527,158 @@ private fun QueueContent(navController: NavController, onClose: () -> Unit) {
     if (timerOpen) {
         SleepTimerSheet(onDismiss = { timerOpen = false })
     }
+    if (saveOpen) {
+        val contextTitle = PlayerContextLink.title(vm.currentSongAlbum.value).ifBlank { "" }
+        val songs = buildList {
+            if (current != null) add(current)
+            manualRows.forEach { add(it.song) }
+            contextRows.forEach { add(it.song) }
+        }
+        SaveQueueDialog(
+            suggested = QueueTools.suggestedName(contextTitle),
+            songs = songs,
+            onDismiss = { saveOpen = false },
+        )
+    }
+}
+
+/** A small round header button of the queue sheet. */
+@Composable
+private fun QueueRoundButton(label: String, active: Boolean, onClick: () -> Unit, icon: @Composable (Color) -> Unit) {
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .padding(end = 6.dp)
+            .size(38.dp)
+            .clip(CircleShape)
+            .background(if (active) Color.White else TileColor)
+            .clickable(onClickLabel = label, onClick = onClick)
+            .semantics { contentDescription = label },
+    ) { icon(if (active) Color.Black else Color.White) }
+}
+
+/** The search field shown under the queue header. It takes focus when it opens. */
+@Composable
+private fun QueueSearchField(query: String, onQuery: (String) -> Unit, onClose: () -> Unit) {
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 16.dp, end = 16.dp, bottom = 8.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(TileColor)
+            .padding(start = 14.dp, end = 4.dp),
+    ) {
+        Icon(Icons.Default.Search, contentDescription = null, tint = Muted, modifier = Modifier.size(20.dp))
+        Box(modifier = Modifier.weight(1f).padding(horizontal = 10.dp, vertical = 14.dp)) {
+            if (query.isEmpty()) {
+                Text(Lang.t("Search the queue"), color = Muted, fontSize = 15.sp, maxLines = 1)
+            }
+            BasicTextField(
+                value = query,
+                onValueChange = onQuery,
+                singleLine = true,
+                textStyle = TextStyle(color = Color.White, fontSize = 15.sp),
+                cursorBrush = SolidColor(Color(AppPalette.toArgb())),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                modifier = Modifier.fillMaxWidth().focusRequester(focus),
+            )
+        }
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(40.dp)
+                .clip(CircleShape)
+                .clickable(onClickLabel = Lang.t("Close search"), onClick = onClose),
+        ) {
+            Icon(Icons.Default.Close, contentDescription = Lang.t("Close search"), tint = Muted, modifier = Modifier.size(20.dp))
+        }
+    }
+}
+
+/**
+ * Asks for a playlist name and saves the queue to the library. Songs that are files on the
+ * phone cannot join a catalog playlist; the result notice says how many were left out.
+ */
+@Composable
+private fun SaveQueueDialog(suggested: String, songs: List<SongsModel>, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var name by remember { mutableStateOf(TextFieldValue(suggested, TextRange(0, suggested.length))) }
+    var saving by remember { mutableStateOf(false) }
+    val catalog = remember(songs) { songs.count { QueueTools.trackIdOf(it) != null } }
+    val focus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
+    AlertDialog(
+        onDismissRequest = { if (!saving) onDismiss() },
+        containerColor = TileColor,
+        titleContentColor = Color.White,
+        textContentColor = Muted,
+        title = { Text(Lang.t("Save as playlist"), fontWeight = FontWeight.Bold) },
+        text = {
+            Column {
+                Text(
+                    when {
+                        catalog == 0 -> Lang.t("None of these songs can be added to a playlist.")
+                        catalog == songs.size -> if (catalog == 1) Lang.t("1 song will be saved.") else Lang.t("{} songs will be saved.").replace("{}", catalog.toString())
+                        else -> Lang.t("{} songs will be saved. Files on this phone can't be added to a playlist.").replace("{}", catalog.toString())
+                    },
+                    fontSize = 14.sp,
+                )
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    singleLine = true,
+                    enabled = !saving,
+                    label = { Text(Lang.t("Playlist name")) },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = Color.White,
+                        unfocusedTextColor = Color.White,
+                        focusedBorderColor = Color(AppPalette.toArgb()),
+                        cursorColor = Color(AppPalette.toArgb()),
+                        focusedLabelColor = Color(AppPalette.toArgb()),
+                    ),
+                    modifier = Modifier.fillMaxWidth().padding(top = 14.dp).focusRequester(focus),
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !saving && catalog > 0 && name.text.isNotBlank(),
+                onClick = {
+                    saving = true
+                    scope.launch {
+                        val result = QueueTools.saveAsPlaylist(context.applicationContext, name.text, songs)
+                        saving = false
+                        when {
+                            result.error != null -> AppNotice.error(result.error)
+                            result.leftOut > 0 -> AppNotice.success(
+                                Lang.t("Saved {} songs. {} files on this phone were left out.")
+                                    .replaceFirst("{}", result.saved.toString())
+                                    .replaceFirst("{}", result.leftOut.toString()),
+                            )
+                            else -> AppNotice.success(
+                                if (result.saved == 1) Lang.t("Saved 1 song to “{}”").replace("{}", name.text.trim())
+                                else Lang.t("Saved {} songs to “{}”").replaceFirst("{}", result.saved.toString()).replaceFirst("{}", name.text.trim()),
+                            )
+                        }
+                        if (result.error == null) onDismiss()
+                    }
+                },
+            ) {
+                if (saving) {
+                    CircularProgressIndicator(strokeWidth = 2.dp, color = Color.White, modifier = Modifier.size(18.dp))
+                } else {
+                    Text(Lang.t("Save"), color = Color.White, fontWeight = FontWeight.Bold)
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(enabled = !saving, onClick = onDismiss) { Text(Lang.t("Cancel"), color = Muted) }
+        },
+    )
 }
 
 /** The output the music plays on: a paired TV, Bluetooth, headphones or this phone. */
@@ -485,6 +754,7 @@ private fun QueueEditableRow(
     draggingKey: String?,
     dragOffset: Float,
     handle: Modifier,
+    showHandle: Boolean = true,
     offlineUnavailable: Boolean = false,
     onPlay: () -> Unit,
 ) {
@@ -525,13 +795,15 @@ private fun QueueEditableRow(
                 }
             },
             trailing = {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(44.dp)
-                        .then(handle)
-                        .semantics { contentDescription = "Drag to move ${row.song.title}" },
-                ) { HandleGlyph(Muted) }
+                if (showHandle) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(44.dp)
+                            .then(handle)
+                            .semantics { contentDescription = "Drag to move ${row.song.title}" },
+                    ) { HandleGlyph(Muted) }
+                }
             },
         )
     }
@@ -640,7 +912,7 @@ private fun QueueTile(
 /** Sleep timer choices, opened from the queue's Timer tile. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SleepTimerSheet(onDismiss: () -> Unit) {
+internal fun SleepTimerSheet(onDismiss: () -> Unit) {
     val context = LocalContext.current
     val accent = Color(AppPalette.toArgb())
     var mode by remember { mutableIntStateOf(SleepTimer.mode()) }
@@ -654,7 +926,7 @@ private fun SleepTimerSheet(onDismiss: () -> Unit) {
         }
     }
     fun refresh() { mode = SleepTimer.mode(); left = SleepTimer.remainingMs() }
-    ModalBottomSheet(
+    com.music.spotui.ui.components.AppModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = SheetColor,

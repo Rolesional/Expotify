@@ -222,6 +222,30 @@ class PluginDispatcherMissCooldownTest {
     }
 
     @Test
+    fun pinnedFailuresSayWhyInsteadOfClaimingTheTrackIsMissing() {
+        fun reported(code: Int, userMessage: String? = null) = com.music.spotui.plugin.host.PluginHostError.PluginReported(
+            "ext",
+            PluginError(code = code, message = "detail", userMessage = userMessage),
+        )
+        assertEquals(
+            "Cyan is receiving too many requests right now",
+            PluginDispatcher.pinnedFailureMessage("Cyan", reported(PluginContract.ErrorCode.ERROR_RATE_LIMITED)),
+        )
+        assertEquals(
+            "Cyan could not be reached",
+            PluginDispatcher.pinnedFailureMessage("Cyan", reported(PluginContract.ErrorCode.ERROR_NETWORK)),
+        )
+        assertEquals(
+            "Cyan doesn't have this track",
+            PluginDispatcher.pinnedFailureMessage("Cyan", reported(PluginContract.ErrorCode.ERROR_NOT_FOUND)),
+        )
+        assertEquals(
+            "Sign in first",
+            PluginDispatcher.pinnedFailureMessage("Cyan", reported(PluginContract.ErrorCode.ERROR_AUTH_REQUIRED, "Sign in first")),
+        )
+    }
+
+    @Test
     fun onlyAnswersAboutTheTrackItselfAreRemembered() {
         fun reported(code: Int, message: String, provider: String = "ext") = com.music.spotui.plugin.host.PluginHostError.PluginReported(
             provider,

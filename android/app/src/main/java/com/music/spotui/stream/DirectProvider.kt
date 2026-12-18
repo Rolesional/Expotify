@@ -95,17 +95,31 @@ internal class DirectProvider : BuiltInProvider {
             }
         }
 
+    /**
+     * Saves the song at Direct's place in the Downloads order: a complete Direct playback copy
+     * when there is one (no new request is needed for it), else the track Direct is playing.
+     * Sources ahead of Direct in the order were asked first, so a lossless source keeps priority
+     * over these decoded copies. Returns null when Direct has nothing to save for the song.
+     */
     override suspend fun downloadClaimed(track: TrackDescriptor): PluginHostResult<Boolean>? {
         val job = PluginRoutes.downloadJob(track.spotishitTrackId) ?: return null
+        if (withContext(Dispatchers.IO) { DownloadReuse.saveNow(job.context, job.song) }) {
+            return PluginHostResult.Success(true)
+        }
         // The Direct save entry point captures only the track that Direct is playing, as the
         // shipped download route checks before calling it.
         if (SongPlayer.currentSource != "Direct" || SongPlayer.currentRequest != job.song.url) return null
         val committed = CompletableDeferred<Boolean>()
         val accepted = withContext(Dispatchers.Main) {
-            DirectSave.start(job.context, job.song) { saved: Boolean ->
-                committed.complete(saved)
-                Unit
-            }
+            // Direct saves a decoded copy of the playing stream, which is not a lossless source.
+            val recorded = com.music.spotui.downloads.DownloadSources.recordingCallback(
+                job.context, job.song.url, ProviderDefaults.DIRECT_ID, false,
+                { saved: Boolean ->
+                    committed.complete(saved)
+                    Unit
+                },
+            )
+            DirectSave.start(job.context, job.song, recorded)
         }
         if (!accepted) return null
         val saved = withTimeoutOrNull(DOWNLOAD_TIMEOUT_MS) { committed.await() } ?: false

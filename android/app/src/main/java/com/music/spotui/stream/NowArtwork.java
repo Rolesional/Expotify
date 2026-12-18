@@ -106,7 +106,11 @@ public final class NowArtwork {
             try {
                 com.bumptech.glide.RequestBuilder cachedHiRes =
                         (com.bumptech.glide.RequestBuilder) PlaybackArtwork.configureForCompose(base.clone().load(hiRes));
-                cachedHiRes = (com.bumptech.glide.RequestBuilder) cachedHiRes.onlyRetrieveFromCache(true).dontAnimate();
+                // The stand-in is only needed when the list-size copy is not on disk. At low
+                // priority it is read after the list-size copies queued with it, so a row whose
+                // own copy is cached shows it without first decoding the larger file.
+                cachedHiRes = (com.bumptech.glide.RequestBuilder) cachedHiRes.onlyRetrieveFromCache(true).dontAnimate()
+                        .priority(com.bumptech.glide.Priority.LOW);
                 return withCachedVariants(base.thumbnail(cachedHiRes), model);
             } catch (Exception unavailable) {
                 return base;
@@ -129,9 +133,9 @@ public final class NowArtwork {
     }
 
     /**
-     * Preloads both the list/mini-player cover URL and the 640 px Now Playing cover URL into
-     * Glide's cache for the current and next queued tracks so Now Playing displays artwork
-     * immediately on open and on track transitions.
+     * Downloads both the list/mini-player cover URL and the 640 px Now Playing cover URL into
+     * Glide's disk cache for the current and next queued tracks so Now Playing displays artwork
+     * without a network request on open and on track transitions.
      */
     public static void preload(android.content.Context context, Object... models) {
         if (context == null || models == null) return;
@@ -147,16 +151,14 @@ public final class NowArtwork {
                 if (com.music.spotui.update.NetworkNotice.isPoorOrOffline(app)) return;
                 com.bumptech.glide.RequestManager manager = com.bumptech.glide.Glide.with(app);
                 boolean unmetered = com.music.spotui.cache.BackgroundBudget.conditions(app).getUnmetered();
-                boolean diskOnly = com.music.spotui.cache.BackgroundBudget.lowEndDevice(app)
-                        && !com.music.spotui.lyrics.SpicyPerformance.analyze();
                 for (Object model : models) {
                     if (model == null) continue;
                     String raw = model.toString();
                     if (raw.isEmpty()) continue;
-                    preload(manager, raw, diskOnly);
+                    preload(manager, raw);
                     String hiRes = large(model);
                     if (unmetered && hiRes != null && !hiRes.equals(raw)) {
-                        preload(manager, hiRes, diskOnly);
+                        preload(manager, hiRes);
                     }
                 }
             } catch (Throwable ignored) { }
@@ -168,11 +170,12 @@ public final class NowArtwork {
         }
     }
 
-    private static void preload(com.bumptech.glide.RequestManager manager, String url, boolean diskOnly) {
-        if (diskOnly) {
-            manager.downloadOnly().load(url).preload();
-        } else {
-            ((com.bumptech.glide.RequestBuilder) PlaybackArtwork.configure(manager.load(url))).preload();
-        }
+    /**
+     * Stores the encoded image only. Every screen requests artwork at its own size and with its
+     * own decoding options, so a full-size decoded copy in the memory cache would never be reused;
+     * it only displaced covers that are on screen. The screen's own request decodes the stored file.
+     */
+    private static void preload(com.bumptech.glide.RequestManager manager, String url) {
+        manager.downloadOnly().load(url).preload();
     }
 }

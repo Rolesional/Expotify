@@ -33,6 +33,10 @@ final class SpicyCanvas extends View implements Choreographer.FrameCallback {
     private final RenderNode node=new RenderNode("SpicyBackdropCanvas");
     private final Paint paint=new Paint();
     private final Runnable failure;
+    /** Told whether the canvas currently covers the whole view with an opaque picture. */
+    interface Coverage{void covered(boolean covered);}
+    private final Coverage coverage;
+    private boolean reported;
     private RuntimeShader shader;
     private SpicyArt.Entry current,next;
     private boolean active,playing,failed,queued;
@@ -45,8 +49,8 @@ final class SpicyCanvas extends View implements Choreographer.FrameCallback {
     long frames;
     private final Runnable suspend=new Runnable(){public void run(){if(!active)discard();}};
 
-    SpicyCanvas(Context context,Runnable failure){
-        super(context);this.failure=failure;setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);setFocusable(false);setClickable(false);node.setUseCompositingLayer(true,null);if(Build.VERSION.SDK_INT>=33){shader=new RuntimeShader(SpicyCanvasShader.source());}else{failed=true;}main.postDelayed(suspend,3000);
+    SpicyCanvas(Context context,Runnable failure,Coverage coverage){
+        super(context);this.failure=failure;this.coverage=coverage;setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);setFocusable(false);setClickable(false);node.setUseCompositingLayer(true,null);if(Build.VERSION.SDK_INT>=33){shader=new RuntimeShader(SpicyCanvasShader.source());}else{failed=true;}main.postDelayed(suspend,3000);
     }
     void image(SpicyArt.Entry entry){next=entry;if(active&&!failed)invalidate();}
     void state(boolean visible,boolean playing,float target){
@@ -61,10 +65,22 @@ final class SpicyCanvas extends View implements Choreographer.FrameCallback {
         if(Build.VERSION.SDK_INT<33)return;
         shader.setInputBuffer("u_previous",bitmap(previous.blurred));shader.setInputBuffer("u_current",bitmap(current.blurred));shader.setFloatUniform("u_previousSize",previous.blurred.getWidth(),previous.blurred.getHeight());shader.setFloatUniform("u_currentSize",current.blurred.getWidth(),current.blurred.getHeight());
     }
-    private void discard(){node.discardDisplayList();paint.setShader(null);shader=null;current=null;hasImage=false;}
+    private void discard(){node.discardDisplayList();paint.setShader(null);shader=null;current=null;hasImage=false;report(false);}
+    /**
+     * Passes a change of coverage on after the current frame, so views beneath are not changed
+     * while this one draws.
+     */
+    private void report(boolean covered){if(reported==covered)return;reported=covered;main.post(()->{if(reported==covered)coverage.covered(covered);});}
     protected void onSizeChanged(int width,int height,int oldWidth,int oldHeight){super.onSizeChanged(width,height,oldWidth,oldHeight);float scale=320f/Math.max(1,Math.max(width,height));renderWidth=Math.max(1,Math.round(width*scale));renderHeight=Math.max(1,Math.round(height*scale));node.setPosition(0,0,renderWidth,renderHeight);invalidate();}
     protected void onDraw(Canvas canvas){
-        super.onDraw(canvas);if(!active||failed||getWidth()<=0||getHeight()<=0)return;
+        super.onDraw(canvas);
+        if(!active||failed||getWidth()<=0||getHeight()<=0){
+            // While paused, the last picture stays on screen until it is discarded, so the views
+            // beneath, which are hidden while it covers them, are never seen missing.
+            if(!failed&&hasImage&&node.hasDisplayList()&&getWidth()>0&&getHeight()>0){int saved=canvas.save();canvas.scale((float)getWidth()/renderWidth,(float)getHeight()/renderHeight);canvas.drawRenderNode(node);canvas.restoreToCount(saved);}
+            else report(false);
+            return;
+        }
         if(Build.VERSION.SDK_INT<33)return;
         try{
             long now=SystemClock.uptimeMillis();if(shader==null)shader=new RuntimeShader(SpicyCanvasShader.source());SpicyArt.Entry image=next;
@@ -74,6 +90,7 @@ final class SpicyCanvas extends View implements Choreographer.FrameCallback {
             shader.setFloatUniform("u_resolution",renderWidth,renderHeight);shader.setFloatUniform("u_time",time);shader.setFloatUniform("u_blend",changedAt==0?1:Math.min(1,(now-changedAt)/700f));paint.setShader(shader);
             RecordingCanvas recording=node.beginRecording();try{recording.drawPaint(paint);}finally{node.endRecording();}
             int saved=canvas.save();canvas.scale((float)getWidth()/renderWidth,(float)getHeight()/renderHeight);canvas.drawRenderNode(node);canvas.restoreToCount(saved);frames++;
+            report(true);
             queue();
         }catch(Throwable error){failed=true;active=false;Choreographer.getInstance().removeFrameCallback(this);queued=false;nextFrame=0;main.removeCallbacks(suspend);discard();Log.w("SpicyRenderer","Canvas backdrop unavailable; restoring original renderer",error);main.post(failure);}
     }

@@ -46,14 +46,13 @@ class BundleExtensionStoreTest {
         val key = "a".repeat(64)
         val v1Entry = sampleEntry(id = "com.music.spotui.plugin.youtube", name = "YouTube", version = "1.0.1", key = key)
         val v2Entry = sampleEntry(id = "com.music.spotui.plugin.noteburner", name = "NoteBurner", version = "1.0.0", key = key, minHostApi = 4, hostAccounts = listOf("spotify"))
-
-        val retiredEntry = sampleEntry(id = "com.music.spotui.plugin.octave", name = "Octave", version = "1.0.0", key = key)
         val gate = CompletableDeferred<Unit>()
         var useGate = false
 
         val store = BundleExtensionStore(
             context = testContext(tempFolder.newFolder("files")),
             hostProvider = { null },
+            chartsEnabled = false,
             trustedKeysProvider = { setOf(key) },
             trustedCatalogKeysProvider = { setOf(key) },
             clockMs = { nowMs.get() },
@@ -66,7 +65,7 @@ class BundleExtensionStoreTest {
                 VerifiedCatalog(
                     index = CatalogIndex(
                         version = 2,
-                        extensions = listOf(retiredEntry) + entries,
+                        extensions = entries,
                         publishers = listOf(CatalogPublisher("obeliskbots", "Obelisk Bots", PublisherKind.OFFICIAL, keys = setOf(key))),
                     ),
                     rawBytes = """{"version":2,"extensions":[]}""".toByteArray(),
@@ -79,8 +78,6 @@ class BundleExtensionStoreTest {
         store.refreshCatalog(force = false)
         assertEquals(1, fetches.get())
         assertEquals(listOf("com.music.spotui.plugin.youtube"), store.state.value.discover.map { it.id })
-        store.openExternalExtensionLink(retiredEntry.id)
-        assertTrue(store.externalInstallState.value is ExternalInstallState.Refused)
 
         // Within 10-minute TTL, non-forced refresh is skipped.
         nowMs.addAndGet(9 * 60_000L)
@@ -136,6 +133,7 @@ class BundleExtensionStoreTest {
         val api4Store = BundleExtensionStore(
             context = testContext(tempFolder.newFolder("files-api4")),
             hostProvider = { null },
+            chartsEnabled = false,
             trustedKeysProvider = { setOf(key) },
             trustedCatalogKeysProvider = { setOf(key) },
             catalogFetcher = { _, _ -> catalog },
@@ -150,6 +148,7 @@ class BundleExtensionStoreTest {
         val api3Store = BundleExtensionStore(
             context = testContext(tempFolder.newFolder("files-api3")),
             hostProvider = { null },
+            chartsEnabled = false,
             trustedKeysProvider = { setOf(key) },
             trustedCatalogKeysProvider = { setOf(key) },
             catalogFetcher = { _, _ -> catalog },

@@ -19,6 +19,7 @@ import android.view.KeyEvent
 import com.metrolist.spotify.Spotify
 import com.music.spotui.connect.protocol.TrackUri
 import com.music.spotui.data.entity.SongsModel
+import com.music.spotui.di.CurrentSongState
 import com.music.spotui.di.SongPlayer
 import com.music.spotui.di.SpotifyWebPlayer
 import com.music.spotui.stream.PlaybackQueue
@@ -45,6 +46,24 @@ class ConnectPlayerBridge(
     @Volatile
     private var lastPauseReason: Int = ConnectPauseReason.NONE
 
+    /**
+     * The queue list the cached track URIs were built from, and those URIs. The queue state
+     * replaces its list whenever the queue changes, so the same list instance means the same URIs;
+     * snapshots taken every second while playing then reuse them instead of rebuilding one string
+     * per queued song each time.
+     */
+    @Volatile
+    private var queueUriCache: Pair<List<SongsModel>, List<String>>? = null
+
+    private fun queueUris(queue: List<SongsModel>): List<String> {
+        queueUriCache?.let { (source, uris) -> if (source === queue) return uris }
+        val uris = queue.mapNotNull {
+            it.spotifyTrackId.takeIf(TrackUri::isValidTrackId)?.let(TrackUri::toTrackUri) ?: it.url.takeIf(String::isNotBlank)
+        }
+        queueUriCache = queue to uris
+        return uris
+    }
+
     fun recordPauseReason(reason: Int) {
         lastPauseReason = reason
     }
@@ -70,7 +89,11 @@ class ConnectPlayerBridge(
             ctx != null && ctx.kind == "album" && TrackUri.isValidTrackId(ctx.id) -> "spotify:album:${ctx.id}"
             else -> trackUri
         }
-        val repeatMode = if (state?.repeat?.value == true) ConnectRepeatMode.TRACK else ConnectRepeatMode.OFF
+        val repeatMode = when (state?.trackRepeat?.value) {
+            com.music.spotui.di.TrackRepeat.LIST -> ConnectRepeatMode.CONTEXT
+            com.music.spotui.di.TrackRepeat.ONCE, com.music.spotui.di.TrackRepeat.ON -> ConnectRepeatMode.TRACK
+            else -> ConnectRepeatMode.OFF
+        }
         return ConnectSnapshot(
             state = when {
                 song == null -> ConnectPlaybackState.IDLE
@@ -86,7 +109,7 @@ class ConnectPlayerBridge(
             repeatMode = repeatMode,
             providerLabel = provider,
             reportableToExternalSync = trackId != null && !provider.equals("Spotify web", ignoreCase = true),
-            queueUris = queue.mapNotNull { it.spotifyTrackId.takeIf(TrackUri::isValidTrackId)?.let(TrackUri::toTrackUri) ?: it.url.takeIf(String::isNotBlank) },
+            queueUris = queueUris(queue),
             queueIndex = state?.songIndex?.value ?: 0,
             contextUri = contextUri,
             pauseReason = if (playing) ConnectPauseReason.NONE else lastPauseReason,
@@ -133,10 +156,21 @@ class ConnectPlayerBridge(
                 val state = SongPlayer.currentState()
                 val queue = state?.queue?.value.orEmpty()
                 if (targetId != null && state != null) {
-                    val idx = queue.indexOfFirst { it.spotifyTrackId == targetId }
-                    if (idx >= 0) {
-                        val song = queue[idx]
+                    if (queue.any { it.spotifyTrackId == targetId }) {
+                        val binding = SongPlayer.stateBinding()
                         mainHandler.post {
+                            // The skip belongs to the session it was accepted for.
+                            if (SongPlayer.currentState() !== state || SongPlayer.stateBinding() != binding) return@post
+                            // The row is looked up again on the main thread, together with the
+                            // selection, so it is a row of the queue as it is now. When the track
+                            // left the queue meanwhile, the skip moves to the next song instead.
+                            val live = state.queue.value
+                            val idx = live.indexOfFirst { it.spotifyTrackId == targetId }
+                            if (idx < 0) {
+                                dispatchMediaKey(KeyEvent.KEYCODE_MEDIA_NEXT)
+                                return@post
+                            }
+                            val song = live[idx]
                             state.updateSongState(
                                 song.coverUri,
                                 song.title,
@@ -146,6 +180,8 @@ class ConnectPlayerBridge(
                                 idx,
                                 song.album,
                             )
+                            // A skip asked for on another device is a choice of the listener.
+                            SongPlayer.markNextPlayOrigin("remote")
                             SongPlayer.playSong(song.url, appContext)
                         }
                         return ConnectResult.ok()
@@ -172,42 +208,62 @@ class ConnectPlayerBridge(
         val id = TrackUri.extractTrackId(trackUri)
             ?: TrackUri.extractTrackId(contextUri)
             ?: return ConnectResult.failure("No valid track URI")
+        // A pick needs the player session, restored and bound by the playback service or the
+        // app. A pick that arrives before it (a start in the background) is refused, so the other
+        // device is told and keeps playing, instead of the command being accepted and dropped.
+        if (SongPlayer.currentState() == null) return ConnectResult.failure("Playback is not ready")
+        // The pick belongs to the session it was accepted for. When that playback service ends
+        // (or another one binds) before the pick completes, the pick is dropped.
+        val binding = SongPlayer.stateBinding()
         val generation = resolveGeneration.incrementAndGet()
+        // Every pick is admitted on the main thread in the order the picks arrived, and only while
+        // it is the newest one: an older pick still waiting there (main was busy) is dropped, so
+        // it cannot start its track over a newer one. The current song and the queue are read at
+        // admission, so transport changes and selections apply to the state as it is then.
+        mainHandler.post { admitPick(id, generation, binding, positionMs, startPaused) }
+        return ConnectResult.ok()
+    }
+
+    /** Carries out the pick of track [id] received as [generation]; see [playWithContext]. Main thread. */
+    private fun admitPick(id: String, generation: Long, binding: Long, positionMs: Long, startPaused: Boolean) {
+        if (resolveGeneration.get() != generation) {
+            android.util.Log.i("ConnectPlayerBridge", "remote play: track $id replaced by a newer request")
+            return
+        }
         val state = SongPlayer.currentState()
-        val queue = state?.queue?.value.orEmpty()
-        val currentSong = queue.getOrNull(state?.songIndex?.value ?: -1)
-        if (currentSong?.spotifyTrackId == id) {
-            mainHandler.post {
-                val pos = SongPlayer.getCurrentPosition()
-                val playing = SongPlayer.isPlaying()
-                if (positionMs > 1_500L && kotlin.math.abs(pos - positionMs) > 2_000L) {
-                    SongPlayer.seekTo(positionMs)
-                }
-                if (!startPaused && !playing) SongPlayer.play()
-                if (startPaused && playing) SongPlayer.pause()
-            }
-            return ConnectResult.ok()
+        if (state == null || SongPlayer.stateBinding() != binding) {
+            android.util.Log.i("ConnectPlayerBridge", "remote play: track $id dropped, the playback session ended")
+            return
         }
-
+        val queue = state.queue.value
+        val currentSong = queue.getOrNull(state.songIndex.value)
+        // Every pick is a choice of the listener from its admission. A pick of a song the queue
+        // already holds, the current song included, is counted as a selection, so a pick that
+        // is still loading elsewhere (a browser pick, a widget pick) is dropped in its favour.
         val queuedIndex = queue.indexOfFirst { it.spotifyTrackId == id }
-        if (queuedIndex >= 0 && state != null) {
-            val song = queue[queuedIndex]
-            mainHandler.post {
-                state.updateSongState(
-                    song.coverUri,
-                    song.title,
-                    song.singer,
-                    !startPaused,
-                    song.id,
-                    queuedIndex,
-                    song.album,
-                )
-                SongPlayer.markNextPlayOrigin("remote")
-                SongPlayer.playSong(song.url, appContext)
+        if (currentSong?.spotifyTrackId == id || queuedIndex >= 0) state.noteUserSelection()
+        if (currentSong?.spotifyTrackId == id) {
+            val pos = SongPlayer.getCurrentPosition()
+            val playing = SongPlayer.isPlaying()
+            // The pick names where the song plays from, the beginning included.
+            if (kotlin.math.abs(pos - positionMs.coerceAtLeast(0L)) > 2_000L) {
+                SongPlayer.seekTo(positionMs.coerceAtLeast(0L))
             }
-            return ConnectResult.ok()
+            if (!startPaused && !playing) SongPlayer.play()
+            // A paused pick pauses also while the song is still loading or buffering, when the
+            // player intends to play but does not report playing yet.
+            if (startPaused) SongPlayer.pause()
+            return
         }
 
+        if (queuedIndex >= 0) {
+            startPicked(state, queue[queuedIndex], queuedIndex, positionMs, startPaused)
+            return
+        }
+
+        // The pick is a choice of the listener from its admission, so a choice made on this phone
+        // while the track is resolved wins over it (see CurrentSongState.isLatestPendingChoice).
+        val choice = state.noteUserChoice()
         worker.execute {
             val resolved = resolveTrack(id)
             if (resolved == null) {
@@ -219,22 +275,40 @@ class ConnectPlayerBridge(
                     android.util.Log.i("ConnectPlayerBridge", "remote play: track $id replaced by a newer request")
                     return@post
                 }
-                val liveState = SongPlayer.currentState() ?: return@post
-                liveState.updateQueue(listOf(resolved), null)
-                liveState.updateSongState(
-                    resolved.coverUri,
-                    resolved.title,
-                    resolved.singer,
-                    !startPaused,
-                    resolved.id,
-                    0,
-                    resolved.album,
-                )
-                SongPlayer.markNextPlayOrigin("remote")
-                SongPlayer.playSong(resolved.url, appContext)
+                val liveState = SongPlayer.currentState()
+                if (liveState !== state || SongPlayer.stateBinding() != binding) {
+                    android.util.Log.i("ConnectPlayerBridge", "remote play: track $id dropped, the playback session ended")
+                    return@post
+                }
+                if (!liveState.isLatestPendingChoice(choice)) {
+                    android.util.Log.i("ConnectPlayerBridge", "remote play: track $id replaced by a newer choice")
+                    return@post
+                }
+                // The queue may hold the track by now; it is then selected in place.
+                val live = liveState.queue.value
+                val liveIndex = live.indexOfFirst { it.spotifyTrackId == id }
+                if (liveIndex >= 0) {
+                    startPicked(liveState, live[liveIndex], liveIndex, positionMs, startPaused)
+                    return@post
+                }
+                // A pick on another device is a list the listener started (see replaceQueueByUser).
+                liveState.replaceQueueByUser(listOf(resolved), null)
+                startPicked(liveState, resolved, 0, positionMs, startPaused)
             }
         }
-        return ConnectResult.ok()
+    }
+
+    /**
+     * Selects [song] at [index] of the queue of [state] and starts it at [positionMs], the
+     * beginning included. With [startPaused] the song is loaded at that position without
+     * playing. Main thread.
+     */
+    private fun startPicked(state: CurrentSongState, song: SongsModel, index: Int, positionMs: Long, startPaused: Boolean) {
+        state.updateSongState(song.coverUri, song.title, song.singer, !startPaused, song.id, index, song.album)
+        SongPlayer.handOverStart(song.url, if (positionMs > 1_500L) positionMs else 0L)
+        SongPlayer.markNextPlayOrigin("remote")
+        SongPlayer.playSong(song.url, appContext)
+        if (startPaused) SongPlayer.pause()
     }
 
     override fun transferPlayback(
@@ -266,7 +340,11 @@ class ConnectPlayerBridge(
         val state = SongPlayer.currentState() ?: return ConnectResult.failure("No active player state")
         mainHandler.post {
             state.setTrackRepeat(
-                if (repeatMode == ConnectRepeatMode.OFF) com.music.spotui.di.TrackRepeat.OFF else com.music.spotui.di.TrackRepeat.ON,
+                when (repeatMode) {
+                    ConnectRepeatMode.CONTEXT -> com.music.spotui.di.TrackRepeat.LIST
+                    ConnectRepeatMode.TRACK -> com.music.spotui.di.TrackRepeat.ON
+                    else -> com.music.spotui.di.TrackRepeat.OFF
+                },
             )
         }
         return ConnectResult.ok()

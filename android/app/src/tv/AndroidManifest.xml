@@ -30,13 +30,20 @@
         <activity
             android:name="com.music.spotui.MainActivity"
             android:screenOrientation="sensorLandscape">
+            <!--
+                 The TV home screen lists the app through LEANBACK_LAUNCHER. LAUNCHER also lists it
+                 on Android devices without a TV home screen, such as car head units and set-top
+                 boxes with a phone-style launcher, where the package installer's Open button and
+                 the launcher icon need a standard launcher entry.
+            -->
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
         </activity>
 
-        <!-- The TV opens from the Leanback launcher only; the phone icon choices are not used. -->
+        <!-- The phone icon choices are not used on TV. -->
         <activity-alias android:name="com.music.spotui.icon.Default" tools:node="remove" />
         <activity-alias android:name="com.music.spotui.icon.Midnight" tools:node="remove" />
         <activity-alias android:name="com.music.spotui.icon.Light" tools:node="remove" />

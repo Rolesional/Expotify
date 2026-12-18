@@ -293,6 +293,7 @@ fun TvAlbumScreen(
 ) {
     val context = LocalContext.current
     val songsResp by albumViewModel.songs.collectAsState()
+    val details by albumViewModel.details.collectAsState()
 
     LaunchedEffect(albumName, artistName) {
         albumViewModel.loadAlbumSongs(albumName, artistName)
@@ -312,7 +313,12 @@ fun TvAlbumScreen(
         title = albumName,
         ownerName = artistName.ifBlank { songs.firstOrNull()?.singer.orEmpty() },
         ownerAvatar = "",
-        subtitle = "Album • ${songs.size} songs",
+        // The kind of release and its year once the album's details load, as on the phone.
+        subtitle = listOfNotNull(
+            com.music.spotui.data.entity.AlbumDetails.kindLabel(details?.type.orEmpty()),
+            details?.year?.takeIf { it.isNotEmpty() },
+            "${songs.size} songs",
+        ).joinToString(" • "),
         coverUri = songs.firstOrNull()?.coverUri.orEmpty(),
         backdropKey = TvBackdropKey.forArtistLine(artistName.ifBlank { songs.firstOrNull()?.singer.orEmpty() }),
         isLikedTile = false,
@@ -519,6 +525,9 @@ private fun TvCollectionDetailScaffold(
     }
     LaunchedEffect(Unit) { runCatching { playFocus.requestFocus() } }
     var likeRevision by remember { mutableIntStateOf(0) }
+    // Every change of the liked state is read again, so a heart that was put back after a
+    // refusal or an account change shows at once (M52).
+    val likeChanges by com.music.spotui.play.LikeBus.REVISION.collectAsState()
     val phoneDownloads by PhoneDownloadCatalog.entries.collectAsState()
 
     val isActiveCollectionPlaying = isPlaying && songs.any { it.id == currentSongId }
@@ -690,7 +699,7 @@ private fun TvCollectionDetailScaffold(
                         ) {
                             itemsIndexed(songs, key = { idx, s -> "tr:$idx:${s.id}:${s.url}" }) { index, song ->
                                 val isCurrent = song.id == currentSongId
-                                val isLiked = remember(song.id, likeRevision) {
+                                val isLiked = remember(song.id, likeRevision, likeChanges) {
                                     tvIsLiked(context, song)
                                 }
                                 val onPhone = remember(song.id, phoneDownloads) {
@@ -955,7 +964,9 @@ internal fun TvDialogActionRow(label: String, onClick: () -> Unit) {
  * Whether [song] is in Liked Songs, as the TV shows it. The local like record is keyed by a
  * numeric song id and can keep a song that was unliked on another device until the next full
  * library refresh; the TV therefore also requires the track to be in the loaded Liked Songs list,
- * or to have been liked here recently (confirmed by Spotify), before it shows the check mark.
+ * or to have been liked here recently (confirmed by Spotify) or to wait to be sent as liked,
+ * before it shows the check mark. It reads the same stored changes as the phone's Liked Songs
+ * list (SpotifySync.likeChanges), so a waiting like keeps its check mark however long it waits.
  */
 internal fun tvIsLiked(context: android.content.Context, song: SongsModel?): Boolean {
     if (song == null || song.id <= 0) return false
@@ -966,6 +977,6 @@ internal fun tvIsLiked(context: android.content.Context, song: SongsModel?): Boo
     if (liked.any { it.spotifyTrackId == trackId }) return true
     val account = runCatching { com.music.spotui.data.api.Api.HomeCache.accountCacheKey(context) }.getOrDefault("")
     if (account.isBlank()) return false
-    val recent = com.music.spotui.data.preferences.ConfirmedLikeStore.load(context, account, System.currentTimeMillis())
+    val recent = com.music.spotui.data.api.SpotifySync.likeChanges(context, account)
     return recent.values.any { it.trackId == trackId && it.saved }
 }

@@ -34,8 +34,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.music.spotui.stream.Lang
 import com.music.spotui.ui.extensions.extensionWarningColor
-import com.music.spotui.ui.theme.ZiroTextPrimary
-import com.music.spotui.ui.theme.ZiroTextSecondary
+import com.music.spotui.ui.extensions.StorePalette.TextPrimary as ZiroTextPrimary
+import com.music.spotui.ui.extensions.StorePalette.TextSecondary as ZiroTextSecondary
 
 /**
  * Separate, deliberate consent for in-process plugin execution.

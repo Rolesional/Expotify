@@ -26,6 +26,7 @@ import com.music.spotui.plugin.api.v1.ISpotishitPlugin
 import dalvik.system.InMemoryDexClassLoader
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 
 /**
  * Base service hosted in an `android:isolatedProcess="true"` slot (`:ext0`..`:ext7`).
@@ -59,7 +60,7 @@ abstract class ExtensionSlotService : Service() {
             require(fds.isNotEmpty()) { "At least one dex descriptor is required" }
 
             val buffers = Array(fds.size) { idx ->
-                readToDirectBuffer(fds[idx])
+                dexBuffer(fds[idx])
             }
             val hostLoader = SandboxedExtension::class.java.classLoader
                 ?: ExtensionSlotService::class.java.classLoader
@@ -220,22 +221,32 @@ abstract class ExtensionSlotService : Service() {
         super.onDestroy()
     }
 
-    private fun readToDirectBuffer(pfd: ParcelFileDescriptor): ByteBuffer {
-        val bytes = ParcelFileDescriptor.AutoCloseInputStream(pfd).use { input ->
-            val out = ByteArrayOutputStream()
-            val buf = ByteArray(16 * 1024)
-            while (true) {
-                val n = input.read(buf)
-                if (n < 0) break
-                out.write(buf, 0, n)
+    /**
+     * Returns the dex bytes behind [pfd] as a buffer for [InMemoryDexClassLoader].
+     *
+     * ART copies each buffer into its own read-only memory while the class loader is created, so
+     * the buffer is needed only for that moment. A read-only mapping of the file is used when the
+     * descriptor allows it: it takes no Java heap and only clean, file-backed pages, which the
+     * system can drop. Otherwise the file is read once into a buffer of its exact length; a
+     * descriptor without a known length (for example a pipe) is read in chunks.
+     */
+    private fun dexBuffer(pfd: ParcelFileDescriptor): ByteBuffer =
+        ParcelFileDescriptor.AutoCloseInputStream(pfd).use { input ->
+            val channel = input.channel
+            val size = runCatching { channel.size() }.getOrDefault(-1L)
+            if (size in 1..Int.MAX_VALUE.toLong()) {
+                runCatching { channel.map(FileChannel.MapMode.READ_ONLY, 0L, size) }.getOrNull()
+                    ?: ByteBuffer.allocateDirect(size.toInt()).also { buffer ->
+                        channel.position(0L)
+                        while (buffer.hasRemaining() && channel.read(buffer) >= 0) Unit
+                        buffer.flip()
+                    }
+            } else {
+                val out = ByteArrayOutputStream()
+                input.copyTo(out, 64 * 1024)
+                ByteBuffer.wrap(out.toByteArray())
             }
-            out.toByteArray()
         }
-        return ByteBuffer.allocateDirect(bytes.size).apply {
-            put(bytes)
-            flip()
-        }
-    }
 
     /**
      * Parent classloader for sandboxed `.sxt` dex buffers.

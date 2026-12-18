@@ -24,6 +24,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.hilt.navigation.compose.hiltViewModel
@@ -37,8 +39,6 @@ import androidx.navigation.NavType
 import androidx.navigation.navArgument
 import com.music.spotui.data.api.SpotifySession
 import com.music.spotui.data.entity.AccountModel
-import com.music.spotui.data.preferences.loadLastPlaybackSession
-import com.music.spotui.di.SpotifyPlaybackContext
 import com.music.spotui.modes.AppModes
 import com.music.spotui.plugins.SpotishitPlugins
 import com.music.spotui.stream.Controls
@@ -103,6 +103,14 @@ fun MyNavHost(
     val currentBackStackEntry by navHostController.currentBackStackEntryAsState()
     val playerRouteActive = currentBackStackEntry?.destination?.route == Routes.Player.route
     val canvas = rememberUpdatedState(rememberCanvasPreload(trackId, playerViewModel, playerRouteActive))
+    // Returns the native memory that start-up freed once the first screen has stayed resumed and
+    // untouched for a while (see IdleCollect). The wait follows the back-stack entry itself, so two
+    // entries of the same route do not share it.
+    val idleContext = LocalContext.current
+    val idleHost = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(currentBackStackEntry) {
+        currentBackStackEntry?.let { com.music.spotui.ui.IdleCollect.afterSettle(idleContext, it, idleHost) }
+    }
 
     val context = LocalContext.current
     val modes = AppModes.ensure(context)
@@ -117,41 +125,11 @@ fun MyNavHost(
 
     // Restore the last session: put the track and its queue back into the mini
     // player (paused) and arm the player to resume from the saved position on
-    // the first play tap.
+    // the first play tap. The playback service restores through the same
+    // startup restore, which is skipped when a track was set in the meantime.
+    // It reads the whole stored session, its queue included, before it returns.
     LaunchedEffect(Unit) {
-        if (playerViewModel.currentSongTitle.value.isBlank()) {
-            loadLastPlaybackSession(context)?.let { restored ->
-                // An empty saved queue restores the song alone. The index points at the song
-                // in the restored queue: the saved index when that slot still holds the song,
-                // otherwise the first slot with the same identifier.
-                val queue = restored.queue.ifEmpty { listOf(restored.song) }
-                val savedIndex = restored.songIndex
-                val index = if (savedIndex in queue.indices && queue[savedIndex].id == restored.song.id) {
-                    savedIndex
-                } else {
-                    queue.indexOfFirst { it.id == restored.song.id }.takeIf { it >= 0 } ?: savedIndex
-                }
-                playerViewModel.restoreQueue(
-                    queue,
-                    SpotifyPlaybackContext.from(restored.spotifyContextKind, restored.spotifyContextId),
-                    restored.shuffle,
-                    restored.trackRepeat,
-                )
-                playerViewModel.updateSongState(
-                    restored.song.coverUri,
-                    restored.song.title,
-                    restored.song.singer,
-                    false,
-                    restored.song.id,
-                    index,
-                    restored.song.album,
-                )
-                com.music.spotui.di.SongPlayer.setRestorePoint(
-                    restored.song.url,
-                    restored.positionMs,
-                )
-            }
-        }
+        playerViewModel.restoreStoredSession(context)
     }
 
     NavHost(
@@ -276,6 +254,38 @@ fun MyNavHost(
             }
             HistoryScreen(navHostController)
         }
+        composable(Routes.Radio.route) {
+            LaunchedEffect(playerState) {
+                bottomBarState.value = true
+                bottomBarPlayerState.value = playerState != ""
+            }
+            com.music.spotui.radio.RadioScreen(navHostController)
+        }
+        composable(Routes.Servers.route) {
+            LaunchedEffect(playerState) {
+                bottomBarState.value = true
+                bottomBarPlayerState.value = playerState != ""
+            }
+            com.music.spotui.library.ServersScreen(navHostController)
+        }
+        composable(Routes.Previews.route) {
+            // The reel fills the screen, so the tab bar and the mini player step aside.
+            LaunchedEffect(Unit) {
+                bottomBarState.value = false
+                bottomBarPlayerState.value = false
+            }
+            com.music.spotui.preview.PreviewScreen(navHostController)
+        }
+        composable(Routes.Replay.route) {
+            // The stories, share sheet and year story cover the whole screen, so the
+            // tab bar and mini player step aside while one of them is open.
+            var immersive by remember { mutableStateOf(false) }
+            LaunchedEffect(playerState, immersive) {
+                bottomBarState.value = !immersive
+                bottomBarPlayerState.value = !immersive && playerState != ""
+            }
+            com.music.spotui.replay.ReplayRoute(navHostController, onImmersive = { immersive = it })
+        }
         composable(
             "${Routes.TvCompanion.route}?pairUri={pairUri}",
             arguments = listOf(navArgument("pairUri") { defaultValue = "" }),
@@ -300,31 +310,31 @@ fun MyNavHost(
             )
         }
         composable(
-            "${Routes.Extensions.route}?order={openOrder}",
+            "${Routes.Extensions.route}?filter={filter}",
             arguments = listOf(
-                navArgument("openOrder") {
-                    type = NavType.BoolType
-                    defaultValue = false
+                navArgument("filter") {
+                    type = NavType.StringType
+                    defaultValue = ""
                 },
             ),
         ) { entry ->
-            LaunchedEffect(playerState) {
-                bottomBarState.value = true
-                bottomBarPlayerState.value = playerState != ""
+            // The store has its own bottom bar, so the app's tab bar and mini player are hidden.
+            LaunchedEffect(Unit) {
+                bottomBarState.value = false
+                bottomBarPlayerState.value = false
             }
-            val openOrder = entry.arguments?.getBoolean("openOrder") == true
             ExtensionsScreen(
                 onBack = { navHostController.popBackStack() },
                 onOpenDetail = { id -> navHostController.navigate(extensionDetailRoute(id)) },
                 onOpenApproval = { id -> navHostController.navigate(extensionApproveRoute(id)) },
                 onOpenDangerousMode = { id -> navHostController.navigate(extensionDangerousRoute(id)) },
-                initialOpenOrder = openOrder,
+                initialFilter = entry.arguments?.getString("filter").orEmpty(),
             )
         }
         composable("${Routes.Extensions.route}/{extensionId}") { entry ->
-            LaunchedEffect(playerState) {
-                bottomBarState.value = true
-                bottomBarPlayerState.value = playerState != ""
+            LaunchedEffect(Unit) {
+                bottomBarState.value = false
+                bottomBarPlayerState.value = false
             }
             val id = entry.arguments?.getString("extensionId").orEmpty()
             ExtensionDetailScreen(
@@ -437,13 +447,43 @@ fun MyNavHost(
             val name = navBackStackEntry.arguments?.getString("name").orEmpty()
             sId?.let { ShowScreen(navHostController, showId = it, showName = name) }
         }
-        composable("${Routes.ArtistReleases.route}/{aString}") { navBackStackEntry ->
+        composable(
+            "${Routes.Audiobook.route}/{bId}?name={name}&author={author}&cover={cover}",
+            arguments = listOf(
+                navArgument("name") { defaultValue = "" },
+                navArgument("author") { defaultValue = "" },
+                navArgument("cover") { defaultValue = "" },
+            ),
+        ) { navBackStackEntry ->
+            LaunchedEffect(playerState) {
+                bottomBarState.value = true
+                bottomBarPlayerState.value = playerState != ""
+            }
+            val args = navBackStackEntry.arguments
+            val bId = args?.getString("bId")
+            bId?.let {
+                com.music.spotui.ui.screens.AudiobookScreen(
+                    navHostController,
+                    com.music.spotui.audiobook.BookRef(
+                        id = it,
+                        title = args.getString("name").orEmpty(),
+                        author = args.getString("author").orEmpty(),
+                        cover = args.getString("cover").orEmpty(),
+                    ),
+                )
+            }
+        }
+        composable(
+            "${Routes.ArtistReleases.route}/{aString}?id={artistId}",
+            arguments = listOf(navArgument("artistId") { defaultValue = "" }),
+        ) { navBackStackEntry ->
             LaunchedEffect(playerState) {
                 bottomBarState.value = true
                 bottomBarPlayerState.value = playerState != ""
             }
             val aId = navBackStackEntry.arguments?.getString("aString")
-            aId?.let { ArtistReleasesScreen(navHostController, it) }
+            val artistId = navBackStackEntry.arguments?.getString("artistId").orEmpty()
+            aId?.let { ArtistReleasesScreen(navHostController, it, artistId) }
         }
         composable(
             "${Routes.Artist.route}/{aString}?id={artistId}",

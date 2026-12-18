@@ -26,7 +26,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
-final class PlayHistory {
+/**
+ * Keeps the local listening history that smart shuffle reads: which Spotify tracks were played,
+ * and for how long.
+ */
+public final class PlayHistory {
     static final class Entry {
         long ts;
         String sid;
@@ -48,6 +52,13 @@ final class PlayHistory {
     private static long currentStartedAt;
     private static boolean sampler;
     private static final Handler MAIN = new Handler(Looper.getMainLooper());
+
+    /**
+     * Whether audio plays or the player is asked to play (a start that is still buffering).
+     * Replaced in tests.
+     */
+    static java.util.function.BooleanSupplier active = PlayHistory::playingOrAsked;
+
     private static final Runnable SAMPLE = new Runnable() {
         public void run() {
             synchronized (LOCK) {
@@ -57,9 +68,67 @@ final class PlayHistory {
                 }
             }
             sample();
+            // While nothing plays and nothing is asked to play the position cannot move, so no
+            // sample is planned; playbackChanged plans one again.
+            if (!active.getAsBoolean()) {
+                synchronized (LOCK) {
+                    sampler = false;
+                }
+                return;
+            }
             MAIN.postDelayed(this, 3000);
         }
     };
+
+    /**
+     * Called when the shared playing state changes. Plans a sample again for the current entry
+     * when sampling had stopped while playback was paused. Safe to call from any thread.
+     */
+    public static void playbackChanged() {
+        MAIN.post(new Runnable() {
+            public void run() {
+                synchronized (LOCK) {
+                    if (current == null || sampler) {
+                        return;
+                    }
+                    sampler = true;
+                }
+                MAIN.post(SAMPLE);
+            }
+        });
+    }
+
+    /**
+     * Drops planned samples and the current entry. For tests, whose shared main looper is emptied
+     * between tests while this class keeps its state.
+     */
+    static void resetForTest() {
+        MAIN.removeCallbacks(SAMPLE);
+        synchronized (LOCK) {
+            sampler = false;
+            current = null;
+        }
+    }
+
+    /** True while samples are planned. For tests. */
+    static boolean sampling() {
+        synchronized (LOCK) {
+            return sampler;
+        }
+    }
+
+    private static boolean playingOrAsked() {
+        try {
+            com.music.spotui.di.SongPlayer player = com.music.spotui.di.SongPlayer.INSTANCE;
+            if (player.isPlaying()) {
+                return true;
+            }
+            com.music.spotui.di.CurrentSongState state = player.currentState();
+            return state != null && Boolean.TRUE.equals(state.getPlayingState().getValue());
+        } catch (Throwable error) {
+            return false;
+        }
+    }
 
     private PlayHistory() {
     }

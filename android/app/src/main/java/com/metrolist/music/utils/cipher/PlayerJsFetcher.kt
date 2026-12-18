@@ -20,7 +20,7 @@ object PlayerJsFetcher {
     private const val PLAYER_JS_URL_TEMPLATE = "https://www.youtube.com/s/player/%s/player_ias.vflset/en_GB/base.js"
     private const val CACHE_TTL_MS = 6 * 60 * 60 * 1000L // 6 hours
 
-    private val httpClient = OkHttpClient.Builder()
+    private val httpClient = com.music.spotui.net.SharedHttp.base.newBuilder()
         .proxy(YouTube.proxy)
         .build()
 

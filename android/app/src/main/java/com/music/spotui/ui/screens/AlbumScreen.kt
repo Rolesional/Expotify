@@ -72,6 +72,7 @@ import com.bumptech.glide.integration.compose.GlideImage
 import com.bumptech.glide.integration.compose.placeholder
 import com.music.spotui.R
 import com.music.spotui.data.api.Response
+import com.music.spotui.data.entity.AlbumDetails
 import com.music.spotui.data.entity.AlbumsModel
 import com.music.spotui.data.entity.SongsModel
 import com.music.spotui.data.preferences.addLikedAlbumId
@@ -87,13 +88,13 @@ import com.music.spotui.stream.LookUi
 import com.music.spotui.stream.NativePrefetch
 import com.music.spotui.stream.PlaybackArtists
 import com.music.spotui.stream.DownloadPanel
+import com.music.spotui.stream.Lang
 import com.music.spotui.ui.components.offlineUnavailableContent
 import com.music.spotui.ui.components.rememberDownloadedTrackIds
 import com.music.spotui.ui.components.rememberOfflineUnavailableTrackIds
 import com.music.spotui.ui.components.BeatReactiveTrackTitle
 import com.music.spotui.ui.components.LikedSongsScreen
 import com.music.spotui.ui.components.Loader
-import com.music.spotui.ui.components.Snackbar
 import com.music.spotui.ui.theme.AppBackground
 import com.music.spotui.ui.theme.AppPalette
 import com.music.spotui.ui.viewmodel.AlbumViewModel
@@ -182,6 +183,7 @@ fun SumUpAlbumScreen(
 ) {
     // `songs` is already this album's track list (loaded by AlbumViewModel).
     val albumSongs: List<SongsModel> = songs
+    val details by albumViewModel.details.collectAsState()
     val savedIds = rememberDownloadedTrackIds(albumSongs)
     val offlineUnavailableIds = rememberOfflineUnavailableTrackIds(albumSongs, savedIds)
     val albumDownloaded = remember(albumSongs, savedIds) {
@@ -218,12 +220,6 @@ fun SumUpAlbumScreen(
 
     var isAlbumLiked by remember { mutableStateOf( isAlbumLiked(context, album[0].id.toString())) }
 
-    var snackbarMessage by remember {
-        mutableStateOf("")
-    }
-    var snackbarVisible by remember {
-        mutableStateOf(false)
-    }
     var menuSong by remember { mutableStateOf<SongsModel?>(null) }
     menuSong?.let { sel ->
         com.music.spotui.ui.components.SongOptionsSheet(
@@ -232,10 +228,6 @@ fun SumUpAlbumScreen(
             context = context,
             onDismiss = { menuSong = null },
         )
-    }
-    LaunchedEffect(snackbarVisible) {
-        delay(1500)
-        snackbarVisible = false
     }
 
 
@@ -322,17 +314,19 @@ fun SumUpAlbumScreen(
                     color = Color.White,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Medium)
-                // The release date line is omitted when the date is unknown (an album opened
-                // from search has no date in the cached list), so no bare "Album : " label shows.
-                if (album[0].time.isNotBlank()) {
-                    Text(modifier = Modifier
-                        .padding(20.dp, 0.dp, 0.dp, 0.dp),
-                        text = "Album : ${album[0].time}",
-                        color = Color.Gray,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium
-                    )
-                }
+                // The kind of release and its year, as "Album • 2019". The year comes from the
+                // album's own details once they load, before that from the date the screen that
+                // opened the album passed along. The line keeps its height while the year is not
+                // known yet, so the header does not move when it arrives.
+                val year = details?.year?.takeIf { it.isNotEmpty() } ?: AlbumDetails.yearOf(album[0].time)
+                val kind = AlbumDetails.kindLabel(details?.type?.takeIf { it.isNotEmpty() } ?: album[0].type)
+                Text(modifier = Modifier
+                    .padding(20.dp, 2.dp, 0.dp, 0.dp),
+                    text = if (year.isEmpty()) "" else "${Lang.t(kind)} • $year",
+                    color = Color.Gray,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium
+                )
 
                 Row(horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
@@ -342,10 +336,8 @@ fun SumUpAlbumScreen(
                         .padding(20.dp, 0.dp)
                 ){
 
-                    if (snackbarVisible){
-                            Snackbar(showMessage = snackbarMessage)
-                        }
-                    else{
+                    // Library changes are confirmed on the shared notice pill, so the action row stays put.
+                    run {
                         // Let the action icons take their natural width — a fixed
                         // 75dp squeezed the add + download buttons together.
                         Row(horizontalArrangement = Arrangement.spacedBy(18.dp),
@@ -353,6 +345,7 @@ fun SumUpAlbumScreen(
                         ) {
 
                             GlideImage(
+                                requestBuilderTransform = com.music.spotui.ui.components.LeanArtwork.transform,
                                 modifier = Modifier
                                     .height(60.dp)
                                     .width(32.dp)
@@ -373,13 +366,12 @@ fun SumUpAlbumScreen(
                                     ) {
                                         if (isAlbumLiked) {
                                             removeLikedAlbumId(context, album[0].id.toString())
-                                            snackbarMessage = "Removed from Library"
+                                            com.music.spotui.update.AppNotice.show(Lang.t("Removed from Library"), com.music.spotui.update.AppNoticeKind.DELETED)
                                         } else {
                                             addLikedAlbumId(context, album[0].id.toString())
-                                            snackbarMessage = "Added to Library"
+                                            com.music.spotui.update.AppNotice.show(Lang.t("Added to Library"), com.music.spotui.update.AppNoticeKind.LIKED)
                                         }
                                         isAlbumLiked = isAlbumLiked(context, album[0].id.toString())
-                                        snackbarVisible = true
 
                                     },
                                 painter = if (isAlbumLiked){
@@ -397,19 +389,13 @@ fun SumUpAlbumScreen(
                                 },
                                 contentDescription = ""
                             )
-                            Icon(
-                                imageVector = if (albumDownloaded)
-                                    Icons.Default.CheckCircle else ImageVector.vectorResource(R.drawable.ic_download),
-                                tint = if (albumDownloaded) Color(AppPalette.toArgb()) else Color.White,
-                                modifier = Modifier
-                                    .size(24.dp)
-                                    .clickable(
-                                        interactionSource = remember { MutableInteractionSource() },
-                                        indication = null,
-                                    ) {
-                                        DownloadPanel.show(context, albumSongs, savedIds)
-                                    },
+                            com.music.spotui.ui.components.ListDownloadButton(
+                                songs = albumSongs,
+                                downloaded = albumDownloaded,
+                                onClick = { DownloadPanel.show(context, albumSongs, savedIds, title = albumName) },
                                 contentDescription = "Download album",
+                                size = 32.dp,
+                                idleTint = Color.White,
                             )
                             Spacer(modifier = Modifier.width(16.dp))
                             // Shuffle-play: start the album in random order.
@@ -580,14 +566,11 @@ fun SumUpAlbumScreen(
                             }
                         }
 
-                        if (savedIds?.contains(albumSongs[song].id) == true) {
-                            Icon(
-                                imageVector = androidx.compose.material.icons.Icons.Default.CheckCircle,
-                                contentDescription = com.music.spotui.stream.Lang.t("Downloaded"),
-                                tint = Color(0xFF1DB954),
-                                modifier = Modifier.padding(end = 8.dp).size(16.dp),
-                            )
-                        }
+                        com.music.spotui.ui.components.TrackDownloadMark(
+                            url = albumSongs[song].url,
+                            isDownloaded = savedIds?.contains(albumSongs[song].id) == true,
+                            modifier = Modifier.padding(end = 8.dp),
+                        )
 
                         Icon(
                             modifier = Modifier
@@ -623,8 +606,57 @@ fun SumUpAlbumScreen(
                 }
             }
 
+            if (albumSongs.isNotEmpty()) {
+                AlbumFooter(details, albumSongs)
+            }
+
             Spacer(modifier = Modifier.padding(80.dp))
         }
 
+    }
+}
+
+/**
+ * The lines under an album's songs, as on the official album page: the release date written
+ * out, the number of songs and their total length, then the label and copyright lines. Lines
+ * the catalog does not state are left out.
+ */
+@Composable
+private fun AlbumFooter(details: AlbumDetails?, songs: List<SongsModel>) {
+    val date = remember(details) { details?.dateText().orEmpty() }
+    val summary = remember(songs) { AlbumDetails.summary(songs.size, songs.sumOf { it.durationMs.toLong() }) }
+    val credits = remember(details) { details?.creditLines().orEmpty() }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 20.dp, end = 20.dp, top = 22.dp),
+    ) {
+        if (date.isNotEmpty()) {
+            Text(
+                text = date,
+                color = Color.White,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
+        Text(
+            text = summary,
+            color = Color.Gray,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.padding(top = 2.dp),
+        )
+        if (credits.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(14.dp))
+            credits.forEach { line ->
+                Text(
+                    text = line,
+                    color = Color.Gray,
+                    fontSize = 11.sp,
+                    lineHeight = 15.sp,
+                    modifier = Modifier.padding(bottom = 2.dp),
+                )
+            }
+        }
     }
 }

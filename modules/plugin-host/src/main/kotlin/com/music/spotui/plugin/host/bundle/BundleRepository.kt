@@ -342,10 +342,15 @@ class BundleDiscoverySource(
                 bundleDirPath = bundle.activeDir.absolutePath,
                 bundleEntryClass = m.entryClass,
                 allowedSites = m.sites,
+                listenerSites = m.listenerSites,
+                declaresLossless = m.lossless,
                 hostAccounts = m.hostAccounts,
                 signInRequirement = m.signIn,
                 signInUrl = m.signInUrl,
                 signInDoneUrlPrefix = m.signInDoneUrlPrefix,
+                signInRuntimeUrl = m.signInRuntimeUrl,
+                signInCapture = m.signInCapture,
+                signInHint = m.signInHint,
             )
         }
 }

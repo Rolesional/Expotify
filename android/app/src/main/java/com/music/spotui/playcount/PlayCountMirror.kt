@@ -53,7 +53,6 @@ import java.util.concurrent.Executors
  */
 object PlayCountMirror : PlayCountPage.Listener {
     private const val TAG = "SpotishitPlayCount"
-    private const val DEVICE_NAME = "Spotishit"
     private const val MAX_LOG = 80
 
     private val main = Handler(Looper.getMainLooper())
@@ -84,6 +83,9 @@ object PlayCountMirror : PlayCountPage.Listener {
     private var lastLocalPositionMs = 0L
     private var lastLocalDurationMs = 0L
     private var lastSkipReason: String? = null
+
+    /** When the page began showing an advertisement item (elapsed time), or 0. */
+    private var adSince = 0L
 
     /** True while the page holds the account's playback for Spotishit's song. Read by Connect. */
     @Volatile
@@ -119,6 +121,13 @@ object PlayCountMirror : PlayCountPage.Listener {
                 closePage("setting off")
             }
         }
+    }
+
+    /** "Leave out advertisements" changed: the open page follows it at once. */
+    @JvmStatic
+    fun adsSettingChanged(context: Context) {
+        init(context)
+        main.post { page?.setLeaveOutAds(PlayCountSettings.leaveOutAds(context)) }
     }
 
     /** A line for the settings page: what the mirror does now. */
@@ -176,8 +185,8 @@ object PlayCountMirror : PlayCountPage.Listener {
         val playing = snapshot.state == ConnectPlaybackState.PLAYING
         main.removeCallbacks(unload)
 
-        val p = page ?: PlayCountPage(context, DEVICE_NAME, this).also { page = it }
-        if (!p.loaded) p.load(spDc, SpotifySession.spKey(context))
+        val p = page ?: PlayCountPage(context, com.music.spotui.connect.ConnectDeviceName.of(context), this).also { page = it }
+        if (!p.loaded) p.load(spDc, SpotifySession.spKey(context), PlayCountSettings.leaveOutAds(context))
 
         val restarted = lastLocalTrack == id &&
             PlayCountRules.restarted(lastLocalPositionMs, lastLocalDurationMs, snapshot.positionMs)
@@ -279,9 +288,17 @@ object PlayCountMirror : PlayCountPage.Listener {
     }
 
     override fun onPageState(state: PlayCountPage.PageState) {
+        val before = lastPage
         lastPage = state
         val w = want
         val now = SystemClock.elapsedRealtime()
+        if (state.ad && before?.ad != true) {
+            adSince = now
+            log("advertisement item on the page")
+        } else if (!state.ad && before?.ad == true) {
+            log("advertisement item over after ${(now - adSince) / 1000} s")
+            adSince = 0L
+        }
         if (w == null) {
             // Nothing is mirrored, yet the page plays: another app may just have sent playback to
             // the page's device, and that command is being run on Spotishit's player. If Spotishit
@@ -473,6 +490,14 @@ object PlayCountMirror : PlayCountPage.Listener {
     private fun checkLanded() {
         val w = want ?: return
         if (landed || !w.playing) return
+        val now = SystemClock.elapsedRealtime()
+        if (PlayCountRules.waitForAd(lastPage?.ad == true, adSince, now)) {
+            // The player put an advertisement item before the track. Starting the track again
+            // would only schedule the item again, so the start waits for the item to end.
+            main.removeCallbacks(landCheck)
+            main.postDelayed(landCheck, PlayCountRules.LAND_MS)
+            return
+        }
         if (starts < PlayCountRules.MAX_STARTS) {
             log("${w.uri} did not start on Spotify: tried again")
             sendStart()
@@ -524,6 +549,7 @@ object PlayCountMirror : PlayCountPage.Listener {
         deviceId = null
         lastPage = null
         lastTrackState = null
+        adSince = 0L
         // When the page's device leaves, Spotify may list no active device for a moment. Spotishit's
         // own device then sends its state again so it is the active player while music plays.
         main.postDelayed({ ConnectManager.onMirrorChanged() }, DEVICE_LEFT_RESEND_MS)

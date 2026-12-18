@@ -75,8 +75,8 @@ public final class AppIcons {
             String active = current(c);
 
             LinearLayout grid = new LinearLayout(c); grid.setOrientation(LinearLayout.VERTICAL);
-            grid.setPadding(SoundSettings.dp(c, 16), SoundSettings.dp(c, 12), SoundSettings.dp(c, 16), SoundSettings.dp(c, 8));
-            content.addView(grid);
+            grid.setPadding(SoundSettings.dp(c, 8), SoundSettings.dp(c, 8), SoundSettings.dp(c, 8), SoundSettings.dp(c, 8));
+            SettingsKit.block(content, grid);
             LinearLayout line = null;
             for (int i = 0; i < IDS.length; i++) {
                 if (i % 4 == 0) { line = new LinearLayout(c); grid.addView(line, new LinearLayout.LayoutParams(-1, -2)); }

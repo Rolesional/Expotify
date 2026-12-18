@@ -74,10 +74,8 @@ public final class LookUi {
         try {
             app = c.getApplicationContext() == null ? c : c.getApplicationContext();
             density = c.getResources().getDisplayMetrics().density;
-            if (!Looks.prefs(c).contains("active") && !ThemeStore.prefs(c).contains("palette")) {
-                int index = Looks.DEFAULT_PRESET;
-                ThemeStore.apply(c, Looks.PALETTE_NAMES[index], Looks.PALETTES[index]);
-            }
+            // A new install keeps the default colours (Midnight Iris, ThemeStore.DEFAULT_PALETTE)
+            // with the default style; the style no longer brings colours of its own.
             look = Looks.sane(Looks.active(c));
             classic = look.classic();
         } catch (Throwable e) { look = new Looks.Look("Classic"); classic = true; }
@@ -130,10 +128,16 @@ public final class LookUi {
     }
 
     static Object gradient(int top, int bottom) throws Exception {
+        return gradient(new int[]{top, bottom});
+    }
+
+    /** A vertical Compose gradient through [stops], evenly spaced from top to bottom. */
+    static Object gradient(int[] stops) throws Exception {
         Class<?> companion = Class.forName("androidx.compose.ui.graphics.Brush$Companion");
         if (gradientMethod == null) { gradientMethod = companion.getMethod("verticalGradient-8A-3gB4", List.class, float.class, float.class, int.class); }
         Object owner = Class.forName("androidx.compose.ui.graphics.Brush").getField("Companion").get(null);
-        List<Object> colors = new ArrayList<>(); colors.add(box(packed(top))); colors.add(box(packed(bottom)));
+        List<Object> colors = new ArrayList<>();
+        for (int stop : stops) colors.add(box(packed(stop)));
         return gradientMethod.invoke(owner, colors, 0f, Float.POSITIVE_INFINITY, 0);
     }
 
@@ -309,8 +313,9 @@ public final class LookUi {
             prepare(navX, navY);
             int material = look.i(Looks.NAV_MATERIAL);
             boolean docked = look.i(Looks.NAV_LAYOUT) == Looks.DOCKED;
-            LookGlass.material(c, scene, NAV, bar.pill, bar.radius, material, true, docked);
-            if (bar.split) LookGlass.material(c, scene, ORB, bar.orb, bar.orbRadius, material, true, false);
+            // The bar's shadow stays below its top edge, so it does not darken the gap under the mini player.
+            LookGlass.material(c, scene, NAV, bar.pill, bar.radius, material, true, docked, LookGlass.SHADOW_BELOW);
+            if (bar.split) LookGlass.material(c, scene, ORB, bar.orb, bar.orbRadius, material, true, false, LookGlass.SHADOW_BELOW);
             if (!motion.live && selected >= 0) motion.to(selected);
             LookGlass.indicator(c, scene, bar, motion, n, look.i(Looks.NAV_LABELS) != Looks.HIDDEN, accent());
         } catch (Throwable ignored) { }
@@ -326,11 +331,32 @@ public final class LookUi {
                 int fill = material == Looks.OUTLINE ? bg : material == Looks.SOLID ? role(1) : LookGlass.mix(role(2), role(6), 0.2f);
                 return solid(fill);
             }
+            // At full strength the bottom bar's own brush is used; it has the same stops.
             if (k >= 0.999f) return brush;
             if (k <= 0.001f) return solid(0);
-            return gradient(LookGlass.alpha(bg, 0.55f * k), LookGlass.alpha(bg, 0.88f * k));
+            float[] alphas = LookGlass.stripAlphas(k);
+            int[] stops = new int[alphas.length];
+            for (int i = 0; i < alphas.length; i++) stops[i] = LookGlass.alpha(bg, alphas[i]);
+            return gradient(stops);
         } catch (Throwable e) { return brush; }
     }
+
+    /**
+     * True while the mini player sits directly above the tab bar. Its drop shadow is left out
+     * then, because the bar is only a few dp below and the shadow would show as a dark band
+     * between the two that the bar's glass cuts off at its top edge.
+     */
+    static volatile boolean miniOverTabs = true;
+
+    /** Called by the bottom bar with whether tabs are shown under the mini player. */
+    public static void miniOverTabs(boolean tabs) {
+        if (miniOverTabs == tabs) return;
+        miniOverTabs = tabs;
+        tickle();
+    }
+
+    /** The shadow mode for the mini player: none above the tab bar, all round otherwise. */
+    static int miniShadow(boolean overTabs) { return overTabs ? LookGlass.SHADOW_NONE : LookGlass.SHADOW_ALL; }
 
     public static float miniSide(float v) { return classic ? v : look.i(Looks.MINI_SHAPE) == Looks.DOCK ? 0 : look.f(Looks.MINI_MARGIN); }
     public static float miniBottom(float v) { return classic ? v : miniBottomFor(look, v); }
@@ -363,6 +389,21 @@ public final class LookUi {
             case Looks.DOCK: return 0;
             default: return Math.min(h / 2f, dp(10 * look.f(Looks.CORNERS)));
         }
+    }
+
+    /**
+     * The mini player's corner radius in pixels for a card [w] by [h] pixels, so drawings such
+     * as the Vibes snow can follow its outline. [density] converts dp to pixels.
+     */
+    public static float miniCornerPx(float w, float h, float density) {
+        try {
+            if (classic) return Math.min(h / 2f, 10f * density);
+            switch (look.i(Looks.MINI_SHAPE)) {
+                case Looks.PILL: return h / 2f;
+                case Looks.DOCK: return 0;
+                default: return Math.min(h / 2f, 10f * look.f(Looks.CORNERS) * density);
+            }
+        } catch (Throwable e) { return Math.min(h / 2f, 10f * density); }
     }
 
     static volatile java.lang.ref.WeakReference<LayoutCoordinates> miniCoords;
@@ -419,7 +460,7 @@ public final class LookUi {
             prepare(miniX, miniY);
             RectF r = new RectF(0, 0, w, h);
             boolean docked = look.i(Looks.MINI_SHAPE) == Looks.DOCK;
-            LookGlass.material(c, scene, MINI, r, miniRadius(w, h), look.i(Looks.MINI_MATERIAL), false, docked);
+            LookGlass.material(c, scene, MINI, r, miniRadius(w, h), look.i(Looks.MINI_MATERIAL), false, docked, miniShadow(miniOverTabs));
         } catch (Throwable ignored) { }
     }
 

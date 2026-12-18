@@ -55,7 +55,7 @@ class SpotifyLoginTransport(
     private val view: WebView,
     private val cookieJar: () -> CookieManager = { CookieManager.getInstance() },
 ) {
-    private val okHttp = OkHttpClient.Builder()
+    private val okHttp = com.music.spotui.net.SharedHttp.base.newBuilder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
         .callTimeout(25, TimeUnit.SECONDS)

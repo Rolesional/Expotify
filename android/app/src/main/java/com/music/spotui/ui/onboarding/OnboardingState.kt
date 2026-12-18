@@ -25,6 +25,7 @@ object OnboardingState {
     private const val PREFS = "spotishit_onboarding"
     private const val KEY_STATE = "state"
     private const val KEY_STEP = "step"
+    private const val KEY_NOTIFICATIONS_ASKED = "notifications_asked"
 
     /** The welcome steps or the setup screen still have to run. */
     const val PENDING = "pending"
@@ -73,6 +74,20 @@ object OnboardingState {
     fun skipPlaybackAccountPrompt(context: Context) {
         context.applicationContext.getSharedPreferences("spotify_playback", Context.MODE_PRIVATE)
             .edit().putBoolean("setup_seen", true).apply()
+    }
+
+    /**
+     * True once the listener has been offered notifications, either on the setup screen or by the
+     * one start-up request for installs that skipped it. The start-up request is not repeated, so
+     * "Not now" on the setup screen is respected.
+     */
+    @JvmStatic
+    fun notificationsAsked(context: Context): Boolean = prefs(context).getBoolean(KEY_NOTIFICATIONS_ASKED, false)
+
+    /** Records that notifications were offered, so later launches do not ask again. */
+    @JvmStatic
+    fun markNotificationsAsked(context: Context) {
+        prefs(context).edit().putBoolean(KEY_NOTIFICATIONS_ASKED, true).apply()
     }
 
     /** The welcome step to resume at, for example after the app restarts to change language. */

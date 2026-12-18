@@ -25,7 +25,6 @@ import android.os.Environment;
 import android.provider.MediaStore;
 import android.util.Base64;
 import android.util.Log;
-import android.widget.Button;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -572,11 +571,18 @@ public final class MusicFolder {
      * Stores a finished download in the music folder. FFmpeg and lyric work run before the
      * MusicFolder lock is taken, so a download never waits behind a repair pass that is tagging a
      * file. The lock covers only the MediaStore writes, the index and the stamp.
+     *
+     * The file is saved with the lyrics already stored on the phone. A lyrics lookup can take many
+     * seconds, so it runs afterwards on the lyrics thread ({@link LyricsEmbed#later}), which adds
+     * the lyrics to the saved file when it finds them.
      */
     public static File commit(Context context, Object song, File source, File fallback) {
         init(context);
-        if (inFolder(context, source)) return commitManaged(context, song, source, fallback);
-        return commitPrivate(context, song, source, fallback);
+        File saved = inFolder(context, source)
+                ? commitManaged(context, song, source, fallback)
+                : commitPrivate(context, song, source, fallback);
+        if (saved != null) LyricsEmbed.later(context, song);
+        return saved;
     }
 
     /** Tags a file that already lives in the music folder and replaces it in place. */
@@ -585,7 +591,7 @@ public final class MusicFolder {
         File canonical = null;
         try {
             canonical = source.getCanonicalFile();
-            prepared = LyricsEmbed.prepare(context, song, canonical, fallback);
+            prepared = LyricsEmbed.prepare(context, song, canonical, fallback, false);
             synchronized (MusicFolder.class) {
                 replaceInPlace(context, song, canonical, canonical, prepared, false);
             }
@@ -600,7 +606,7 @@ public final class MusicFolder {
 
     /** Stores a private download (outside the music folder) under the music folder's lock. */
     private static File commitPrivate(Context context, Object song, File source, File fallback) {
-        DownloadMetadata.Prepared prepared = LyricsEmbed.prepare(context, song, source, fallback);
+        DownloadMetadata.Prepared prepared = LyricsEmbed.prepare(context, song, source, fallback, false);
         try {
             synchronized (MusicFolder.class) {
                 return storePrivate(context, song, source, prepared, fallback);
@@ -690,59 +696,69 @@ public final class MusicFolder {
         }
     }
 
-    public static void append(Context context, LinearLayout column) {
-        PlaybackSettingsUi.section(context, column, "Download music folder");
-        LinearLayout card = PlaybackSettingsUi.card(context);
-        TextView location = PlaybackSettingsUi.text(context, folder(context), 18, 1, ThemeStore.map(PlaybackSetupUi.TEXT));
-        PlaybackSettingsUi.place(context, card, location, 12);
-        PlaybackSettingsUi.place(context, card, PlaybackSettingsUi.text(context,
-                "Downloads save and play directly from this folder. Files stay on your phone after uninstalling Spotishit.", 15, 0, ThemeStore.map(PlaybackSetupUi.MUTED)), 0);
-        PlaybackSettingsUi.place(context, card, PlaybackSettingsUi.button(context, "Change folder", false, () -> {
-            EditText input = new EditText(context);
-            input.setSingleLine(true);
-            input.setText(preferences(context).getString("folder", "Spotishit"));
-            input.setSelectAllOnFocus(true);
-            AlertDialog dialog = Lang.positive(Lang.negative(Lang.title(new AlertDialog.Builder(context), "Folder inside Music").setView(input), "Cancel", null), "Save", null).create();
-            dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
-                String name = input.getText().toString().trim();
-                if (!validFolder(name)) { input.setError("Use a folder name without slashes or special characters"); return; }
-                preferences(context).edit().putString("folder", name).apply(); DownloadRecognition.rememberFolderName(context, name); DownloadRecognition.scheduleRefresh(context);
-                Lang.setText(location, folder(context));
-                dialog.dismiss();
-            }));
-            dialog.show();
-        }), 0);
-        Button export = PlaybackSettingsUi.button(context, "Move existing downloads here", true, () -> { });
-        export.setOnClickListener(view -> {
-            export.setEnabled(false);
-            Lang.setText(export, "Moving…");
-            Context app = context.getApplicationContext();
-            WORK.execute(() -> {
-                int exported = 0;
-                int existing = 0;
-                int failed = 0;
-                try {
-                    List<kotlin.Pair<com.music.spotui.data.entity.SongsModel, String>> entries =
-                            com.music.spotui.data.preferences.DownloadCacheKt.getDownloadedEntries(app);
-                    for (kotlin.Pair<com.music.spotui.data.entity.SongsModel, String> entry : entries) {
-                        try {
-                            File source = new File(entry.getSecond());
-                            File saved = commit(app, entry.getFirst(), source, null);
-                            if (saved == null) { failed++; }
-                            else if (source.getCanonicalFile().equals(saved.getCanonicalFile())) { existing++; }
-                            else { exported++; }
-                        } catch (Exception error) { failed++; }
-                    }
-                } catch (Exception error) { failed++; }
-                String message = "Moved " + exported + "; already here " + existing + (failed == 0 ? "" : "; failed " + failed) + ". " + folder(app);
-                MAIN.post(() -> {
-                    export.setEnabled(true);
-                    Lang.setText(export, "Move existing downloads here");
-                    Lang.toast(app, message, Toast.LENGTH_LONG).show();
+    /**
+     * Settings > Data and storage > Music folder: the folder inside Music where downloads are saved,
+     * and an action that moves earlier downloads into it.
+     */
+    static void page(Context context, SoundSettings.Host host, String parent) {
+        host.open(TITLE, parent, () -> {
+            LinearLayout column = host.content();
+            TextView[] location = new TextView[1];
+            location[0] = SettingsKit.row(column, SoundSettings.glyph(context, SoundIcons.LIBRARY), "Folder", folder(context), () -> {
+                EditText input = new EditText(context);
+                input.setSingleLine(true);
+                input.setText(preferences(context).getString("folder", "Spotishit"));
+                input.setSelectAllOnFocus(true);
+                android.widget.FrameLayout box = new android.widget.FrameLayout(context);
+                int pad = SettingsKit.dp(context, 20);
+                box.setPadding(pad, SettingsKit.dp(context, 8), pad, 0);
+                box.addView(input);
+                AlertDialog dialog = Lang.positive(Lang.negative(Lang.title(new AlertDialog.Builder(context), "Folder inside Music").setView(box), "Cancel", null), "Save", null).create();
+                dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+                    String name = input.getText().toString().trim();
+                    if (!validFolder(name)) { input.setError(Lang.view("Use a folder name without slashes or special characters")); return; }
+                    preferences(context).edit().putString("folder", name).apply(); DownloadRecognition.rememberFolderName(context, name); DownloadRecognition.scheduleRefresh(context);
+                    Lang.setText(location[0], folder(context));
+                    dialog.dismiss();
+                }));
+                dialog.show();
+            });
+            boolean[] moving = new boolean[1];
+            TextView[] move = new TextView[1];
+            move[0] = SettingsKit.action(column, SoundSettings.glyph(context, SoundIcons.DOWNLOAD), "Move existing downloads here", SettingsKit.TEXT, () -> {
+                if (moving[0]) return;
+                moving[0] = true;
+                Lang.setText(move[0], "Moving…");
+                Context app = context.getApplicationContext();
+                WORK.execute(() -> {
+                    int exported = 0;
+                    int existing = 0;
+                    int failed = 0;
+                    try {
+                        List<kotlin.Pair<com.music.spotui.data.entity.SongsModel, String>> entries =
+                                com.music.spotui.data.preferences.DownloadCacheKt.getDownloadedEntries(app);
+                        for (kotlin.Pair<com.music.spotui.data.entity.SongsModel, String> entry : entries) {
+                            try {
+                                File source = new File(entry.getSecond());
+                                File saved = commit(app, entry.getFirst(), source, null);
+                                if (saved == null) { failed++; }
+                                else if (source.getCanonicalFile().equals(saved.getCanonicalFile())) { existing++; }
+                                else { exported++; }
+                            } catch (Exception error) { failed++; }
+                        }
+                    } catch (Exception error) { failed++; }
+                    String message = "Moved " + exported + "; already here " + existing + (failed == 0 ? "" : "; failed " + failed) + ". " + folder(app);
+                    MAIN.post(() -> {
+                        moving[0] = false;
+                        Lang.setText(move[0], "Move existing downloads here");
+                        Lang.toast(app, message, Toast.LENGTH_LONG).show();
+                    });
                 });
             });
+            SettingsKit.footer(column, "Files stay on your phone after Spotishit is uninstalled.");
         });
-        PlaybackSettingsUi.place(context, card, export, 4);
-        PlaybackSettingsUi.add(context, column, card);
     }
+
+    /** The name of the Music folder page in Settings. */
+    static final String TITLE = "Music folder";
 }

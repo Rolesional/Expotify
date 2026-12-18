@@ -401,11 +401,6 @@ public final class PlaybackAccounts {
             if (field.getType().getName().contains("GeckoSession$SessionState")) { field.setAccessible(true); field.set(null, null); }
         }
     }
-    public static void mintedFromBrowser(String token, long expires) {
-        if (configured()) { return; }
-        try { Class<?> type = Class.forName("com.music.spotui.data.api.SpotifyTokenProvider"); type.getMethod("setMintedToken", String.class, long.class).invoke(type.getField("INSTANCE").get(null), token, expires); }
-        catch (Throwable ignored) { }
-    }
     public static void cookieFromBrowser(Context context, String cookie) {
         if (configured()) { return; }
         try { Class<?> type = Class.forName("com.music.spotui.data.api.SpotifySession"); type.getMethod("setSpDc", Context.class, String.class).invoke(type.getField("INSTANCE").get(null), context, cookie); }
@@ -422,6 +417,8 @@ public final class PlaybackAccounts {
         String query = replayQuery; replayQuery = null;
         try {
             Class<?> owner = Class.forName("com.music.spotui.di.SongPlayer");
+            // The replay continues the paused request, so it keeps the request's start position.
+            com.music.spotui.di.SongPlayer.continueCurrentRequest();
             owner.getMethod("playSong", String.class, Context.class).invoke(owner.getField("INSTANCE").get(null), query, application);
             return true;
         } catch (Throwable ignored) { return true; }

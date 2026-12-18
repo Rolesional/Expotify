@@ -234,10 +234,10 @@ object PhoneStreamRelay {
                     ?: continue
                 val asset = stream.extras.getString(PluginContract.ExtraKeys.MEDIA_CACHE_KEY)?.takeIf { it.isNotBlank() } ?: url
                 val key = PlaybackCache.extensionKey(row.providerId, tier, canonical, asset)
-                remember(context, key, stream)
+                val stored = remember(context, key, stream)
                 return Session(
                     trackId = trackId,
-                    key = key,
+                    key = stored,
                     uri = Uri.parse(url),
                     upstream = HeaderInjectingHttpDataSourceFactory(stream.headers, DeferredStreamDataSource.USER_AGENT),
                     length = knownLength(context, key, stream),
@@ -288,10 +288,10 @@ object PhoneStreamRelay {
                 media.close()
                 continue
             }
-            remember(context, key, stream)
+            val stored = remember(context, key, stream)
             return Session(
                 trackId = trackId,
-                key = key,
+                key = stored,
                 uri = uri,
                 upstream = media.dataSourceFactory,
                 length = knownLength(context, key, stream),
@@ -341,7 +341,7 @@ object PhoneStreamRelay {
                 label = song.title.ifBlank { trackId },
                 resolver = { resolveFor(context, providerId, song, tier) },
                 expectedLength = length,
-                onLengthMismatch = { runCatching { cache.removeResource(key) } },
+                onLengthMismatch = { PlaybackCache.removeCopy(context, key, expectedLength = length) },
             )
             Log.i(TAG, "relay $trackId from the phone's cached start ($label)")
             return Session(
@@ -410,9 +410,14 @@ object PhoneStreamRelay {
         )
     }
 
-    private fun remember(context: Context, key: String, stream: StreamResult) {
+    /**
+     * Records the length and format of [stream] under [key] and returns the key its bytes are
+     * cached under: [key], or a key of its own when a different copy under [key] is in use (see
+     * PlaybackCache.admitStream), so the two files are never mixed.
+     */
+    private fun remember(context: Context, baseKey: String, stream: StreamResult): String {
         val length = stream.audio?.contentLengthBytes ?: -1L
-        PlaybackCache.dropIfDifferentFile(context, key, length)
+        val key = if (PlaybackCache.admitStream(context, baseKey, length)) baseKey else "$baseKey#length=$length"
         PlaybackCache.recordStreamMetadata(
             context = context,
             key = key,
@@ -421,6 +426,7 @@ object PhoneStreamRelay {
             qualityLabel = stream.audio?.qualityLabel,
             container = stream.audio?.container,
         )
+        return key
     }
 
     private fun knownLength(context: Context, key: String, stream: StreamResult): Long {

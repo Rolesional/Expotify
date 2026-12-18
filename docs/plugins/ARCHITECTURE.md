@@ -145,13 +145,14 @@ Manifest `CAPABILITIES` tokens map 1:1 to bit flags in `PluginContract.Capabilit
 | `auth_activity` | `CAP_AUTH_ACTIVITY` | `1 << 10` | Provides a plugin-owned sign-in/account `Activity` launched by explicit `Intent`. |
 | `dangerous_in_process` | `CAP_DANGEROUS_IN_PROCESS` | `1 << 11` | Requests Dangerous Mode classloading into the Spotishit process. |
 | `picker_activity` | `CAP_PICKER_ACTIVITY` | `1 << 12` | Exposes a per-track picker Activity and override results. |
+| `radio` | `CAP_RADIO` | `1 << 13` | Lists live radio stations through `IRadioProvider` (API 1.5, wire revision 6). Spotishit plays the returned HTTPS stream itself. |
 
 ### 3.5 Discovery Lifecycle
 
 1. Spotishit queries `PackageManager.queryIntentServices(Intent(ACTION_PLUGIN), GET_META_DATA)` on startup and on `ACTION_PACKAGE_ADDED` / `ACTION_PACKAGE_CHANGED` / `ACTION_PACKAGE_REMOVED`.
 2. For each resolved `ResolveInfo`, Spotishit reads static manifest `<meta-data>`, computes the APK signing certificate SHA-256 via `PackageManager.GET_SIGNING_CERTIFICATES`, and checks compatibility (`API_VERSION` and `MIN_HOST_API_VERSION`).
 3. **Unapproved plugins are never bound.** They appear in **Settings → Plugins** in a *Pending approval* state showing package name, developer-declared capabilities, and signing fingerprint.
-4. Once approved (and enabled), Spotishit binds the service (`BIND_AUTO_CREATE`), verifies `ISpotishitPlugin.getPluginInfo(HOST_API_VERSION)`, calls `initialize(hostConfig, hostCallback)`, and caches sub-interface binders (`IMediaSourcePlugin`, `IDownloadProvider`, `ILyricsProvider`, `IConnectPlugin`, `IPluginSettingsProvider`) matching declared capabilities.
+4. Once approved (and enabled), Spotishit binds the service (`BIND_AUTO_CREATE`), verifies `ISpotishitPlugin.getPluginInfo(HOST_API_VERSION)`, calls `initialize(hostConfig, hostCallback)`, and caches sub-interface binders (`IMediaSourcePlugin`, `IDownloadProvider`, `ILyricsProvider`, `IConnectPlugin`, `IPluginSettingsProvider`, and from API 1.5 `IRadioProvider`) matching declared capabilities.
 
 ---
 
@@ -693,7 +694,7 @@ All recoverable failures return a structured `PluginError` rather than throwing 
 | `ERROR_NETWORK` | `2` | Connectivity or upstream HTTP failure; retryable unless offline. |
 | `ERROR_NOT_FOUND` | `3` | Track or lyrics do not exist in this provider (`"<Plugin> doesn't have this track"` when pinned). |
 | `ERROR_AUTH_REQUIRED` | `4` | Missing or expired credentials; host surfaces sign-in prompt if `CAP_AUTH_ACTIVITY` is set. |
-| `ERROR_RATE_LIMITED` | `5` | Upstream quota/rate limit; honor `retryAfterMs` cooldown before re-querying. |
+| `ERROR_RATE_LIMITED` | `5` | Upstream quota/rate limit; honor `retryAfterMs` cooldown before re-querying. Without `retryAfterMs` the host waits 30 s, doubling for each repeated report up to 30 minutes. Background requests to an extension are spaced (2.5 s, 10 s within an hour of a report), and a tap on a song pinned to the extension asks again for up to 12 s; see the [extension debugging guide](../extension-debugging.md). |
 | `ERROR_ACCOUNT_SUSPENDED` | `6` | Provider account rejected/suspended; auto-disable provider and notify user once. |
 | `ERROR_QUALITY_UNAVAILABLE` | `7` | Requested tier (e.g., Dolby Atmos) unavailable; allow host Atmos → Lossless fallback. |
 | `ERROR_INVALID_ARGUMENT` | `8` | Malformed `TrackDescriptor` or invalid setting key/value. |

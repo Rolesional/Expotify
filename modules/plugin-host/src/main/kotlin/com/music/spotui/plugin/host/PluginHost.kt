@@ -29,6 +29,7 @@ import com.music.spotui.plugin.api.dangerous.SpotishitDangerousHost
 import com.music.spotui.plugin.api.dangerous.WebPlaybackCoordinator
 import com.music.spotui.plugin.host.binding.AndroidPluginServiceConnector
 import com.music.spotui.plugin.host.binding.PluginBindingManager
+import com.music.spotui.plugin.host.binding.SignInMemory
 import com.music.spotui.plugin.host.callback.PlaybackControlDelegate
 import com.music.spotui.plugin.host.callback.PlaybackObserverFanOut
 import com.music.spotui.plugin.host.callback.PluginCallbackListener
@@ -162,6 +163,9 @@ class PluginHost(
         cooldownFile = File(appContext.noBackupFilesDir, "plugin-rate-limits.txt"),
     )
 
+    /** The last sign-in state each extension reported, kept for the time before its process starts. */
+    private val signInMemory = SignInMemory(File(appContext.noBackupFilesDir, "plugin-signed-in.txt"))
+
     val dispatcher = PluginDispatcher(
         registry = registry,
         bindingManager = bindingManager,
@@ -175,12 +179,29 @@ class PluginHost(
         hasStoredAuthProvider = { pluginId ->
             bundleRepository.storageBrokerFor(pluginId)
                 .getString(ExtensionStorage.KEY_AUTH_COOKIES, null)
-                ?.isNotBlank() == true
+                ?.isNotBlank() == true ||
+                // Without stored cookies, the extension's last reported state decides. One that has
+                // not reported any yet is asked, so its own answer settles it.
+                signInMemory.lastKnown(pluginId) != false
         },
         missCacheFile = File(appContext.cacheDir, "plugin-track-misses.txt"),
+        listenerSites = { pluginId -> com.music.spotui.plugin.host.bundle.ListenerSites.hosts(appContext, pluginId) },
+        sourceTimings = com.music.spotui.plugin.host.dispatch.SourceTimings(File(appContext.noBackupFilesDir, "source-timings.json")),
     )
 
-    val streamBridge = PluginStreamBridge(introCache = mediaCacheWarmer as? HostIntroCache)
+    /**
+     * Bridges extension streams for playback. A pipe or a file the extension is still writing
+     * holds a lease on the bound session until the stream no longer needs the extension, so the
+     * idle window cannot close the producer in the middle of a song. The call that returned the
+     * stream hands its hold over to the bridge, so no idle close can run in between. Extensions
+     * that are not bound (built-in providers, or a session that has already ended) take no lease.
+     */
+    val streamBridge = PluginStreamBridge(
+        introCache = mediaCacheWarmer as? HostIntroCache,
+        producerLease = { pluginId, stream, maxHoldMs ->
+            bindingManager.adoptProducerLease(pluginId, stream, maxHoldMs)
+        },
+    )
 
     val dangerousLoader: DangerousModeLoader? = dangerousHostProvider?.let { provider ->
         val wrappedHostProvider = {
@@ -217,6 +238,10 @@ class PluginHost(
         deviceConditions.start()
         refreshDiscoveryAndReconcile()
         loadApprovedDangerousPlugins()
+
+        scope.launch(Dispatchers.IO) {
+            bindingManager.latestStatuses.collect { signInMemory.update(it) }
+        }
 
         packageMonitor.start()
         scope.launch {

@@ -13,11 +13,12 @@ package com.music.spotui.ui.extensions
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
-import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -50,6 +51,7 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -95,13 +97,13 @@ import com.music.spotui.stream.LookUi
 import com.music.spotui.ui.navigation.bottomChromeInset
 import com.music.spotui.ui.plugins.PluginDetailStateHolder
 import com.music.spotui.ui.plugins.PluginSettingsDependencies
-import com.music.spotui.ui.theme.AppPalette
-import com.music.spotui.ui.theme.ZiroBackground
-import com.music.spotui.ui.theme.ZiroRed
-import com.music.spotui.ui.theme.ZiroSurface
-import com.music.spotui.ui.theme.ZiroSurfaceRaised
-import com.music.spotui.ui.theme.ZiroTextPrimary
-import com.music.spotui.ui.theme.ZiroTextSecondary
+import com.music.spotui.ui.extensions.StorePalette.Accent as AppPalette
+import com.music.spotui.ui.extensions.StorePalette.Background as ZiroBackground
+import com.music.spotui.ui.extensions.StorePalette.Red as ZiroRed
+import com.music.spotui.ui.extensions.StorePalette.Surface as ZiroSurface
+import com.music.spotui.ui.extensions.StorePalette.Raised as ZiroSurfaceRaised
+import com.music.spotui.ui.extensions.StorePalette.TextPrimary as ZiroTextPrimary
+import com.music.spotui.ui.extensions.StorePalette.TextSecondary as ZiroTextSecondary
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -137,6 +139,11 @@ internal fun ExtensionDetailBody(
     onOpenDangerousMode: (String) -> Unit,
     onOpenDebug: (String) -> Unit = {},
 ) {
+    // Messages this extension writes itself are shown while its page is open (ExtensionAttention).
+    DisposableEffect(extensionId) {
+        com.music.spotui.extensions.ExtensionAttention.pageOpened(extensionId)
+        onDispose { com.music.spotui.extensions.ExtensionAttention.pageClosed(extensionId) }
+    }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val state by store.state.collectAsState()
@@ -158,6 +165,17 @@ internal fun ExtensionDetailBody(
                     detailHolder.loadDeclaredSettings(extensionId)
                 }
             }
+        }
+    }
+
+    // An extension that waits for something the listener does elsewhere (for example approving a
+    // sign-in code in a browser) asks for its settings to be read again while this page is open.
+    val refreshMs = remember(detailState?.settings) { settingsRefreshMs(detailState?.settings.orEmpty()) }
+    LaunchedEffect(refreshMs, extensionId) {
+        val wait = refreshMs ?: return@LaunchedEffect
+        while (true) {
+            kotlinx.coroutines.delay(wait)
+            withContext(Dispatchers.IO) { detailHolder?.loadDeclaredSettings(extensionId) }
         }
     }
 
@@ -223,131 +241,193 @@ internal fun ExtensionDetailBody(
         modifier = Modifier
             .fillMaxSize()
             .background(ZiroBackground),
-        contentPadding = PaddingValues(bottom = bottomChromeInset() + 32.dp),
+        contentPadding = PaddingValues(
+            bottom = bottomChromeInset() + 32.dp +
+                androidx.compose.foundation.layout.WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding(),
+        ),
     ) {
-        // Store-style header: icon on the left, name, tagline and the one action on the
-        // right, over a soft wash of the extension's colour.
+        // Store listing header: back button, icon beside the name and publisher, badges, the
+        // fact strip and one full-width action, over a soft wash of the extension's colour.
         item(key = "hero") {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(
                         Brush.verticalGradient(
-                            colors = listOf(heroTint.copy(alpha = 0.32f), ZiroBackground),
+                            colors = listOf(heroTint.copy(alpha = 0.26f), ZiroBackground),
                         ),
                     )
                     .statusBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                    .padding(horizontal = 16.dp),
             ) {
                 Row(
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .quietClick(role = Role.Button, onClick = onBack),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Chevron(ChevronDirection.Left, AppPalette, size = 18.dp)
-                    Spacer(Modifier.width(4.dp))
-                    Text(text = Lang.t("Extensions"), color = AppPalette, fontSize = 15.sp)
+                    Box(
+                        modifier = Modifier
+                            .size(40.dp)
+                            .clip(CircleShape)
+                            .background(Color.Black.copy(alpha = 0.28f))
+                            .quietClick(role = Role.Button, onClick = onBack),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        StoreIcon(StoreGlyph.Back, ZiroTextPrimary, size = 20.dp)
+                    }
                 }
-                Spacer(Modifier.height(6.dp))
-                Row(verticalAlignment = Alignment.Top) {
+                Spacer(Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
                     ExtensionIcon(
                         id = listing.id,
                         name = listing.name,
                         iconUrl = listing.iconUrl,
                         brandColor = listing.brandColor,
-                        size = 112.dp,
-                        cornerRadius = 26f,
+                        size = 76.dp,
+                        cornerRadius = 20f,
                     )
                     Spacer(Modifier.width(16.dp))
-                    Column(modifier = Modifier.weight(1f).heightIn(min = 112.dp)) {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = listing.name,
                             color = ZiroTextPrimary,
-                            fontSize = 22.sp,
-                            lineHeight = 26.sp,
+                            fontSize = 24.sp,
+                            lineHeight = 28.sp,
                             fontWeight = FontWeight.ExtraBold,
                             maxLines = 2,
                         )
                         Text(
-                            text = listing.tagline,
-                            color = ZiroTextSecondary,
-                            fontSize = 13.sp,
-                            lineHeight = 17.sp,
-                            maxLines = 2,
+                            text = listing.publisherName,
+                            color = AppPalette,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
                             modifier = Modifier.padding(top = 2.dp),
                         )
-                        PublisherBadge(
-                            publisherName = listing.publisherName,
-                            publisherKind = listing.publisherKind,
-                            developerMode = state.developerMode,
-                            modifier = Modifier.padding(top = 6.dp),
-                        )
                         Text(
-                            text = buildString {
-                                append(langFormat("Made by {}", listing.publisherName))
-                                if (listing.publisherKind == ExtensionPublisherKind.Community) {
-                                    append(" · ")
-                                    append(Lang.t("Reviewed by Obelisk Bots"))
-                                }
-                            },
+                            text = listOfNotNull(
+                                categoryOf(listing),
+                                Lang.t("Reviewed by Obelisk Bots")
+                                    .takeIf { listing.publisherKind == ExtensionPublisherKind.Community },
+                            ).joinToString(" · "),
                             color = ZiroTextSecondary,
-                            fontSize = 11.sp,
-                            maxLines = 2,
-                            modifier = Modifier.padding(top = 3.dp),
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            modifier = Modifier.padding(top = 2.dp),
                         )
-                        if (!listing.origin.isNullOrBlank()) {
-                            Text(
-                                text = "${Lang.t("Origin")} · ${listing.origin}",
-                                color = ZiroTextSecondary,
-                                fontSize = 11.sp,
-                                maxLines = 2,
-                                modifier = Modifier.padding(top = 2.dp),
-                            )
-                        }
-                        Spacer(Modifier.height(10.dp))
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            if (primaryAction != null) {
-                                ExtensionPill(
-                                    text = when (primaryAction) {
-                                        PrimaryAction.Get -> Lang.t("Get")
-                                        PrimaryAction.SignIn -> Lang.t("Sign in")
-                                        PrimaryAction.TurnOn -> Lang.t("Turn on")
-                                        PrimaryAction.Update -> Lang.t("Update")
-                                    }.uppercase(),
-                                    onClick = runPrimary,
-                                    containerColor = AppPalette,
-                                    contentColor = ZiroBackground,
-                                    fontSize = 14,
-                                )
-                            } else if (listing.phase is ExtensionPhase.NotInstalled) {
-                                ExtensionPill(
-                                    text = Lang.t("Soon").uppercase(),
-                                    onClick = {},
-                                    enabled = false,
-                                    containerColor = ZiroSurfaceRaised,
-                                    contentColor = ZiroTextSecondary,
-                                    fontSize = 14,
-                                )
-                            }
-                            if (listing.phase !is ExtensionPhase.NotInstalled) {
-                                Spacer(Modifier.width(10.dp))
-                                Text(
-                                    text = extensionStatusPhrase(listing),
-                                    color = extensionStatusColor(listing),
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1,
-                                )
-                            }
-                        }
                     }
                 }
-                Spacer(Modifier.height(18.dp))
+                Spacer(Modifier.height(12.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (listing.lossless) LosslessBadge()
+                    // The publisher's name is already under the title, so the row names only the
+                    // kind of publisher.
+                    when (listing.publisherKind) {
+                        ExtensionPublisherKind.Official ->
+                            StoreTag(Lang.t("Official"), StoreGlyph.Check, ink = StorePalette.Accent)
+                        ExtensionPublisherKind.Community -> StoreTag(Lang.t("Community"), null)
+                        ExtensionPublisherKind.Unverified -> PublisherBadge(
+                            publisherName = "",
+                            publisherKind = listing.publisherKind,
+                            developerMode = state.developerMode,
+                        )
+                    }
+                    if (listing.kind == ExtensionKind.Sandboxed) {
+                        StoreTag(Lang.t("Sandboxed"), StoreGlyph.Shield)
+                    }
+                }
+                if (!listing.origin.isNullOrBlank()) {
+                    Text(
+                        text = "${Lang.t("Origin")} · ${listing.origin}",
+                        color = ZiroTextSecondary,
+                        fontSize = 11.sp,
+                        maxLines = 2,
+                        modifier = Modifier.padding(top = 8.dp),
+                    )
+                }
+                Spacer(Modifier.height(16.dp))
                 StoreInfoStrip(listing)
+                Spacer(Modifier.height(16.dp))
+                when {
+                    listing.phase is ExtensionPhase.Installing || listing.phase is ExtensionPhase.Updating ->
+                        StoreActionButton(
+                            listing = listing,
+                            onInstall = {},
+                            onUpdate = {},
+                            onOpen = {},
+                            modifier = Modifier.fillMaxWidth(),
+                            large = true,
+                        )
+                    primaryAction != null ->
+                        StorePill(
+                            text = when (primaryAction) {
+                                PrimaryAction.Get -> Lang.t("Install")
+                                PrimaryAction.SignIn -> Lang.t("Sign in")
+                                PrimaryAction.TurnOn -> Lang.t("Turn on")
+                                PrimaryAction.Update -> Lang.t("Update")
+                            },
+                            primary = true,
+                            large = true,
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = runPrimary,
+                        )
+                    listing.phase is ExtensionPhase.NotInstalled ->
+                        StorePill(
+                            text = Lang.t("Needs a newer Spotishit"),
+                            primary = false,
+                            enabled = false,
+                            large = true,
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {},
+                        )
+                    else ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center,
+                        ) {
+                            StoreIcon(StoreGlyph.Check, extensionStatusColor(listing), size = 16.dp)
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = extensionStatusPhrase(listing),
+                                color = extensionStatusColor(listing),
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                            )
+                        }
+                }
+                if (listing.lossless) {
+                    Text(
+                        text = Lang.t(
+                            "Returns lossless audio. With Lossless chosen in Settings > Playback quality, Spotishit asks lossless sources first.",
+                        ),
+                        color = ZiroTextSecondary,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                        modifier = Modifier.padding(top = 10.dp),
+                    )
+                }
                 if (listing.description.isNotBlank() && listing.description != listing.tagline) {
                     Text(
+                        text = Lang.t("About this extension"),
+                        color = ZiroTextPrimary,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        modifier = Modifier.padding(top = 22.dp),
+                    )
+                    Text(
                         text = listing.description,
+                        color = ZiroTextSecondary,
+                        fontSize = 13.sp,
+                        lineHeight = 19.sp,
+                        modifier = Modifier.padding(top = 6.dp),
+                    )
+                } else if (listing.tagline.isNotBlank()) {
+                    Text(
+                        text = listing.tagline,
                         color = ZiroTextSecondary,
                         fontSize = 13.sp,
                         lineHeight = 19.sp,
@@ -470,6 +550,36 @@ internal fun ExtensionDetailBody(
             }
         }
 
+        if (listing.browserCheck && listing.phase !is ExtensionPhase.NotInstalled) {
+            item(key = "browser_check") {
+                Column(Modifier.padding(horizontal = 16.dp)) {
+                    ExtensionSectionHeading(
+                        text = Lang.t("Browser check"),
+                        modifier = Modifier.padding(top = 20.dp, bottom = 10.dp),
+                    )
+                    ExtensionCard {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = Lang.t("No account needed. Spotishit runs this check when the extension asks for it."),
+                                color = ZiroTextPrimary,
+                                fontSize = 14.sp,
+                                modifier = Modifier.weight(1f).padding(end = 12.dp),
+                            )
+                            ExtensionGhostButton(
+                                text = Lang.t("Run check"),
+                                onClick = { store.startSignIn(listing.id) },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         if (listing.account !is ExtensionAccount.NotNeeded && listing.phase !is ExtensionPhase.NotInstalled) {
             item(key = "account") {
                 Column(Modifier.padding(horizontal = 16.dp)) {
@@ -523,6 +633,30 @@ internal fun ExtensionDetailBody(
         } else {
             null
         }
+        val welcome = orpheonPkg?.manifest?.welcome
+        if (orpheonPkg != null && welcome != null) {
+            item(key = "orpheon_welcome") {
+                OrpheonWelcomeCard(welcome)
+            }
+        }
+        val replaced = orpheonPkg?.manifest?.replaces.orEmpty()
+            .filter { OrpheonRuntime.packageForId(it) != null && OrpheonRuntime.isEnabled(it) }
+        if (orpheonPkg != null && replaced.isNotEmpty() && OrpheonRuntime.isEnabled(listing.id)) {
+            item(key = "orpheon_replaces") {
+                OrpheonReplacesCard(orpheonPkg.manifest.name, replaced)
+            }
+        }
+        if (orpheonPkg != null && orpheonPkg.manifest.hasAction("webview.page") && OrpheonRuntime.isEnabled(listing.id)) {
+            item(key = "orpheon_page") {
+                val context = androidx.compose.ui.platform.LocalContext.current
+                Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+                    ExtensionGhostButton(
+                        text = Lang.t("Open its page"),
+                        onClick = { com.music.spotui.orpheon.OrpheonPages.open(context, listing.id) },
+                    )
+                }
+            }
+        }
         if (orpheonPkg != null && orpheonPkg.manifest.settings.isNotEmpty()) {
             item(key = "orpheon_settings") {
                 OrpheonSettingsSection(
@@ -558,7 +692,10 @@ internal fun ExtensionDetailBody(
                                         scope.launch(Dispatchers.IO) { detailHolder?.updateInt(listing.id, key, value) }
                                     },
                                     onAction = { item ->
-                                        if (isDestructiveAction(item)) {
+                                        val address = settingOpenUrl(item)
+                                        if (address != null) {
+                                            openSettingAddress(context, address)
+                                        } else if (isDestructiveAction(item)) {
                                             pendingDestructiveAction = item
                                         } else {
                                             scope.launch(Dispatchers.IO) { detailHolder?.invokeAction(listing.id, item.key) }
@@ -889,6 +1026,32 @@ internal fun groupSettingsIntoCards(
         )
     }
     return groups
+}
+
+/** The shortest refresh interval any setting asks for, at least one second, or null when none does. */
+private fun settingsRefreshMs(settings: List<SettingItem>): Long? =
+    settings.mapNotNull { item ->
+        @Suppress("DEPRECATION")
+        (item.extras.get(PluginContract.SettingExtra.REFRESH_MS) as? Number)?.toLong()?.takeIf { it > 0 }
+    }.minOrNull()?.coerceAtLeast(1_000L)
+
+/** The `https` address an action item asks the host to open, if it names one. */
+private fun settingOpenUrl(item: SettingItem): String? {
+    if (item.type != PluginContract.SettingType.ACTION) return null
+    val raw = item.extras.getString(PluginContract.SettingExtra.OPEN_URL)?.trim().orEmpty()
+    val uri = runCatching { android.net.Uri.parse(raw) }.getOrNull() ?: return null
+    return raw.takeIf { uri.scheme.equals("https", ignoreCase = true) && !uri.host.isNullOrBlank() }
+}
+
+/** Opens an address an extension's setting names in the listener's browser. */
+private fun openSettingAddress(context: Context, address: String) {
+    val intent = Intent(Intent.ACTION_VIEW, android.net.Uri.parse(address))
+    if (context !is android.app.Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    try {
+        context.startActivity(intent)
+    } catch (_: ActivityNotFoundException) {
+        com.music.spotui.update.AppNotice.show(context, Lang.t("No browser is available to open this address"))
+    }
 }
 
 @Composable
@@ -1395,7 +1558,7 @@ private fun OrpheonSettingsSection(
                                 .heightIn(min = 48.dp)
                                 .quietClick {
                                     OrpheonRuntime.fireSetting(providerId, setting.key)
-                                    Toast.makeText(context, "$extensionName: ${setting.label}", Toast.LENGTH_SHORT).show()
+                                    com.music.spotui.update.AppNotice.show("$extensionName: ${setting.label}")
                                 }
                                 .padding(vertical = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -1561,7 +1724,7 @@ private fun launchActivity(context: Context, packageName: String, action: String
     try {
         context.startActivity(Intent(action).setPackage(packageName))
     } catch (_: ActivityNotFoundException) {
-        Toast.makeText(context, Lang.t("This plugin's screen is not available."), Toast.LENGTH_SHORT).show()
+        com.music.spotui.update.AppNotice.error(Lang.t("This plugin's screen is not available."))
     }
 }
 
@@ -1593,7 +1756,7 @@ private fun StoreInfoStrip(listing: ExtensionListing) {
         (listing.latestVersion ?: listing.version)?.takeIf { it.isNotBlank() }?.let { add(Lang.t("Version") to it) }
     }
     Column {
-        Box(Modifier.fillMaxWidth().height(0.5.dp).background(com.music.spotui.ui.theme.ZiroOutline))
+        Box(Modifier.fillMaxWidth().height(0.5.dp).background(StorePalette.Outline))
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1627,11 +1790,58 @@ private fun StoreInfoStrip(listing: ExtensionListing) {
                             .width(0.5.dp)
                             .height(34.dp)
                             .align(Alignment.CenterVertically)
-                            .background(com.music.spotui.ui.theme.ZiroOutline),
+                            .background(StorePalette.Outline),
                     )
                 }
             }
         }
-        Box(Modifier.fillMaxWidth().height(0.5.dp).background(com.music.spotui.ui.theme.ZiroOutline))
+        Box(Modifier.fillMaxWidth().height(0.5.dp).background(StorePalette.Outline))
+    }
+}
+
+/** The extension's own `welcome`: what it does and the steps left to the listener. */
+@Composable
+private fun OrpheonWelcomeCard(welcome: com.music.spotui.orpheon.OrpheonWelcome) {
+    ExtensionCard(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+        ExtensionSectionHeading(Lang.t("Getting started"))
+        if (welcome.message.isNotBlank()) {
+            Spacer(Modifier.height(6.dp))
+            Text(welcome.message, color = ZiroTextSecondary, fontSize = 14.sp)
+        }
+        welcome.steps.forEachIndexed { index, step ->
+            Spacer(Modifier.height(6.dp))
+            Text("${index + 1}. $step", color = ZiroTextPrimary, fontSize = 14.sp)
+        }
+    }
+}
+
+/**
+ * Shown when this extension says it takes the place of others that are still on ([replaced]):
+ * one button turns each of them off.
+ */
+@Composable
+private fun OrpheonReplacesCard(name: String, replaced: List<String>) {
+    var remaining by remember(replaced) { mutableStateOf(replaced) }
+    if (remaining.isEmpty()) return
+    ExtensionCard(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+        Text(
+            langFormat("{} takes the place of these extensions:", name),
+            color = ZiroTextSecondary,
+            fontSize = 14.sp,
+        )
+        remaining.forEach { id ->
+            val other = OrpheonRuntime.packageForId(id)?.manifest?.name ?: id
+            Spacer(Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(other, color = ZiroTextPrimary, fontSize = 14.sp, modifier = Modifier.weight(1f))
+                ExtensionGhostButton(
+                    text = Lang.t("Turn off"),
+                    onClick = {
+                        OrpheonRuntime.setEnabled(id, false)
+                        remaining = remaining - id
+                    },
+                )
+            }
+        }
     }
 }

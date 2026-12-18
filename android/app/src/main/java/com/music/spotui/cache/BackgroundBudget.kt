@@ -34,6 +34,10 @@ import android.os.SystemClock
  *   favourite caching defer until screen on or an active remote TV viewer, keeping immediate next-
  *   track preparation intact.
  *
+ * - While Android reports that the phone is hot ([ThermalGuard]), a warm phone is treated like
+ *   Battery Saver, a hot phone also stops caching rows on screen and opened pages, and at the
+ *   critical level only the next song is prepared.
+ *
  * Conditions are read from system services and kept for [SNAPSHOT_MS] so callers on hot paths
  * (list scrolling, prefetch workers) do not repeat the binder calls.
  */
@@ -51,9 +55,14 @@ object BackgroundBudget {
         val charging: Boolean,
         val batteryPercent: Int,
         val lowEnd: Boolean = false,
+        /** The heat level from [ThermalGuard], [ThermalGuard.NONE] when the phone is cool. */
+        val heat: Int = ThermalGuard.NONE,
     ) {
-        /** True when the device asks apps to save energy or the battery is low and unplugged. */
-        val saving: Boolean get() = powerSave || lowBattery
+        /**
+         * True when the device asks apps to save energy, the battery is low and unplugged, or the
+         * phone is warm.
+         */
+        val saving: Boolean get() = powerSave || lowBattery || heat >= ThermalGuard.WARM
 
         val lowBattery: Boolean get() = !charging && batteryPercent in 0 until LOW_BATTERY_PERCENT
     }
@@ -79,8 +88,9 @@ object BackgroundBudget {
     @JvmStatic
     fun allows(conditions: Conditions, work: Work): Boolean = when (work) {
         Work.NEXT -> true
-        Work.QUEUE -> !conditions.lowEnd || conditions.screenOn
-        Work.VISIBLE, Work.CONTEXT -> conditions.screenOn && !conditions.lowBattery && !conditions.dataSaver
+        Work.QUEUE -> (!conditions.lowEnd || conditions.screenOn) && conditions.heat < ThermalGuard.CRITICAL
+        Work.VISIBLE, Work.CONTEXT -> conditions.screenOn && !conditions.lowBattery && !conditions.dataSaver &&
+            conditions.heat < ThermalGuard.HOT
         Work.PREDICT -> conditions.screenOn && conditions.unmetered && !conditions.saving
         Work.DEEP -> conditions.unmetered && !conditions.saving &&
             (conditions.screenOn || (conditions.charging && !conditions.lowEnd))
@@ -100,7 +110,7 @@ object BackgroundBudget {
     fun visibleRows(conditions: Conditions, fullCount: Int): Int =
         when {
             !conditions.unmetered -> minOf(fullCount, METERED_VISIBLE_ROWS)
-            conditions.powerSave -> minOf(fullCount, BATTERY_SAVER_VISIBLE_ROWS)
+            conditions.powerSave || conditions.heat >= ThermalGuard.WARM -> minOf(fullCount, BATTERY_SAVER_VISIBLE_ROWS)
             else -> fullCount
         }
 
@@ -189,6 +199,7 @@ object BackgroundBudget {
             charging = runCatching { battery?.isCharging }.getOrNull() ?: false,
             batteryPercent = percent,
             lowEnd = !com.music.spotui.BuildConfig.IS_TV && lowEndDevice(context),
+            heat = ThermalGuard.level(context),
         )
     }
 }

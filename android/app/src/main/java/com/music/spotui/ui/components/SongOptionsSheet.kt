@@ -13,6 +13,8 @@ package com.music.spotui.ui.components
 
 import android.content.Context
 import android.content.Intent
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.clickable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -40,7 +42,6 @@ import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -137,12 +138,13 @@ fun SongOptionsSheet(
         return
     }
 
-    ModalBottomSheet(
+    AppModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         containerColor = ZiroSurface,
     ) {
-        Column(modifier = Modifier.navigationBarsPadding()) {
+        // The options scroll when the screen is too short for all of them (car head units).
+        Column(modifier = Modifier.verticalScroll(rememberScrollState()).navigationBarsPadding()) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
@@ -211,8 +213,17 @@ fun SongOptionsSheet(
                 enabled = !downloadingNow,
             ) {
                 if (downloaded) {
-                    com.music.spotui.data.preferences.removeDownload(context, song.id.toString())
-                    downloaded = false
+                    // Removes the file, its index entry, its source record and its media
+                    // library row; Android asks first for a file an earlier install saved.
+                    com.music.spotui.downloads.DownloadDeletion.remove(
+                        context,
+                        { com.music.spotui.downloads.DownloadDeletion.targetsFor(context, listOf(song)) },
+                    ) { removed ->
+                        if (removed > 0) {
+                            downloaded = false
+                            com.music.spotui.update.AppNotice.success(com.music.spotui.stream.Lang.t("Download removed"))
+                        }
+                    }
                 } else {
                     downloadingNow = true
                     com.music.spotui.di.SongPlayer.downloadSong(song, context) { ok ->
@@ -274,6 +285,26 @@ fun SongOptionsSheet(
                     }
                     onDismiss()
                 }
+            }
+            com.music.spotui.ui.extensions.OrpheonMenuEntries(
+                kind = "track",
+                uri = song.spotifyTrackId.takeIf { it.isNotBlank() }?.let { "spotify:track:$it" } ?: song.url,
+                title = song.title,
+                subtitle = song.singer,
+                onDone = onDismiss,
+            )
+            SongMenuRow(
+                com.music.spotui.codes.SpotifyCodeIcon,
+                "Show Spotify Code",
+                enabled = song.spotifyTrackId.isNotBlank(),
+            ) {
+                com.music.spotui.codes.SpotifyCodeState.show(
+                    "spotify:track:" + song.spotifyTrackId,
+                    song.title,
+                    song.singer,
+                    song.coverUri,
+                )
+                onDismiss()
             }
             SongMenuRow(Icons.Default.Share, "Share") {
                 // Share the real Spotify track link when we know the id.

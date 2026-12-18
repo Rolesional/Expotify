@@ -29,122 +29,100 @@ import android.widget.TextView;
 
 /** Shows the notes for this release once as a full-screen themed page. */
 public final class WhatsNew {
-    static final String VERSION = "2.0.1";
-    static final String SINCE = "1.8.739";
+    static final String VERSION = "2.1.0";
+    static final String SINCE = "2.0.1";
     static final String SOURCE_URL = "https://github.com/obeliskbots";
     private static final String PREFS = "spotishit_whats_new";
     private static final String SHOWN_VERSION = "shown_version";
     private static final int BG = 0xff182225, SURFACE = 0xff202b2f, RAISED = 0xff2b363a, TEXT = 0xffc8ecfa, TEXT2 = 0xff829aa5, HIGH = 0xffff5364;
 
-    static final String[] ORPHEON_PERKS = {
-        "Install any Orpheon extension from its GitHub, GitLab or Codeberg address, or from a .zip file",
-        "Orpheon extensions sit in Settings → Extensions next to every other extension",
-        "Put them anywhere in your play and download order, or pin one to a song",
-        "Their settings and sign-in pages work inside Spotishit",
-        "Lossless FLAC from Orpheon sources is checked against the song before it plays",
-        "Orpheon extensions sync to Spotishit TV with everything else"
+    static final String[] LOSSLESS_PERKS = {
+        "Lossless FLAC and ALAC playback, up to 24-bit / 192 kHz Hi-Res",
+        "Six lossless extensions: Ak1ra, Cyan, Lossless FLAC, ARCOD, Monochrome and SpotiFLAC",
+        "New installs set all six up on first start, in the best order; everyone else adds them from the store's Lossless tab with one tap",
+        "Every lossless song is checked as it plays: Spotishit decodes the FLAC and reads its spectrum, so a file made from an MP3 is caught",
+        "Clear verdicts in Now Playing: Lossless verified, Hi-Res verified, Upsampled or Likely from a lossy file",
+        "Now Playing shows the source, format, bit depth and sample rate, for example Cyan · FLAC · 16-bit/44.1 kHz",
+        "Lossless sources are asked together, so a lossless song starts fast and no single source gets overloaded",
+        "If a source has a hiccup mid-song, Spotishit moves to another lossless source on its own",
+        "Choosing Lossless with no lossless source installed takes you straight to the Lossless tab"
     };
 
-    static final String[] OPEN_PERKS = {
-        "Rebuilt from the ground up as one readable source project instead of a patched app",
-        "Every line of code is public under the AGPL-3.0 licence, so anyone can read, build and improve it",
-        "Faster to start, lighter on memory and easier to keep working",
-        "Extensions are separate apps with their own sandbox, and you choose which ones to install"
+    static final String[] DOWNLOAD_PERKS = {
+        "Downloads save real lossless FLAC and ALAC files, and Lossless is the new default",
+        "Every lossless source is asked before a compressed file is accepted",
+        "Find the best quality: ask every lossless source and keep the best file",
+        "Lossless copies: swap songs you saved as MP3 or AAC for lossless versions",
+        "Songs that aren't found right away are tried again automatically, until a lossless file comes through",
+        "Every download is checked: the right recording, the right length, and real lossless audio",
+        "Download whole playlists, Liked Songs and albums, and Keep it downloaded keeps them in sync",
+        "Stop means stop: songs being saved stop at once, and kept playlists pause until you resume",
+        "The Downloads page shows where each song came from and whether its quality was verified"
     };
 
-    static final String[] TV_PERKS = {
-        "A full Android TV app with Home, Search, your library, lyrics and a big-screen Now Playing",
-        "Link your phone with a QR code or a 6-digit code over your Wi-Fi",
-        "Cast from your phone: the TV plays, the phone is the remote",
-        "Your phone can stream to the TV with its own sources, so the TV needs no setup",
-        "Shuffle, smart shuffle, repeat, themes, extensions and play order stay in sync"
+    static final String[] STORE_PERKS = {
+        "A brand-new extension store with Discover, Lossless, Search, Order and Installed tabs",
+        "New extensions: Ak1ra, Cyan, ARCOD, JioSaavn, Tidal, Qobuz, Home Server (WebDAV) and Live radio",
+        "Top charts show what other listeners really install",
+        "Full Orpheon support: their blocks on Home, Search, menus and the player, with settings and sign-in pages",
+        "Put as many sources in your play and download order as you like, per quality",
+        "Spotishit measures each source on your phone and recommends a faster order",
+        "Browser checks run quietly in the background, and only the extension you're using can show a warning",
+        "Busy sources are paced and given a break automatically, so they keep working for you"
     };
 
     static final String[][] SECTIONS = {
-        {"🎙️", "DJ voice is back in 2.0.1",
-            "The DJ speaks with your phone's voice again, with no download needed",
-            "Download the KittenTTS 2 Pico voice in DJ settings for the on-device DJ voices"},
-        {"⚡", "Instant playback",
-            "Smart Cache keeps the songs you play most ready to start, up to 5 GB by default",
-            "The next song, your queue and the rows on screen are prepared ahead of time",
-            "Skipping to a prepared song is instant, even in the middle of a track",
-            "Cached songs start immediately after a restart",
-            "Liked Songs and your favourite playlists are warmed in the background on Wi-Fi",
-            "Extensions are asked in parallel, so one slow source no longer holds up the next"},
-        {"📶", "Offline and weak connections",
-            "Home, Your Library, Liked Songs and saved playlists open without a connection",
-            "Songs you can't play offline are dimmed, so you know what will work",
-            "A small status pill shows offline, weak connection and back online",
-            "Playback waits for the connection and resumes on its own, or you can cancel",
-            "Weak connections prefer songs you already have"},
-        {"👥", "Spotify accounts",
-            "Add more Spotify accounts in Settings → Account → Spotify accounts",
-            "Each account shows its own name and profile picture",
-            "Keep your main account out of background work if you prefer",
-            "With extra accounts, more of your library can be prepared ahead"},
-        {"⚙️", "A new Settings",
-            "Settings fits on one screen, with large tiles for every area",
-            "Make it yours: a step-by-step guide to style, colours, seek bar, Home glow and app icon",
-            "Themes, Looks and colours now live together",
-            "Settings remembers where you were when you come back",
-            "A new profile sidebar with your account, shortcuts and Spotishit TV"},
-        {"📚", "Your Library",
-            "Drag to reorder your library in list or grid view, and reset it any time",
-            "Pin, reorder, hide and show items from the Pinned row",
-            "Compact rows fit more of your library on screen",
-            "Downloads has a fresh look and shows its covers even offline",
-            "Deleting a playlist shows a clear confirmation"},
-        {"➕", "Create",
-            "A new create sheet: start a playlist or an AI playlist from the + button",
-            "AI playlists: describe a mood, review the songs, remove any, ask for changes and save",
-            "AI playlists mix songs you love with new finds and never repeat an artist back to back",
-            "Creating a playlist works reliably again"},
-        {"🎚️", "DJ",
-            "A redesigned DJ with a vibe grid and one Start and Stop button",
-            "Fine-tune energy, mood and familiar versus new",
-            "Separate pages for mixing, voice and AI connection",
-            "Better tempo, energy and album spacing between songs"},
-        {"🔁", "Playback",
-            "Repeat once or repeat on for the song that's playing",
-            "A new queue sheet: Next in queue and Next from, drag to reorder, select to remove",
-            "Shuffle, repeat and the sleep timer are one tap away from the queue",
-            "Speed, pitch and effects can follow one song, one playlist or all music",
-            "Speed and pitch apply before a song starts, with no jump",
-            "Crossfades between songs are smoother and more reliable",
-            "Spotishit checks that a song is the right recording and skips wrong versions",
-            "Skip unavailable tracks moves past songs that can't play"},
-        {"🔒", "Lock screen",
-            "Lock screen lyrics: a live wallpaper with the current line, lit word by word",
-            "The glow takes its colour from the album cover",
-            "Style it: size, rows, alignment, timing, glow and darkening, with a preview",
-            "Your own wallpaper comes back when the music stops",
-            "Album covers on the lock screen load more reliably after a skip"},
-        {"🏠", "Home",
-            "Home glow: pick one of six colours or mix your own",
-            "Covers you've seen before appear instantly, without a loading shimmer",
-            "The filter row stays pinned while you scroll",
-            "Smoother scrolling on every phone"},
-        {"🔍", "Search",
-            "Recent searches show their titles and artwork",
-            "Back closes Search the way you expect",
-            "Search stays clear of the mini player"},
-        {"🖼️", "App icon",
-            "Seven launcher icons with a crisp new design that fits every icon shape",
-            "Themed icons on Android 13 and later",
-            "Spotishit works as an icon pack in your launcher's icon themes"},
-        {"🔗", "Spotify",
-            "Your plays can count on Spotify: Settings → Account → Spotify Sync",
-            "Spotify Connect follows Spotishit after a crossfade",
-            "Picking a song from another Spotify app plays it in Spotishit"},
-        {"🧩", "Extensions",
-            "A debug console for every extension: Settings → Extensions → choose one",
-            "See each extension's requests and results, test it with the current song and share a report",
-            "Extensions that pause for a while are skipped until they are ready again"},
-        {"🔋", "Speed and battery",
-            "Starts in about half the time on older phones",
-            "Uses less battery while playing in the background",
-            "Uses less memory, with the screen on and off",
-            "Lighter on low-end phones, with smoother Now Playing and lyrics"},
+        {"⚡", "Faster and lighter",
+            "The app is about 30 % smaller: 24 MB instead of 35 MB",
+            "Uses far less memory: Home went from about 240 MB to 160 MB",
+            "Animations are twice as snappy across the whole app",
+            "No more \"not responding\" when you tap play right after opening the app",
+            "Songs on screen are prepared ahead on Wi-Fi, so taps start sooner",
+            "Search answers faster",
+            "The phone stays cooler during long sessions"},
+        {"🎬", "Now Playing",
+            "Best part: one tap jumps to the most-replayed moment of a song",
+            "Song and Video: switch to the music video right over the cover",
+            "Lyrics under the cover, lit word by word",
+            "A new Speed and pitch card with Reverb and an 18 dB Bass boost tuned for phone speakers",
+            "AI karaoke: remove the vocals on your phone and sing along",
+            "Previews: swipe through new songs picked from what you're playing and what you love",
+            "Bit-perfect output to USB DACs",
+            "A redesigned Now Playing menu"},
+        {"🎤", "Lyrics",
+            "Studio lyrics: word-by-word sweep with glow, backing vocals and duets",
+            "Lyrics translation and Genius song meanings",
+            "Many more lyrics sources, so more songs have synced lyrics",
+            "Fine-tune the timing of any song's lyrics",
+            "Keep the screen on while lyrics play",
+            "A redesigned lyrics sheet"},
+        {"🎨", "Make it yours",
+            "A new Customize editor with a live preview of your own phone",
+            "Midnight Iris is the new default, plus 11 new colour palettes and Catppuccin, Dracula and Nord",
+            "Vibes: falling effects, hanging decorations, button styles and fun tap animations",
+            "A widget studio with 8 looks, synced lyrics on your home screen and better sizes"},
+        {"📻", "More to listen to",
+            "Live radio with its own page and a Search tile",
+            "Free audiobooks",
+            "A new podcast player, with ad breaks inside episodes skipped",
+            "Replay: your listening year in review",
+            "Scrobbling to Last.fm and ListenBrainz",
+            "Automix blends one song into the next, and a list can stop after its last song"},
+        {"📚", "Library and sharing",
+            "Edit a playlist's cover, and edit playlists with a long press",
+            "Likes work offline and sync later",
+            "Spotify Codes for sharing songs",
+            "Cast to Chromecast",
+            "New release notifications from artists you follow",
+            "Back up your settings to Google Drive, and a Quick Settings tile"},
+        {"⌚", "Every screen",
+            "Wear OS: control your music from your watch",
+            "Tablet, foldable and landscape layouts",
+            "Lock screen covers appear right away after a skip"},
+        {"⚙️", "Settings",
+            "A redesigned Settings with clean line icons",
+            "Search every setting",
+            "Fewer screens, each in one place"},
     };
 
     static final String[] AUTO_STEPS = {
@@ -241,8 +219,16 @@ public final class WhatsNew {
         dialog = new Dialog(activity, android.R.style.Theme_Material_NoActionBar);
         FrameLayout frame = new FrameLayout(activity);
         frame.setBackgroundColor(c(ThemeStore.map(BG)));
-        LinearLayout root = column();
-        frame.addView(root, new FrameLayout.LayoutParams(-1, -1));
+        // On tablets and unfolded phones the page keeps a readable width, centred in the window.
+        LinearLayout root = new LinearLayout(activity) {
+            @Override protected void onMeasure(int widthSpec, int heightSpec) {
+                int most = dp(720);
+                if (MeasureSpec.getSize(widthSpec) > most) widthSpec = MeasureSpec.makeMeasureSpec(most, MeasureSpec.EXACTLY);
+                super.onMeasure(widthSpec, heightSpec);
+            }
+        };
+        root.setOrientation(LinearLayout.VERTICAL);
+        frame.addView(root, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER_HORIZONTAL));
 
         ScrollView scroll = new ScrollView(activity);
         scroll.setClipToPadding(false);
@@ -258,11 +244,11 @@ public final class WhatsNew {
         LinearLayout.LayoutParams tagSize = new LinearLayout.LayoutParams(-2, -2);
         body.addView(tag, tagSize);
         body.addView(text("What's new 🎉", 32, heavy, c(ThemeStore.map(TEXT))), margins(-1, -2, 0, 16, 0, 0));
-        body.addView(text("Hundreds of changes since v" + SINCE + ". Here are the highlights.", 15, regular, c(ThemeStore.map(TEXT2))), margins(-1, -2, 0, 10, 0, 8));
+        body.addView(text("Our biggest update since v" + SINCE + ": real lossless audio, a new extension store, and hundreds of improvements. Here are the highlights.", 15, regular, c(ThemeStore.map(TEXT2))), margins(-1, -2, 0, 10, 0, 8));
 
-        body.addView(orpheon(), margins(-1, -2, 0, 18, 0, 0));
-        body.addView(openSource(), margins(-1, -2, 0, 12, 0, 0));
-        body.addView(tv(), margins(-1, -2, 0, 12, 0, 0));
+        body.addView(lossless(), margins(-1, -2, 0, 18, 0, 0));
+        body.addView(downloads(), margins(-1, -2, 0, 12, 0, 0));
+        body.addView(store(), margins(-1, -2, 0, 12, 0, 0));
         for (String[] section : SECTIONS) body.addView(card(section), margins(-1, -2, 0, 12, 0, 0));
         body.addView(auto(), margins(-1, -2, 0, 12, 0, 0));
         body.addView(text("Thanks for using Spotishit 💜", 14, regular, c(ThemeStore.map(TEXT2))), margins(-2, -2, 0, 24, 0, 4));
@@ -272,7 +258,11 @@ public final class WhatsNew {
         bar.setPadding(dp(20), dp(12), dp(20), dp(16));
         bar.setBackgroundColor(c(ThemeStore.map(BG)));
         bar.setElevation(dp(8));
-        bar.addView(pill("Let's go 🚀", c(ThemeStore.map(HIGH)), 0xffffffff, () -> dialog.dismiss()), new LinearLayout.LayoutParams(-1, -2));
+        boolean christmas = christmasSeason();
+        bar.addView(pill(christmas ? "Next 🎄" : "Let's go 🚀", c(ThemeStore.map(HIGH)), 0xffffffff, () -> {
+            dialog.dismiss();
+            if (christmas) christmas();
+        }), new LinearLayout.LayoutParams(-1, -2));
         root.addView(bar, new LinearLayout.LayoutParams(-1, -2));
 
         androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(frame, (v, insets) -> {
@@ -315,40 +305,112 @@ public final class WhatsNew {
         return card;
     }
 
-    private View orpheon() {
-        LinearLayout card = hero(new int[] {0xff3a1450, 0xff5a1a5e, 0xff7a2a48}, "🧩 ORPHEON", "Works with Orpheon extensions",
-                "Orpheon extensions, built in", "Spotishit now runs Orpheon extensions. Bring the sources you already use, or try new ones from the Orpheon community.");
-        for (String perk : ORPHEON_PERKS) bullet(card, perk, 0xffffd2e6, 0xf0ffffff, 10);
-        TextView how = text("Add one: Settings → Extensions → Install Orpheon extension", 13.5f, bold, 0xffffffff);
+    private View lossless() {
+        LinearLayout card = hero(new int[] {0xff3a2a08, 0xff5a3a10, 0xff2a1a40}, "💎 LOSSLESS", "The headline feature",
+                "Lossless audio, for real", "Hear every song the way it was mastered. Spotishit now plays true lossless FLAC and ALAC, and proves it.");
+        for (String perk : LOSSLESS_PERKS) bullet(card, perk, 0xffffe08a, 0xf0ffffff, 10);
+        TextView how = text("Turn it on: pick Lossless as your quality in Settings", 13.5f, bold, 0xffffffff);
         how.setPadding(dp(14), dp(12), dp(14), dp(12));
         how.setBackground(shape(0x33ffffff, 16));
         card.addView(how, margins(-1, -2, 0, 16, 0, 0));
         return card;
     }
 
-    private View openSource() {
-        LinearLayout card = hero(new int[] {0xff10302a, 0xff154038, 0xff1d3a5a}, "💚 OPEN SOURCE", "The biggest update yet",
-                "Spotishit is open source", "Version 2.0 is a complete rebuild, and its source code is now public for everyone.");
-        for (String perk : OPEN_PERKS) bullet(card, perk, 0xffa8f0d8, 0xf0ffffff, 10);
-        card.addView(pill("⭐  Spotishit on GitHub", 0xffffffff, 0xff10302a, () -> {
+    private View downloads() {
+        LinearLayout card = hero(new int[] {0xff10302a, 0xff154038, 0xff1d3a5a}, "⬇️ DOWNLOADS", "Lossless, offline",
+                "Lossless downloads", "Save your music as real lossless files and keep whole playlists on your phone.");
+        for (String perk : DOWNLOAD_PERKS) bullet(card, perk, 0xffa8f0d8, 0xf0ffffff, 10);
+        return card;
+    }
+
+    private View store() {
+        LinearLayout card = hero(new int[] {0xff3a1450, 0xff5a1a5e, 0xff7a2a48}, "🧩 EXTENSIONS", "More sources than ever",
+                "A new extension store", "Find, install and order your sources in one place.");
+        for (String perk : STORE_PERKS) bullet(card, perk, 0xffffd2e6, 0xf0ffffff, 10);
+        TextView how = text("Open it: Settings → Extensions", 13.5f, bold, 0xffffffff);
+        how.setPadding(dp(14), dp(12), dp(14), dp(12));
+        how.setBackground(shape(0x33ffffff, 16));
+        card.addView(how, margins(-1, -2, 0, 16, 0, 0));
+        return card;
+    }
+
+    /** True from 1 to 30 December, when the Christmas look is shown (see Vibes.holiday). */
+    static boolean christmasSeason() {
+        try {
+            return "Christmas".equals(com.music.spotui.vibes.Vibes.INSTANCE.holidayName());
+        } catch (Throwable error) {
+            return false;
+        }
+    }
+
+    /**
+     * The second page, shown after the release notes in December: it introduces the Christmas look
+     * (fairy lights along the top and snow on the player bar) and opens the Customize editor.
+     */
+    private void christmas() {
+        if (activity.isFinishing() || activity.isDestroyed()) return;
+        Dialog page = new Dialog(activity, android.R.style.Theme_Material_NoActionBar);
+        FrameLayout frame = new FrameLayout(activity);
+        GradientDrawable night = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, new int[] {0xff0b1d2e, 0xff123a2a, 0xff3a0f16});
+        frame.setBackground(night);
+        LinearLayout body = column();
+        body.setGravity(Gravity.CENTER_HORIZONTAL);
+        body.setPadding(dp(28), dp(28), dp(28), dp(24));
+        frame.addView(body, new FrameLayout.LayoutParams(Math.min(dp(560), activity.getResources().getDisplayMetrics().widthPixels), -1, Gravity.CENTER_HORIZONTAL));
+
+        LinearLayout middle = column();
+        middle.setGravity(Gravity.CENTER_HORIZONTAL);
+        body.addView(middle, new LinearLayout.LayoutParams(-1, 0, 1));
+        middle.addView(new View(activity), new LinearLayout.LayoutParams(-1, 0, 1));
+        TextView tree = text("🎄", 72, regular, 0xffffffff);
+        tree.setGravity(Gravity.CENTER);
+        middle.addView(tree, new LinearLayout.LayoutParams(-2, -2));
+        TextView title = text("Merry Christmas!", 34, heavy, 0xffffffff);
+        title.setGravity(Gravity.CENTER);
+        middle.addView(title, margins(-1, -2, 0, 18, 0, 0));
+        TextView line = text("Our new Christmas look is here ❄️", 18, bold, 0xffffe08a);
+        line.setGravity(Gravity.CENTER);
+        middle.addView(line, margins(-1, -2, 0, 10, 0, 0));
+        TextView pitch = text("Fairy lights hang along the top of the app and snow settles on the player bar, all through December. "
+                + "Want falling snow, baubles or icicles, or your own colours? You can change your theme any time in the appearance editor.", 15, regular, 0xe6ffffff);
+        pitch.setGravity(Gravity.CENTER);
+        middle.addView(pitch, margins(-1, -2, 0, 14, 0, 0));
+        middle.addView(new View(activity), new LinearLayout.LayoutParams(-1, 0, 1));
+
+        body.addView(pill("✨  Open the appearance editor", 0xffffffff, 0xff123a2a, () -> {
+            page.dismiss();
             try {
-                activity.startActivity(new android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(SOURCE_URL)));
+                com.music.spotui.vibes.VibeStudioActivity.open(activity, "decorations");
             } catch (Throwable error) {
-                Log.w("WhatsNew", "no browser " + error);
+                Log.w("WhatsNew", "editor unavailable " + error);
             }
-        }), margins(-1, -2, 0, 20, 0, 0));
-        return card;
-    }
+        }), new LinearLayout.LayoutParams(-1, -2));
+        TextView later = text("Maybe later", 15, bold, 0xccffffff);
+        later.setGravity(Gravity.CENTER);
+        later.setMinHeight(dp(48));
+        later.setFocusable(true);
+        later.setOnClickListener(v -> page.dismiss());
+        body.addView(later, margins(-1, -2, 0, 6, 0, 0));
 
-    private View tv() {
-        LinearLayout card = hero(new int[] {0xff3a1018, 0xff4a1420, 0xff2a1a40}, "📺 NEW", "Phone and TV, together",
-                "Spotishit TV", "Spotishit now runs on Android TV, and your phone can cast to it.");
-        for (String perk : TV_PERKS) bullet(card, perk, 0xffffb3bb, 0xf0ffffff, 10);
-        TextView how = text("Link a TV: open the profile menu → Spotishit TV", 13.5f, bold, 0xffffffff);
-        how.setPadding(dp(14), dp(12), dp(14), dp(12));
-        how.setBackground(shape(0x33ffffff, 16));
-        card.addView(how, margins(-1, -2, 0, 16, 0, 0));
-        return card;
+        androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(frame, (v, insets) -> {
+            androidx.core.graphics.Insets bars = insets.getInsets(androidx.core.view.WindowInsetsCompat.Type.systemBars());
+            v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
+            return insets;
+        });
+        page.setContentView(frame);
+        page.show();
+        page.getWindow().setLayout(-1, -1);
+        androidx.core.view.WindowCompat.setDecorFitsSystemWindows(page.getWindow(), false);
+        page.getWindow().setStatusBarColor(0xff0b1d2e);
+        page.getWindow().setNavigationBarColor(0xff3a0f16);
+        page.getWindow().setWindowAnimations(android.R.style.Animation_Dialog);
+        frame.requestApplyInsets();
+        for (int i = 0; i < middle.getChildCount(); i++) {
+            View child = middle.getChildAt(i);
+            child.setAlpha(0f);
+            child.setTranslationY(dp(18));
+            child.animate().alpha(1f).translationY(0f).setStartDelay(90L * i).setDuration(380).start();
+        }
     }
 
     private LinearLayout titled(String emoji, String title) {
@@ -375,7 +437,7 @@ public final class WhatsNew {
 
     private View auto() {
         LinearLayout card = titled("🚗", "Android Auto");
-        card.addView(text("Take Spotishit on the road: your music and controls on the car screen.", 14.5f, regular, c(ThemeStore.map(TEXT2))), margins(-1, -2, 0, 14, 0, 4));
+        card.addView(text("Rebuilt for the car: Home, Library, Podcasts and Search as big grids, synced lyrics and the queue on the car screen, voice requests, and Repeat and Song radio buttons.", 14.5f, regular, c(ThemeStore.map(TEXT2))), margins(-1, -2, 0, 14, 0, 4));
         card.addView(text("Android Auto hides apps that aren't from the Play Store, so turn this on once:", 13.5f, regular, c(ThemeStore.map(TEXT2))), margins(-1, -2, 0, 8, 0, 2));
         for (int i = 0; i < AUTO_STEPS.length; i++) {
             LinearLayout row = new LinearLayout(activity);

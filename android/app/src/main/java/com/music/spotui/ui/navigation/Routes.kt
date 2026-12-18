@@ -28,6 +28,7 @@ sealed class Routes(
     object ArtistReleases : Routes(0, "ArtistReleases", "artistreleases")
     object Playlist : Routes(0, "Playlist", "playlist")
     object Show : Routes(0, "Show", "show")
+    object Audiobook : Routes(0, "Audiobook", "audiobook")
     object Queue : Routes(0, "Queue", "queue")
     object Liked : Routes(0, "Liked", "liked")
     object Downloads : Routes(0, "Downloads", "downloads")
@@ -38,6 +39,10 @@ sealed class Routes(
     object Permissions : Routes(0, "Permissions", "permissions")
     object Settings : Routes(0, "Settings", "settings")
     object History : Routes(0, "History", "history")
+    object Replay : Routes(0, "Replay", "replay")
+    object Radio : Routes(0, "Radio", "radio")
+    object Servers : Routes(0, "Your servers", "servers")
+    object Previews : Routes(0, "Previews", "previews")
     object Extensions : Routes(0, "Extensions", "extensions")
     object TvCompanion : Routes(0, "Spotishit TV", "tv_companion")
 }
@@ -76,6 +81,14 @@ fun showRoute(id: String, name: String = ""): String =
     "${Routes.Show.route}/${android.net.Uri.encode(id)}?name=${android.net.Uri.encode(name)}"
 
 /**
+ * Builds an audiobook route carrying the catalog audiobook id (or `lv:<recording id>`) and the
+ * title, author and cover the page shows while it loads.
+ */
+fun audiobookRoute(id: String, name: String = "", author: String = "", cover: String = ""): String =
+    "${Routes.Audiobook.route}/${android.net.Uri.encode(id)}?name=${android.net.Uri.encode(name)}" +
+        "&author=${android.net.Uri.encode(author)}&cover=${android.net.Uri.encode(cover)}"
+
+/**
  * Builds an artist route. When the exact Spotify artist id is known it is
  * carried along so the artist page opens the exact artist instead of
  * re-resolving the name via a fuzzy search ("RAM" must not open "Rammstein").
@@ -84,6 +97,15 @@ fun artistRoute(name: String, id: String = ""): String {
     val base = "${Routes.Artist.route}/${android.net.Uri.encode(name)}"
     return if (id.isBlank()) base
     else "$base?id=${android.net.Uri.encode(id)}"
+}
+
+/**
+ * Builds the route of an artist's full discography. The Spotify artist id is passed when known,
+ * so the list belongs to the artist whose page was open and not to the first name match.
+ */
+fun artistReleasesRoute(artistName: String, artistId: String = ""): String {
+    val base = "${Routes.ArtistReleases.route}/$artistName"
+    return if (artistId.isBlank()) base else "$base?id=${android.net.Uri.encode(artistId)}"
 }
 
 /**

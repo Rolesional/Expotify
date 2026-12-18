@@ -29,7 +29,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -46,14 +45,13 @@ import com.music.spotui.extensions.ExtensionPublisherKind
 import com.music.spotui.extensions.ExternalInstallPreview
 import com.music.spotui.extensions.ExternalInstallState
 import com.music.spotui.stream.Lang
-import com.music.spotui.stream.LookUi
-import com.music.spotui.ui.theme.AppPalette
-import com.music.spotui.ui.theme.ZiroOutline
-import com.music.spotui.ui.theme.ZiroRed
-import com.music.spotui.ui.theme.ZiroSurface
-import com.music.spotui.ui.theme.ZiroSurfaceRaised
-import com.music.spotui.ui.theme.ZiroTextPrimary
-import com.music.spotui.ui.theme.ZiroTextSecondary
+import com.music.spotui.ui.extensions.StorePalette.Accent as AppPalette
+import com.music.spotui.ui.extensions.StorePalette.Outline as ZiroOutline
+import com.music.spotui.ui.extensions.StorePalette.Red as ZiroRed
+import com.music.spotui.ui.extensions.StorePalette.Surface as ZiroSurface
+import com.music.spotui.ui.extensions.StorePalette.Raised as ZiroSurfaceRaised
+import com.music.spotui.ui.extensions.StorePalette.TextPrimary as ZiroTextPrimary
+import com.music.spotui.ui.extensions.StorePalette.TextSecondary as ZiroTextSecondary
 
 /**
  * Themed bottom sheet presented when opening a `.sxt` file or `spotishit://extension/<id>` link.
@@ -68,7 +66,7 @@ fun ExtensionInstallSheet(
     onEnableHostAccountsAndInstall: () -> Unit = onInstall,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    ModalBottomSheet(
+    com.music.spotui.ui.components.AppModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         containerColor = ZiroSurface,
@@ -203,7 +201,7 @@ private fun RefusedContent(
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(LookUi.round(14f))
+            .clip(androidx.compose.foundation.shape.RoundedCornerShape(14.dp))
             .background(ZiroRed.copy(alpha = 0.14f))
             .padding(14.dp),
     ) {
@@ -361,7 +359,7 @@ private fun ReadyContent(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(LookUi.round(14f))
+                    .clip(androidx.compose.foundation.shape.RoundedCornerShape(14.dp))
                     .background(Color(0xFFFFB74D).copy(alpha = 0.14f))
                     .padding(12.dp),
             ) {
