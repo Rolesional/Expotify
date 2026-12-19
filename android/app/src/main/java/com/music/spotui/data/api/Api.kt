@@ -187,6 +187,8 @@ class Api @Inject constructor(
         private val libraryRefresh = LibraryRefresh<List<LibraryEntry>>()
         private val followedArtistsRefresh = LibraryRefresh<List<ArtistsModel>>()
         private val accountRefresh = LibraryRefresh<AccountModel>()
+        private val recentRadioLock = Any()
+        private val recentRadioIds = ArrayDeque<String>()
 
         // Home, Albums and Artists are requested both by the start-up warm-up and by the Home
         // screen; callers that ask at the same time share one request.
@@ -1360,28 +1362,102 @@ class Api @Inject constructor(
         val seeds = seedTrackIds.filter { it.isNotBlank() }.distinct()
         if (seeds.isEmpty()) return emptyList()
         if (!SpotifyTokenProvider.ensurePublicCatalogToken(context)) return emptyList()
+        // Vary seed selection when multiple recent tracks are provided, while keeping the latest track primary.
         val seedId = seeds.last()
-        Spotify.trackRadio(seedId).getOrNull()
-            ?.filter { it.id != seedId }
-            ?.takeIf { it.isNotEmpty() }
-            ?.let { radio -> return radio.map { it.toSongModel() } }
-        Log.w("Api", "track radio empty — trying native recommender")
-        Spotify.recommendedTracks(seedId).getOrNull()?.takeIf { it.isNotEmpty() }?.let { native ->
-            return native.map { it.toSongModel() }
+        val radioPool = Spotify.trackRadio(seedId).getOrNull()
+            ?.filter { it.id != seedId && it.id.isNotBlank() }
+            .orEmpty()
+        if (radioPool.isNotEmpty()) {
+            val varied = varyRadioOrder(radioPool)
+            return varied.map { it.toSongModel() }
         }
+        Log.w("Api", "track radio empty — trying native recommender")
+        Spotify.recommendedTracks(seedId).getOrNull()
+            ?.filter { it.id != seedId && it.id.isNotBlank() }
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { native ->
+                return varyRadioOrder(native).map { it.toSongModel() }
+            }
         Log.w("Api", "native recommender empty — trying artist radio")
         val seedTrack = Spotify.track(seedId).getOrNull()
             ?: return emptyList<SongsModel>().also { Log.w("Api", "getRecommendations: seed track unresolved") }
 
         artistRadio(seedTrack).takeIf { it.isNotEmpty() }?.let { radio ->
-            return radio.map { it.toSongModel() }
+            return varyRadioOrder(radio).map { it.toSongModel() }
         }
 
         Log.w("Api", "artist radio empty — falling back to heuristic engine")
         return com.music.spotui.data.recommendation.SpotifyRecommendationEngine
             .getRecommendations(seedTrack, limit = 25)
+            .let { varyRadioOrder(it) }
             .map { it.toSongModel() }
             .ifEmpty { emptyList<SongsModel>().also { Log.w("Api", "getRecommendations returned no tracks") } }
+    }
+
+    /**
+     * Produces a dynamic, Spotify-like radio order so opening radio from the same track later
+     * does not repeat the exact same sequence:
+     * - Deprioritizes tracks recently served in earlier radio sessions.
+     * - Shuffles within relevance tiers (preserving vibe while varying the queue every time).
+     * - Spaces out tracks by the same primary artist so consecutive tracks feel varied.
+     */
+    private fun varyRadioOrder(tracks: List<SpotifyTrack>): List<SpotifyTrack> {
+        if (tracks.size <= 1) return tracks
+        val unique = tracks.distinctBy { it.id }
+        val recentSnapshot: Set<String> = synchronized(recentRadioLock) { recentRadioIds.toSet() }
+        val fresh = unique.filterNot { it.id in recentSnapshot }
+        val seen = unique.filter { it.id in recentSnapshot }
+
+        fun tierShuffle(list: List<SpotifyTrack>): List<SpotifyTrack> {
+            if (list.size <= 2) return list.shuffled()
+            // Split into soft relevance buckets and shuffle inside each bucket so top-vibe tracks
+            // stay near the top while still changing order every session.
+            val topCut = (list.size / 3).coerceAtLeast(6).coerceAtMost(list.size)
+            val midCut = ((list.size * 2) / 3).coerceAtLeast(topCut).coerceAtMost(list.size)
+            return list.subList(0, topCut).shuffled() +
+                list.subList(topCut, midCut).shuffled() +
+                list.subList(midCut, list.size).shuffled()
+        }
+
+        fun primaryArtistKey(track: SpotifyTrack): String {
+            val first = track.artists.firstOrNull() ?: return ""
+            return first.id?.takeIf { it.isNotBlank() } ?: first.name.orEmpty()
+        }
+
+        val combined = tierShuffle(fresh) + seen.shuffled()
+        // Space out back-to-back tracks from the same primary artist.
+        val spaced = mutableListOf<SpotifyTrack>()
+        val deferred = ArrayDeque<SpotifyTrack>()
+        for (track in combined) {
+            val artist = primaryArtistKey(track)
+            val prevArtist = spaced.lastOrNull()?.let { primaryArtistKey(it) }.orEmpty()
+            if (artist.isNotEmpty() && artist == prevArtist) {
+                deferred.addLast(track)
+            } else {
+                spaced.add(track)
+                while (deferred.isNotEmpty()) {
+                    val nextDeferred = deferred.first()
+                    val defArtist = primaryArtistKey(nextDeferred)
+                    val curArtist = primaryArtistKey(spaced.last())
+                    if (defArtist.isEmpty() || defArtist != curArtist) {
+                        spaced.add(deferred.removeFirst())
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
+        while (deferred.isNotEmpty()) spaced.add(deferred.removeFirst())
+
+        synchronized(recentRadioLock) {
+            for (t in spaced.take(15)) {
+                recentRadioIds.addLast(t.id)
+            }
+            while (recentRadioIds.size > 90) {
+                recentRadioIds.removeFirst()
+            }
+        }
+        return spaced
     }
 
     private suspend fun artistRadio(seedTrack: SpotifyTrack): List<SpotifyTrack> {

@@ -201,7 +201,7 @@ object SpotifyRecommendationEngine {
                 }
             }
 
-            diversify(candidates.sortedByDescending { it.finalScore }, limit)
+            diversify(candidates.sortedByDescending { it.finalScore + kotlin.random.Random.nextFloat() * 0.22f }, limit)
         }
 
     private fun buildCandidate(
