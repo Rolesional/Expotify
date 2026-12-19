@@ -11,8 +11,6 @@
 A modern Jetpack Compose interface, a gapless playback engine, a studio-grade audio pipeline,
 word-synced lyrics and a sandboxed extension host, all in one open-source app.
 
-[![Download](https://img.shields.io/badge/Download-obeliskbots.us-e5484d?style=for-the-badge&logo=android&logoColor=white)](https://obeliskbots.us/spotishit)
-
 ![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)
 ![Android 10+](https://img.shields.io/badge/Android-10%2B-3ddc84?logo=android&logoColor=white)
 ![Android TV](https://img.shields.io/badge/Android%20TV-supported-3ddc84?logo=androidtv&logoColor=white)
@@ -20,7 +18,6 @@ word-synced lyrics and a sandboxed extension host, all in one open-source app.
 ![Jetpack Compose](https://img.shields.io/badge/Jetpack%20Compose-Material%203-4285f4?logo=jetpackcompose&logoColor=white)
 ![Media3](https://img.shields.io/badge/Media3-ExoPlayer-ff6f00)
 
-[Download](#download) ·
 [Screenshots](#screenshots) ·
 [Features](#features) ·
 [Extensions](#extensions) ·
