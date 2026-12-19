@@ -283,9 +283,8 @@ class BundleExtensionStore(
             }
         }
         for (capability in listOf(ProviderCapability.STREAM, ProviderCapability.DOWNLOAD)) {
-            for (tier in listOf(PluginContract.Quality.HIGH, PluginContract.Quality.DATA_SAVER)) {
-                host.orderingStore.setProviderOrder(capability, stockOrder, tier)
-            }
+            host.orderingStore.setProviderOrder(capability, stockOrder, PluginContract.Quality.HIGH)
+            host.orderingStore.setProviderOrder(capability, ProviderDefaults.DATA_SAVER_ORDER, PluginContract.Quality.DATA_SAVER)
         }
         if (allPresent) {
             prefs.edit().putBoolean(KEY_STOCK_EXT_APPLIED, true).apply()

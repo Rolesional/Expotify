@@ -71,6 +71,12 @@ object ProviderDefaults {
     )
 
     /**
+     * Data Saver order: prioritizes 128 kbps sources (Direct & YouTube) first regardless of user order.
+     */
+    val DATA_SAVER_ORDER: List<String> =
+        listOf(DIRECT_ID, YOUTUBE_ID) + STOCK_EXTENSION_ORDER.filterNot { it == DIRECT_ID || it == YOUTUBE_ID }
+
+    /**
      * The lossless sources first-start setup installs, in the order they lead the lossless tiers
      * for playback and downloads. Ak1ra is first, then Cyan, Lossless FLAC, ARCOD, Monochrome and
      * SpotiFLAC. Sources that are not installed are skipped.
@@ -128,14 +134,16 @@ object ProviderDefaults {
         else -> emptyList()
     }
 
-    private fun streamSeed(qualityTier: String?): List<String> = when (tierClass(qualityTier)) {
-        TierClass.LOSSLESS -> LOSSLESS_SEED + STOCK_EXTENSION_ORDER.filterNot { it in LOSSLESS_SEED }
-        TierClass.STANDARD -> STOCK_EXTENSION_ORDER
+    private fun streamSeed(qualityTier: String?): List<String> = when {
+        qualityTier == PluginContract.Quality.DATA_SAVER -> DATA_SAVER_ORDER
+        tierClass(qualityTier) == TierClass.LOSSLESS -> LOSSLESS_SEED + STOCK_EXTENSION_ORDER.filterNot { it in LOSSLESS_SEED }
+        else -> STOCK_EXTENSION_ORDER
     }
 
-    private fun downloadSeed(qualityTier: String?): List<String> = when (tierClass(qualityTier)) {
-        TierClass.LOSSLESS -> LOSSLESS_SEED + STOCK_EXTENSION_ORDER.filterNot { it in LOSSLESS_SEED }
-        TierClass.STANDARD -> STOCK_EXTENSION_ORDER
+    private fun downloadSeed(qualityTier: String?): List<String> = when {
+        qualityTier == PluginContract.Quality.DATA_SAVER -> DATA_SAVER_ORDER
+        tierClass(qualityTier) == TierClass.LOSSLESS -> LOSSLESS_SEED + STOCK_EXTENSION_ORDER.filterNot { it in LOSSLESS_SEED }
+        else -> STOCK_EXTENSION_ORDER
     }
 
     private enum class TierClass { STANDARD, LOSSLESS }

@@ -2550,10 +2550,13 @@ object SongPlayer {
                     }
                 }
 
-                // Pass 1: strictly require >= 256 kbps / 320 kbps / FLAC across every extension.
-                var resolved = attemptResolve(lowBitrateFallback = false)
-                // Pass 2 (last-resort exception): only if NO extension could supply >= 256 kbps anywhere.
-                if (resolved is PluginHostResult.Failure &&
+                val isDataSaver = track.preferredQuality == PluginContract.Quality.DATA_SAVER
+                // Data Saver: skip >=256 kbps restriction and prioritize 128 kbps sources directly.
+                // Otherwise Pass 1 strictly requires >=256 kbps / 320 kbps / FLAC across every extension,
+                // and Pass 2 (last-resort fallback) allows <256 kbps + Direct only if Pass 1 failed everywhere.
+                var resolved = attemptResolve(lowBitrateFallback = isDataSaver)
+                if (!isDataSaver &&
+                    resolved is PluginHostResult.Failure &&
                     isCurrentPlaybackRequest(query, token) &&
                     !ProtectedSpotify.owns()
                 ) {

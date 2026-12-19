@@ -753,7 +753,12 @@ object YTPlayerUtils {
             ?.filter { it.isAudio && it.isOriginal }
             .orEmpty()
         val highBitrate = audioFormats.filter { it.bitrate >= 250_000 }
-        val candidates = if (highBitrate.isNotEmpty()) highBitrate else if (allowLowBitrate) audioFormats else emptyList()
+        val candidates = when {
+            audioQuality == AudioQuality.LOW -> audioFormats
+            highBitrate.isNotEmpty() -> highBitrate
+            allowLowBitrate -> audioFormats
+            else -> emptyList()
+        }
         val format = candidates.maxByOrNull {
                 it.bitrate * when (audioQuality) {
                     AudioQuality.AUTO -> 1

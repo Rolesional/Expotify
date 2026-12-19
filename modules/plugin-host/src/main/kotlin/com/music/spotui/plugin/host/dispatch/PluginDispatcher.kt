@@ -289,6 +289,19 @@ class PluginDispatcher(
     @Volatile
     var allowLowBitrateFallback: Boolean = false
 
+    /** Holds the first working <256 kbps stream seen during Pass 1 so Pass 2 never fails or re-fetches. */
+    private val heldLowBitrateByTrack = java.util.concurrent.ConcurrentHashMap<String, ResolvedPlayback>()
+
+    private fun releaseHeldLowBitrate(trackId: String): ResolvedPlayback? =
+        heldLowBitrateByTrack.remove(trackId)
+
+    private fun discardHeldLowBitrate(trackId: String) {
+        heldLowBitrateByTrack.remove(trackId)?.streamResult?.let { s ->
+            runCatching { s.streamFd?.close() }
+            runCatching { s.introPrefixFd?.close() }
+        }
+    }
+
     suspend fun resolvePlayback(
         track: TrackDescriptor,
         interactiveTap: Boolean = true,
@@ -433,6 +446,7 @@ class PluginDispatcher(
         val attempts = mutableListOf<ProviderAttemptError>()
         val attempted = mutableSetOf<Pair<String, String>>()
         val failedClaimBuiltIns = mutableSetOf<String>()
+        discardHeldLowBitrate(enrichedTrack.spotishitTrackId)
         for (tier in passTiers) {
             val passTrack = if (tier == requestedTier) enrichedTrack else enrichedTrack.copy(preferredQuality = tier)
             val ordered = registry.getOrderedProviders(
@@ -443,10 +457,18 @@ class PluginDispatcher(
                 excludedProviderIds = excludedProviderIds,
                 includeCoolingDown = strictTap,
             )
-            val candidates = if (spreadBackground && ProviderDefaults.isLosslessTier(tier)) {
-                spreadAcrossLosslessSources(ordered)
+            // Data Saver: always prioritize 128 kbps sources (Direct & YouTube) first regardless of saved order.
+            val prioritized = if (tier == PluginContract.Quality.DATA_SAVER && !isPinned) {
+                val fast128 = listOf(ProviderDefaults.DIRECT_ID, ProviderDefaults.YOUTUBE_ID)
+                val first = fast128.mapNotNull { id -> ordered.firstOrNull { it.id == id } }
+                first + ordered.filterNot { it.id in fast128 }
             } else {
                 ordered
+            }
+            val candidates = if (spreadBackground && ProviderDefaults.isLosslessTier(tier)) {
+                spreadAcrossLosslessSources(prioritized)
+            } else {
+                prioritized
             }
             val pass = PlaybackPass(
                 passTrack = passTrack,
@@ -467,10 +489,21 @@ class PluginDispatcher(
                 claimBuiltIn = claimBuiltIn,
             )
             for (index in candidates.indices) {
-                if (!isCurrent()) throw CancellationException("Playback selection changed")
+                if (!isCurrent()) {
+                    discardHeldLowBitrate(enrichedTrack.spotishitTrackId)
+                    throw CancellationException("Playback selection changed")
+                }
                 val step = pass.consider(index)
-                if (step is PassStep.Done) return step.result
+                if (step is PassStep.Done) {
+                    discardHeldLowBitrate(enrichedTrack.spotishitTrackId)
+                    return step.result
+                }
             }
+        }
+
+        // If no provider returned >=256 kbps / 320 kbps / FLAC, immediately play the held working <256 kbps stream.
+        releaseHeldLowBitrate(enrichedTrack.spotishitTrackId)?.let { held ->
+            return PluginHostResult.Success(held.copy(attempts = attempts.toList()))
         }
 
         if (pinnedProviderId != null && attempts.isEmpty()) {
@@ -2147,6 +2180,7 @@ class PluginDispatcher(
 
     /** Remaining time [pluginId] is skipped for [track] at [tier] after a confirmed refusal, or 0. */
     private fun unavailableRemainingMs(pluginId: String, track: TrackDescriptor, tier: String): Long {
+        if (allowLowBitrateFallback) return 0L
         val key = trackMissKey(pluginId, track, tier)
         val wrongKey = wrongTrackKey(pluginId, track)
         val wrongUntil = wrongTrackUntilMs[wrongKey]
@@ -2727,19 +2761,32 @@ class PluginDispatcher(
                             )
                         }
                     }
-                    // Reject lossy streams below 256 kbps unless last-resort fallback is active.
+                    // Reject lossy streams below 256 kbps unless Data Saver or last-resort fallback is active.
+                    // Hold the first working <256 kbps stream so we can return it immediately if no >=256 kbps source exists.
                     val audio = stream.audio
-                    if (!allowLowBitrateFallback && audio != null) {
+                    val isDataSaver = track.preferredQuality == PluginContract.Quality.DATA_SAVER
+                    if (!allowLowBitrateFallback && !isDataSaver && audio != null) {
                         val mime = audio.mimeType.orEmpty().lowercase()
                         val isLossless = mime.contains("flac") || mime.contains("alac") ||
                             mime.contains("wav") || mime.contains("pcm") || mime.contains("aiff")
                         if (!isLossless && audio.bitrateKbps in 1 until 256) {
-                            runCatching { stream.streamFd?.close() }
-                            runCatching { stream.introPrefixFd?.close() }
+                            val held = ResolvedPlayback(
+                                providerId = candidate.id,
+                                providerDisplayName = candidate.displayName,
+                                isBuiltIn = candidate is ProviderCandidate.BuiltIn,
+                                matchResult = matchResult,
+                                streamResult = stream,
+                                streamTier = track.preferredQuality,
+                            )
+                            val alreadyHeld = heldLowBitrateByTrack.putIfAbsent(track.spotishitTrackId, held)
+                            if (alreadyHeld != null) {
+                                runCatching { stream.streamFd?.close() }
+                                runCatching { stream.introPrefixFd?.close() }
+                            }
                             return@execute PluginHostResult.Failure(
                                 PluginHostError.InvalidStreamResult(
                                     candidate.id,
-                                    "Rejected low-bitrate stream (${audio.bitrateKbps} kbps < 256 kbps)",
+                                    "Held low-bitrate stream (${audio.bitrateKbps} kbps); searching for >=256 kbps",
                                 ),
                             )
                         }
