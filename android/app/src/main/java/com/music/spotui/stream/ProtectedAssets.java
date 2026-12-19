@@ -211,9 +211,9 @@ final class ProtectedAssets {
     }
 
     public static int preference(String str) {
-        if ("11".equals(str) || "MP4_256".equals(str)) {
+        if ("10".equals(str) || "MP4_128".equals(str)) {
             return 0;
         }
-        return 1;
+        return ("11".equals(str) || "MP4_256".equals(str)) ? 1 : 2;
     }
 }

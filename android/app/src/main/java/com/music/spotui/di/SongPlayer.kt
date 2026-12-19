@@ -2509,14 +2509,21 @@ object SongPlayer {
             val result = try {
                 suspend fun attemptResolve(lowBitrateFallback: Boolean): PluginHostResult<ResolvedPlayback> {
                     host.dispatcher.allowLowBitrateFallback = lowBitrateFallback
-                    com.music.spotui.stream.ProtectedPolicy.allowLowBitrate = lowBitrateFallback
                     YTPlayerUtils.allowLowBitrate = lowBitrateFallback
+                    val baseExcluded = if (skipNoteBurner) excluded + ProviderDefaults.NOTEBURNER_ID else excluded
+                    // Pass 1 excludes Direct (which claims playback asynchronously and serves MP4_128 on free accounts)
+                    // so every extension gets a fair shot at >= 256 kbps / 320 kbps / FLAC first.
+                    val passExcluded = if (!lowBitrateFallback && pinnedId != ProviderDefaults.DIRECT_ID) {
+                        baseExcluded + ProviderDefaults.DIRECT_ID
+                    } else {
+                        baseExcluded
+                    }
                     return try {
                         host.dispatcher.resolvePlayback(
                             track = track,
                             interactiveTap = true,
                             pinnedProviderId = pinnedId,
-                            excludedProviderIds = if (skipNoteBurner) excluded + ProviderDefaults.NOTEBURNER_ID else excluded,
+                            excludedProviderIds = passExcluded,
                             enrichIdentity = false,
                             isCurrent = { isCurrentPlaybackRequest(query, token) && !ProtectedSpotify.owns() },
                             cachedStream = { providerId, descriptor ->
@@ -2539,19 +2546,18 @@ object SongPlayer {
                         )
                     } finally {
                         host.dispatcher.allowLowBitrateFallback = false
-                        com.music.spotui.stream.ProtectedPolicy.allowLowBitrate = false
                         YTPlayerUtils.allowLowBitrate = false
                     }
                 }
 
-                // Pass 1: strictly require >= 256 kbps / 320 kbps / FLAC across every provider.
+                // Pass 1: strictly require >= 256 kbps / 320 kbps / FLAC across every extension.
                 var resolved = attemptResolve(lowBitrateFallback = false)
-                // Pass 2 (last-resort exception): only if NO provider could supply >= 256 kbps anywhere.
+                // Pass 2 (last-resort exception): only if NO extension could supply >= 256 kbps anywhere.
                 if (resolved is PluginHostResult.Failure &&
                     isCurrentPlaybackRequest(query, token) &&
                     !ProtectedSpotify.owns()
                 ) {
-                    Log.i(TAG, "no >=256 kbps/FLAC source found for '${song.title}'; retrying with low-bitrate fallback")
+                    Log.i(TAG, "no >=256 kbps/FLAC source found for '${song.title}'; retrying with low-bitrate fallback + Direct")
                     resolved = attemptResolve(lowBitrateFallback = true)
                 }
                 if (resolved is PluginHostResult.Success && !resolved.value.claimed &&

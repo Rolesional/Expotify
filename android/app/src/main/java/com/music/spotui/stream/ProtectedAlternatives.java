@@ -95,20 +95,18 @@ final class ProtectedAlternatives {
             return arrayList;
         }
         JSONArray jSONArrayOptJSONArray = jSONObject.optJSONArray("file");
-        int i = 0;
+        int i = Integer.MAX_VALUE;
         for (int i2 = 0; jSONArrayOptJSONArray != null && i2 < jSONArrayOptJSONArray.length(); i2++) {
             JSONObject jSONObjectOptJSONObject = jSONArrayOptJSONArray.optJSONObject(i2);
             if (jSONObjectOptJSONObject != null && ProtectedPolicy.asset(jSONObjectOptJSONObject.optString("file_id"), jSONObjectOptJSONObject.optString("format"))) {
                 String strOptString = jSONObjectOptJSONObject.optString("file_id");
                 if (!arrayList.contains(strOptString)) {
                     int bitrate = Drmare.formatBitrate(jSONObjectOptJSONObject.optString("format"));
-                    if (ProtectedPolicy.allowLowBitrate || bitrate >= 256) {
-                        if (bitrate > i) {
-                            arrayList.add(0, strOptString);
-                            i = bitrate;
-                        } else {
-                            arrayList.add(strOptString);
-                        }
+                    if (bitrate > 0 && bitrate < i) {
+                        arrayList.add(0, strOptString);
+                        i = bitrate;
+                    } else {
+                        arrayList.add(strOptString);
                     }
                 }
             }

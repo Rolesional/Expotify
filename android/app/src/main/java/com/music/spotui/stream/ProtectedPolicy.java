@@ -12,8 +12,8 @@
 package com.music.spotui.stream;
 
 public final class ProtectedPolicy {
-    /** Only enabled during the last-resort fallback pass when no >= 256 kbps / 320 kbps / FLAC source exists. */
-    public static volatile boolean allowLowBitrate = false;
+    /** Direct is only reached in Pass 2 (last-resort fallback), so keep MP4_128 allowed without racing async Widevine. */
+    public static volatile boolean allowLowBitrate = true;
 
     static boolean current(String str, long j, String str2, long j2) {
         return str != null && str.equals(str2) && j == j2;

@@ -2093,6 +2093,7 @@ class PluginDispatcher(
 
     /** Remaining interactive miss cooldown for ([pluginId], [track], [tier]), or 0. */
     private fun trackMissCooldownRemainingMs(pluginId: String, track: TrackDescriptor, tier: String): Long {
+        if (allowLowBitrateFallback) return 0L
         val key = trackMissKey(pluginId, track, tier)
         val until = trackMissUntilMs[key] ?: return 0L
         val remaining = until - System.currentTimeMillis()
