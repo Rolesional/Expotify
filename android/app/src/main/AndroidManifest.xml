@@ -267,7 +267,7 @@
         <activity
             android:name="com.music.spotui.stream.LinkActivity"
             android:exported="true"
-            android:label="Open in Spotishit"
+            android:label="Open in Expotify"
             android:noHistory="true"
             android:theme="@android:style/Theme.Material.NoActionBar">
             <intent-filter android:autoVerify="true">

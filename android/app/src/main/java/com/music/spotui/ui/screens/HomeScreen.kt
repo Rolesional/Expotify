@@ -130,7 +130,6 @@ import com.music.spotui.ui.theme.GridBackground
 import com.music.spotui.ui.theme.ZiroTextSecondary
 import com.music.spotui.ui.viewmodel.HomeViewModel
 import com.music.spotui.ui.viewmodel.PlayerViewModel
-import com.music.spotui.update.UpdateNoticeCard
 import java.time.LocalTime
 
 
@@ -417,9 +416,6 @@ private fun HomeFeedList(
                 modifier = headerBackground,
             )
         }
-        item {
-            UpdateNoticeCard()
-        }
         if (showFeed) {
             GithubNudge.item(this)
             gridSection?.let { section ->
@@ -556,7 +552,6 @@ private fun LocalHomeScreen(navController: NavController) {
                         }
                     }
                 }
-                item { UpdateNoticeCard() }
                 if (!snapshot.hasPermission) {
                     item { LocalPermissionCard() }
                 } else if (snapshot.songs.isEmpty()) {

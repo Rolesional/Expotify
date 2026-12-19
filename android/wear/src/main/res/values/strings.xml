@@ -10,7 +10,7 @@
   sponsored by any music streaming service.
 -->
 <resources>
-    <string name="app_name">Spotishit</string>
-    <string name="tile_label">Spotishit</string>
+    <string name="app_name">Expotify</string>
+    <string name="tile_label">Expotify</string>
     <string name="tile_description">Now playing, and recognize a song</string>
 </resources>

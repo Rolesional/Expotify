@@ -51,7 +51,6 @@ import com.music.spotui.ui.notification.PlaybackService
 import com.music.spotui.ui.theme.SpotuiTheme
 import com.music.spotui.ui.widget.WidgetLinks
 import com.music.spotui.update.NetworkNotice
-import com.music.spotui.update.UpdateNotice
 import dagger.hilt.android.AndroidEntryPoint
 
 /**
@@ -188,7 +187,6 @@ class MainActivity : ComponentActivity() {
 
         if (!tvModeActive) {
             AppWindow.attach(this)
-            UpdateNotice.attach(this)
             NetworkNotice.attach(this)
         }
 
@@ -243,7 +241,6 @@ class MainActivity : ComponentActivity() {
         if (!tvModeActive) {
             com.music.spotui.cache.PredictiveCache.onForeground()
             com.music.spotui.ui.HiddenUiRelease.started(this)
-            UpdateNotice.started(this)
             NetworkNotice.started(this)
         }
     }
@@ -254,7 +251,6 @@ class MainActivity : ComponentActivity() {
         if (!tvModeActive) {
             com.music.spotui.ui.HiddenUiRelease.stopped(this)
             AppWindow.stopped(this)
-            UpdateNotice.stopped()
             NetworkNotice.stopped()
         }
         SpotifyWebPlayer.onHostStopped(this)

@@ -49,6 +49,7 @@ val lastfmSecret = lastfmSetting("spotishit.lastfmSecret", "lastfm.secret")
 android {
     namespace = "com.music.spotui"
     compileSdk = 36
+    buildToolsVersion = "36.0.0"
 
     defaultConfig {
         // Shipped identity: the release installs over com.music.spotishit and keeps its data.
@@ -56,8 +57,8 @@ android {
         applicationId = "com.music.spotishit"
         minSdk = 29
         targetSdk = 34
-        versionCode = 15
-        versionName = "1.3.2"
+        versionCode = 18
+        versionName = "1.4.4"
         buildConfigField("String", "SPICY_LYRICS_CLIENT_KEY", "\"$spicyLyricsClientKey\"")
         buildConfigField("String", "LASTFM_API_KEY", "\"$lastfmApiKey\"")
         buildConfigField("String", "LASTFM_SECRET", "\"$lastfmSecret\"")

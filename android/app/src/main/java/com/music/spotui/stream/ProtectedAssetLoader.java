@@ -92,7 +92,7 @@ final class ProtectedAssetLoader {
             JSONArray files = metadata.optJSONArray("file");
             step("metadata-assets");
             ArrayList<String> assets = new ArrayList<>();
-            int bestBitrate = Integer.MAX_VALUE;
+            int bestBitrate = 0;
             if (files != null) {
                 for (int i = 0; i < files.length() && i < MAX_ASSETS; i++) {
                     JSONObject file = files.optJSONObject(i);
@@ -107,11 +107,13 @@ final class ProtectedAssetLoader {
                             + " supported=" + ProtectedPolicy.asset(fileId, format));
                     if (ProtectedPolicy.asset(fileId, format)) {
                         int bitrate = Drmare.formatBitrate(format);
-                        if (bitrate <= 0 || bitrate >= bestBitrate) {
-                            assets.add(fileId);
-                        } else {
-                            assets.add(0, fileId);
-                            bestBitrate = bitrate;
+                        if (ProtectedPolicy.allowLowBitrate || bitrate >= 256) {
+                            if (bitrate > bestBitrate) {
+                                assets.add(0, fileId);
+                                bestBitrate = bitrate;
+                            } else {
+                                assets.add(fileId);
+                            }
                         }
                     }
                 }

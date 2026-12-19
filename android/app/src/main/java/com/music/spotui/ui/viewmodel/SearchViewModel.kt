@@ -87,8 +87,8 @@ class SearchViewModel @Inject constructor(
             // the listener started something else is dropped.
             withContext(Dispatchers.Main) {
                 val current = currentSongState.queue.value
-                // Only extend if this radio is still the active queue (user didn't tap away).
-                if (currentSongState.isLatestUserChoice(choice) && current.size == 1 && current.first().id == song.id) {
+                // Only extend if this radio is still the active queue (user didn't tap away) and Repeat List is off.
+                if (!currentSongState.repeatList && currentSongState.isLatestUserChoice(choice) && current.size == 1 && current.first().id == song.id) {
                     val fresh = recs.filter { it.id != song.id }
                     if (fresh.isNotEmpty()) currentSongState.updateQueue(current + fresh)
                 }

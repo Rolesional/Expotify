@@ -604,8 +604,9 @@ object PredictiveCache {
         val cellularFull = !conditions.unmetered && CacheSettings.cellularFullTracks(context)
         val batch = batchSeq.incrementAndGet()
         upcoming.forEachIndexed { offset, song ->
-            if (offset == 0) {
-                enqueue(song, Tier.NEXT, wholeSong = true, batch = batch, index = 0)
+            if (offset <= 1) {
+                // Gently pre-cache the next 2 tracks in the queue while listening.
+                enqueue(song, Tier.NEXT, wholeSong = true, batch = batch, index = offset)
             } else if (queueAllowed) {
                 enqueue(song, Tier.QUEUE, wholeSong = cellularFull && offset <= 2, batch = batch, index = offset)
             }

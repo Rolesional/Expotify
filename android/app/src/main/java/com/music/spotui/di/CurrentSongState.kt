@@ -387,6 +387,9 @@ class CurrentSongState @Inject constructor() {
     /** Sets track repeat and persists the session. A paired TV that is the output gets it too. */
     fun setTrackRepeat(mode: TrackRepeat) {
         _trackRepeat.value = mode
+        if (mode == TrackRepeat.LIST) {
+            com.music.spotui.play.ListEnd.onRepeatListEnabled(this)
+        }
         persistCurrentPlaybackSession()
         com.music.spotui.tvsync.TvCast.forwardRepeatMode(mode)
     }
@@ -395,6 +398,9 @@ class CurrentSongState @Inject constructor() {
     fun adoptRemoteTrackRepeat(mode: TrackRepeat) {
         if (_trackRepeat.value == mode) return
         _trackRepeat.value = mode
+        if (mode == TrackRepeat.LIST) {
+            com.music.spotui.play.ListEnd.onRepeatListEnabled(this)
+        }
         persistCurrentPlaybackSession()
     }
 

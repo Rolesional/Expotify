@@ -152,7 +152,7 @@ fun SpotuiProfileHub(
                 HubRow("Appearance", "", "palette", Pink, onAppearance)
             }
             Entrance(shown, 0) {
-                HubRow("Spotishit TV", tvStatus, "tv", Red, onTv, live = castName != null)
+                HubRow("Expotify TV", tvStatus, "tv", Red, onTv, live = castName != null)
             }
             Entrance(shown, 1) {
                 HubRow("Extensions", sources, "grid", Blue, onExtensions)
@@ -227,9 +227,9 @@ fun SpotuiProfileHub(
                     )
                     Text(
                         text = buildString {
-                            append("Spotishit")
+                            append("Expotify")
                             if (version.isNotBlank()) append(" ").append(version)
-                            append("  ·  Made by O.B.L.")
+                            append("  ·  Made by Expectional.dev")
                         },
                         color = ZiroTextSecondary,
                         fontSize = 12.sp,

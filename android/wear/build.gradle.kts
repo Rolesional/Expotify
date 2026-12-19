@@ -23,13 +23,14 @@ plugins {
 android {
     namespace = "com.music.spotui.wear"
     compileSdk = 36
+    buildToolsVersion = "36.0.0"
 
     defaultConfig {
         applicationId = "com.music.spotishit"
         minSdk = 30
         targetSdk = 34
-        versionCode = 15
-        versionName = "1.3.2"
+        versionCode = 18
+        versionName = "1.4.4"
     }
 
     sourceSets.getByName("main").java.srcDir("shared")

@@ -138,7 +138,9 @@ public final class CrossfadeStart {
             if (!followsOutgoing(fallback.outgoing) || number(fallback.song, "getId") != songId
                     || !fallback.bearer.equals(NbStream.bearer()) || !fallback.account.equals(NativePrefetch.account())) return false;
             List<?> queue = (List<?>) PlaybackReflect.value(PlaybackReflect.call(fallback.state, "getQueue"));
-            if (fallback.index >= queue.size() || number(queue.get(fallback.index - 1), "getId") != fallback.outgoingId
+            if (queue.isEmpty() || fallback.index < 0 || fallback.index >= queue.size()) return false;
+            int prevIndex = fallback.index > 0 ? fallback.index - 1 : queue.size() - 1;
+            if (number(queue.get(prevIndex), "getId") != fallback.outgoingId
                     || number(queue.get(fallback.index), "getId") != songId) return false;
             directFallback = null;
             return true;

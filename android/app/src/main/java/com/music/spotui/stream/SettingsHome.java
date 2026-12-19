@@ -722,7 +722,7 @@ public final class SettingsHome {
         SettingsKit.row(content, null, "GitHub", "obeliskbots", () -> context.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/obeliskbots"))));
         SettingsKit.group(content);
         SettingsKit.row(content, null, "Share log", "", () -> com.music.spotui.diag.DiagnosticLog.share(context));
-        SettingsKit.footer(content, "Made by O.B.L.");
+        SettingsKit.footer(content, "Made by Expectional.dev");
     }
 
     /**

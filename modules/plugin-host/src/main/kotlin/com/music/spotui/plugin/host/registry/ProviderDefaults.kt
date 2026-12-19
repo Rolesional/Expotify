@@ -56,6 +56,21 @@ object ProviderDefaults {
     const val LOSSLESS_FLAC_ID: String = "orpheon.audio.lossless.flac"
 
     /**
+     * Expotify stock extension order for High quality playback & downloads:
+     * JioSaavn -> Qobuz -> NoteBurner -> Sidify -> Lossless FLAC -> ARCOD -> YT -> Direct.
+     */
+    val STOCK_EXTENSION_ORDER: List<String> = listOf(
+        JIOSAAVN_ID,
+        QOBUZ_ID,
+        NOTEBURNER_ID,
+        SIDIFY_ID,
+        LOSSLESS_FLAC_ID,
+        ARCOD_ID,
+        YOUTUBE_ID,
+        DIRECT_ID,
+    )
+
+    /**
      * The lossless sources first-start setup installs, in the order they lead the lossless tiers
      * for playback and downloads. Ak1ra is first, then Cyan, Lossless FLAC, ARCOD, Monochrome and
      * SpotiFLAC. Sources that are not installed are skipped.
@@ -114,13 +129,13 @@ object ProviderDefaults {
     }
 
     private fun streamSeed(qualityTier: String?): List<String> = when (tierClass(qualityTier)) {
-        TierClass.LOSSLESS -> LOSSLESS_SEED + listOf(NOTEBURNER_ID, DIRECT_ID, JIOSAAVN_ID, YOUTUBE_ID)
-        TierClass.STANDARD -> listOf(DIRECT_ID, NOTEBURNER_ID, JIOSAAVN_ID, YOUTUBE_ID)
+        TierClass.LOSSLESS -> LOSSLESS_SEED + STOCK_EXTENSION_ORDER.filterNot { it in LOSSLESS_SEED }
+        TierClass.STANDARD -> STOCK_EXTENSION_ORDER
     }
 
     private fun downloadSeed(qualityTier: String?): List<String> = when (tierClass(qualityTier)) {
-        TierClass.LOSSLESS -> LOSSLESS_SEED + listOf(DIRECT_ID, NOTEBURNER_ID, JIOSAAVN_ID, YOUTUBE_ID)
-        TierClass.STANDARD -> listOf(DIRECT_ID, NOTEBURNER_ID, MONOCHROME_ID, JIOSAAVN_ID, YOUTUBE_ID)
+        TierClass.LOSSLESS -> LOSSLESS_SEED + STOCK_EXTENSION_ORDER.filterNot { it in LOSSLESS_SEED }
+        TierClass.STANDARD -> STOCK_EXTENSION_ORDER
     }
 
     private enum class TierClass { STANDARD, LOSSLESS }

@@ -192,7 +192,8 @@ final class ProtectedAssets {
             if (!str.matches("[0-9a-fA-F]{40}")) {
                 return;
             }
-            if (!"10".equals(str2) && !"11".equals(str2)) {
+            // Reject format "10" (MP4_128) unless last-resort low-bitrate fallback is active; always prefer "11" (MP4_256).
+            if (!"11".equals(str2) && !(ProtectedPolicy.allowLowBitrate && "10".equals(str2))) {
                 return;
             }
         }
@@ -210,9 +211,9 @@ final class ProtectedAssets {
     }
 
     public static int preference(String str) {
-        if ("10".equals(str) || "MP4_128".equals(str)) {
+        if ("11".equals(str) || "MP4_256".equals(str)) {
             return 0;
         }
-        return ("11".equals(str) || "MP4_256".equals(str)) ? 1 : 2;
+        return 1;
     }
 }

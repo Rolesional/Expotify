@@ -282,6 +282,13 @@ class PluginDispatcher(
      * the spacing of background requests ([backgroundSpacingMs]), like a tap.
      */
     @OptIn(ExperimentalCoroutinesApi::class)
+    /**
+     * When false (default), lossy streams below 256 kbps are rejected so every provider gets a
+     * chance to supply >= 256 kbps / 320 kbps / FLAC. Only set true on a last-resort fallback pass.
+     */
+    @Volatile
+    var allowLowBitrateFallback: Boolean = false
+
     suspend fun resolvePlayback(
         track: TrackDescriptor,
         interactiveTap: Boolean = true,
@@ -2715,6 +2722,23 @@ class PluginDispatcher(
                                 PluginHostError.InvalidStreamResult(
                                     candidate.id,
                                     "Stream URL blocked by site policy: ${decision.reason}",
+                                ),
+                            )
+                        }
+                    }
+                    // Reject lossy streams below 256 kbps unless last-resort fallback is active.
+                    val audio = stream.audio
+                    if (!allowLowBitrateFallback && audio != null) {
+                        val mime = audio.mimeType.orEmpty().lowercase()
+                        val isLossless = mime.contains("flac") || mime.contains("alac") ||
+                            mime.contains("wav") || mime.contains("pcm") || mime.contains("aiff")
+                        if (!isLossless && audio.bitrateKbps in 1 until 256) {
+                            runCatching { stream.streamFd?.close() }
+                            runCatching { stream.introPrefixFd?.close() }
+                            return@execute PluginHostResult.Failure(
+                                PluginHostError.InvalidStreamResult(
+                                    candidate.id,
+                                    "Rejected low-bitrate stream (${audio.bitrateKbps} kbps < 256 kbps)",
                                 ),
                             )
                         }

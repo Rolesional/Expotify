@@ -445,10 +445,20 @@ object SpeakerCast {
             PlaybackTransitionGuard.skipUnavailable(),
             setOf(state.songId.value),
             wrap = state.repeatList,
-        ) ?: run {
+        ) ?: if (state.repeatList) {
+            PlaybackTransitionGuard.adjacent(
+                state.queue.value,
+                state.songId.value,
+                state.songIndex.value,
+                true,
+                PlaybackTransitionGuard.skipUnavailable(),
+                emptySet(),
+                wrap = true,
+            )
+        } else {
             com.music.spotui.play.ListEnd.reachedEnd(state, app, automatic = true)
             return
-        }
+        } ?: return
         val next = selection.song
         state.updateSongState(next.coverUri, next.title, next.singer, true, next.id, selection.index, next.album)
         SongPlayer.playSong(next.url, app)

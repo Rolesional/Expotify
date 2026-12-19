@@ -2,7 +2,9 @@
 
 <img src="docs/assets/logo.png" width="128" alt="Spotishit logo">
 
-# Spotishit
+# Expotify
+
+> **Fork of [obeliskbots/spotishit](https://github.com/obeliskbots/spotishit)** — customized and maintained by **Expectional.dev** under AGPL-3.0.
 
 **An open music player framework for Android phones and Android TV.**
 
@@ -29,6 +31,19 @@ word-synced lyrics and a sandboxed extension host, all in one open-source app.
 </div>
 
 ---
+
+## Expotify Fork Changes
+
+This repository is a fork of **[obeliskbots/spotishit](https://github.com/obeliskbots/spotishit)** with the following changes:
+
+- **Playlist Loop fix:** Autoplay recommendations can no longer leak into a looped playlist (`TrackRepeat.LIST`), and loop wrap-around at the end of a playlist cleanly returns to the first track.
+- **Spotify-style Previous button:** Pressing Previous at `>= 3s` restarts the current track; at `< 3s` it goes to the previous track and never wraps backwards past the first song.
+- **Audio quality guard:** Strictly prefers `>= 256 kbps` / `320 kbps` / `FLAC` across all providers, with `< 256 kbps` allowed only as a last-resort fallback when no higher-quality source exists anywhere.
+- **Stock High-quality extension order & auto-install:** Automatically installs missing stock extensions from the catalog and orders them as `JioSaavn → Qobuz → NoteBurner → Sidify → Lossless FLAC → ARCOD → YT → Direct`.
+- **2-track background pre-cache:** Gently pre-caches the next 2 tracks in the queue while listening.
+- **Canvas Now Playing bar:** Smoothly slides the controls bar down when a Canvas video is playing, with tap-to-hide fullscreen Canvas mode.
+- **Auto-updates disabled:** Built-in upstream app update checks and Home update banners are disabled.
+- **Branding:** Renamed to **Expotify** (`Expectional.dev`).
 
 ## Overview
 

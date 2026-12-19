@@ -2507,31 +2507,53 @@ object SongPlayer {
         pinnedId?.let { com.music.spotui.extensions.ExtensionAttention.used(it) }
         pluginResolveJob = scope.launch(Dispatchers.Main) {
             val result = try {
-                val resolved = host.dispatcher.resolvePlayback(
-                    track = track,
-                    interactiveTap = true,
-                    pinnedProviderId = pinnedId,
-                    excludedProviderIds = if (skipNoteBurner) excluded + ProviderDefaults.NOTEBURNER_ID else excluded,
-                    enrichIdentity = false,
-                    isCurrent = { isCurrentPlaybackRequest(query, token) && !ProtectedSpotify.owns() },
-                    cachedStream = { providerId, descriptor ->
-                        recentPluginStream(appContext, query, providerId, descriptor.preferredQuality)
-                    },
-                    claimBuiltIn = { provider, descriptor ->
-                        if (provider is DirectProvider) {
-                            if (allowParkedDirect && PlaybackStart.hasParkedDirectSession(query) &&
-                                (tryPlayDirectSavedCache(appContext, query, song, token) ||
-                                    PlaybackStart.tryResumeParkedDirectSession(appContext, query, song, token))
-                            ) {
-                                PluginHostResult.Success(com.music.spotui.plugin.host.registry.PlaybackClaim(ProviderDefaults.DIRECT_ID))
-                            } else {
-                                provider.claimPlayback(appContext, query, song, token)
-                            }
-                        } else {
-                            provider.claimPlayback(descriptor)
-                        }
-                    },
-                )
+                suspend fun attemptResolve(lowBitrateFallback: Boolean): PluginHostResult<ResolvedPlayback> {
+                    host.dispatcher.allowLowBitrateFallback = lowBitrateFallback
+                    com.music.spotui.stream.ProtectedPolicy.allowLowBitrate = lowBitrateFallback
+                    YTPlayerUtils.allowLowBitrate = lowBitrateFallback
+                    return try {
+                        host.dispatcher.resolvePlayback(
+                            track = track,
+                            interactiveTap = true,
+                            pinnedProviderId = pinnedId,
+                            excludedProviderIds = if (skipNoteBurner) excluded + ProviderDefaults.NOTEBURNER_ID else excluded,
+                            enrichIdentity = false,
+                            isCurrent = { isCurrentPlaybackRequest(query, token) && !ProtectedSpotify.owns() },
+                            cachedStream = { providerId, descriptor ->
+                                recentPluginStream(appContext, query, providerId, descriptor.preferredQuality)
+                            },
+                            claimBuiltIn = { provider, descriptor ->
+                                if (provider is DirectProvider) {
+                                    if (allowParkedDirect && PlaybackStart.hasParkedDirectSession(query) &&
+                                        (tryPlayDirectSavedCache(appContext, query, song, token) ||
+                                            PlaybackStart.tryResumeParkedDirectSession(appContext, query, song, token))
+                                    ) {
+                                        PluginHostResult.Success(com.music.spotui.plugin.host.registry.PlaybackClaim(ProviderDefaults.DIRECT_ID))
+                                    } else {
+                                        provider.claimPlayback(appContext, query, song, token)
+                                    }
+                                } else {
+                                    provider.claimPlayback(descriptor)
+                                }
+                            },
+                        )
+                    } finally {
+                        host.dispatcher.allowLowBitrateFallback = false
+                        com.music.spotui.stream.ProtectedPolicy.allowLowBitrate = false
+                        YTPlayerUtils.allowLowBitrate = false
+                    }
+                }
+
+                // Pass 1: strictly require >= 256 kbps / 320 kbps / FLAC across every provider.
+                var resolved = attemptResolve(lowBitrateFallback = false)
+                // Pass 2 (last-resort exception): only if NO provider could supply >= 256 kbps anywhere.
+                if (resolved is PluginHostResult.Failure &&
+                    isCurrentPlaybackRequest(query, token) &&
+                    !ProtectedSpotify.owns()
+                ) {
+                    Log.i(TAG, "no >=256 kbps/FLAC source found for '${song.title}'; retrying with low-bitrate fallback")
+                    resolved = attemptResolve(lowBitrateFallback = true)
+                }
                 if (resolved is PluginHostResult.Success && !resolved.value.claimed &&
                     isCurrentPlaybackRequest(query, token)
                 ) {
@@ -4551,7 +4573,7 @@ object SongPlayer {
         val notification = NotificationCompat.Builder(appContext, PLAYBACK_ERROR_CHANNEL)
             .setSmallIcon(android.R.drawable.stat_sys_warning)
             .setContentTitle(Lang.view("Couldn't play this track"))
-            .setContentText(title.ifBlank { "Spotishit" })
+            .setContentText(title.ifBlank { "Expotify" })
             .setAutoCancel(true)
             .setSilent(true)
             .build()

@@ -69,6 +69,35 @@ object ListEnd {
     /** The running wait for appended recommendations and the list choice it was started for. */
     private var radioContinue: Pair<Long, Job>? = null
 
+    /** Track IDs appended by Autoplay for [appendedChoice], so enabling Repeat List can strip them. */
+    private var appendedChoice = -1L
+    private var appendedIds: Set<Int> = emptySet()
+
+    /**
+     * Cancels any in-flight Autoplay recommendation work and strips Autoplay-appended tracks from
+     * the tail of [state]'s queue (as long as playback is still on an original playlist track).
+     * Called when the listener turns on Repeat List so the playlist loops cleanly.
+     */
+    @JvmStatic
+    fun onRepeatListEnabled(state: CurrentSongState) {
+        radioFetch?.second?.cancel()
+        radioFetch = null
+        radioContinue?.second?.cancel()
+        radioContinue = null
+        val choice = state.latestUserChoice()
+        if (appendedChoice != choice || appendedIds.isEmpty()) return
+        val queue = state.queue.value
+        val currentId = state.songId.value
+        if (currentId in appendedIds) return
+        val trimmed = queue.filterNot { it.id in appendedIds }
+        appendedIds = emptySet()
+        appendedChoice = -1L
+        if (trimmed.size != queue.size && trimmed.isNotEmpty()) {
+            state.updateQueue(trimmed)
+            Log.i(TAG, "repeat list enabled; removed ${queue.size - trimmed.size} autoplay songs")
+        }
+    }
+
     /** Whether the Autoplay switch is on. */
     @JvmStatic
     fun autoplay(context: Context): Boolean =
@@ -147,6 +176,7 @@ object ListEnd {
      */
     @JvmStatic
     fun reachedEnd(state: CurrentSongState, context: Context, automatic: Boolean): Boolean {
+        if (state.repeatList) return false
         val queue = state.queue.value
         if (radioAvailable(context, state, queue)) {
             requestRadio(state, queue)
@@ -178,6 +208,7 @@ object ListEnd {
     }
 
     private fun requestRadio(state: CurrentSongState, queue: List<SongsModel>) {
+        if (state.repeatList) return
         val repo = repository ?: return
         // A list the listener starts meanwhile can hold the same songs; it is not extended.
         val choice = state.latestUserChoice()
@@ -190,6 +221,7 @@ object ListEnd {
             val recs = runCatching { withContext(Dispatchers.IO) { repo.provideRecommendations(seeds) } }
                 .onFailure { Log.w(TAG, "recommendations failed: ${it.javaClass.simpleName}") }
                 .getOrNull() ?: return@launch
+            if (state.repeatList) return@launch
             // The queue is changed only while it still holds the songs the recommendations were
             // asked for.
             val existing = state.queue.value
@@ -197,6 +229,11 @@ object ListEnd {
                 val existingIds = existing.mapTo(HashSet()) { it.id }
                 val fresh = recs.filter { it.id !in existingIds }
                 if (fresh.isNotEmpty()) {
+                    if (appendedChoice != choice) {
+                        appendedChoice = choice
+                        appendedIds = emptySet()
+                    }
+                    appendedIds = appendedIds + fresh.map { it.id }
                     state.updateQueue(existing + fresh)
                     Log.i(TAG, "autoplay appended ${fresh.size} recommended songs")
                 }
@@ -210,6 +247,7 @@ object ListEnd {
      * [stop] and a Next the listener pressed plays the first playable row of the list.
      */
     private fun continueIntoRadio(state: CurrentSongState, context: Context, queueSongs: List<SongsModel>, automatic: Boolean) {
+        if (state.repeatList) return
         val choice = state.latestUserChoice()
         radioContinue?.let { (owner, job) -> if (owner == choice && job.isActive) return }
         radioContinue?.second?.cancel()
@@ -219,6 +257,7 @@ object ListEnd {
         // Whether the queue still continues the list that ended and the listener chose nothing
         // else. The row is compared too, because a queue can hold the same song more than once.
         fun stillExpected(): Boolean {
+            if (state.repeatList) return false
             val q = state.queue.value
             return state.isLatestUserChoice(choice) &&
                 q.size >= expectedIds.size &&

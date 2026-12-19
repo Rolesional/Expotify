@@ -10,9 +10,9 @@
   sponsored by any music streaming service.
 -->
 <resources>
-    <string name="widget_compact_label">Spotishit player</string>
-    <string name="widget_library_label">Spotishit for you</string>
-    <string name="widget_cover_label">Spotishit cover</string>
+    <string name="widget_compact_label">Expotify player</string>
+    <string name="widget_library_label">Expotify for you</string>
+    <string name="widget_cover_label">Expotify cover</string>
     <string name="widget_compact_description">A player that fits any size. When nothing plays it offers your last song and places to jump back in.</string>
     <string name="widget_library_description">Your music at a glance: the player, the DJ, places to jump back in and picks for this time of day.</string>
     <string name="widget_cover_description">The artwork fills the widget, with play, pause and skip over it.</string>
@@ -20,7 +20,7 @@
     <string name="widget_previous">Previous track</string>
     <string name="widget_play">Play or pause</string>
     <string name="widget_next">Next track</string>
-    <string name="widget_open_app">Open Spotishit</string>
+    <string name="widget_open_app">Open Expotify</string>
     <string name="widget_like">Like</string>
     <string name="widget_shuffle">Shuffle</string>
     <string name="widget_repeat">Repeat</string>

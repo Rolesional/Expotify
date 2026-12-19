@@ -20,6 +20,7 @@ version = "1.1.0"
 android {
     namespace = "com.music.spotui.plugin.host"
     compileSdk = 36
+    buildToolsVersion = "36.0.0"
 
     defaultConfig {
         minSdk = 29

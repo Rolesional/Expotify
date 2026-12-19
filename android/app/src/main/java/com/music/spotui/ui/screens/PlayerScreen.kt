@@ -38,11 +38,17 @@ import com.music.spotui.vibes.vibePress
 import com.music.spotui.vibes.vinylGrooves
 import com.music.spotui.vibes.vinylSpin
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 
 import android.content.Context
 import android.content.Intent
@@ -638,6 +644,32 @@ internal fun PlayerScreen(navController: NavController, canvas: CanvasPreload) {
     val canvasLost = canvasMissing && screenResumed
     val coverStandIn = canvasMissing && heldFrame == null
     val canvasShowing = renderCanvas && (canvasVisible || (showCanvas == true && !coverStandIn))
+    var canvasChromeHidden by remember(songId, canvasShowing) { mutableStateOf(false) }
+    val canvasChromeAlpha by animateFloatAsState(
+        targetValue = if (canvasShowing && canvasChromeHidden) 0f else 1f,
+        animationSpec = tween(260, easing = FastOutSlowInEasing),
+        label = "canvasChromeAlpha",
+    )
+    val canvasTopShift by animateDpAsState(
+        targetValue = if (canvasShowing && canvasChromeHidden) (-48).dp else 0.dp,
+        animationSpec = tween(280, easing = FastOutSlowInEasing),
+        label = "canvasTopShift",
+    )
+    val canvasBottomShift by animateDpAsState(
+        targetValue = if (canvasShowing && canvasChromeHidden) 160.dp else 0.dp,
+        animationSpec = tween(300, easing = FastOutSlowInEasing),
+        label = "canvasBottomShift",
+    )
+    val canvasControlsBottomPadding by animateDpAsState(
+        targetValue = if (canvasShowing) 4.dp else 50.dp,
+        animationSpec = tween(360, easing = FastOutSlowInEasing),
+        label = "canvasControlsBottomPadding",
+    )
+    val canvasControlsHeight by animateDpAsState(
+        targetValue = if (canvasShowing) 216.dp else 300.dp,
+        animationSpec = tween(360, easing = FastOutSlowInEasing),
+        label = "canvasControlsHeight",
+    )
     val captionTranscript = episodeExtras?.transcript?.takeIf {
         it.spoken.isNotEmpty() && com.music.spotui.podcast.PodcastExtras.showCaptions(context)
     }
@@ -714,13 +746,14 @@ internal fun PlayerScreen(navController: NavController, canvas: CanvasPreload) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
+                    .graphicsLayer { alpha = if (canvasChromeHidden) 0.15f else 1f }
                     .background(
                         Brush.verticalGradient(
                             colors = listOf(
-                                Color.Black.copy(alpha = 0.50f),
-                                Color.Black.copy(alpha = 0.10f),
-                                Color.Black.copy(alpha = 0.35f),
-                                Color.Black.copy(alpha = 0.80f),
+                                Color.Black.copy(alpha = 0.42f),
+                                Color.Black.copy(alpha = 0.05f),
+                                Color.Black.copy(alpha = 0.18f),
+                                Color.Black.copy(alpha = 0.78f),
                             )
                         )
                     )
@@ -782,6 +815,11 @@ internal fun PlayerScreen(navController: NavController, canvas: CanvasPreload) {
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = artworkModifier
+                    .pointerInput(canvasShowing) {
+                        if (canvasShowing) {
+                            detectTapGestures(onTap = { canvasChromeHidden = !canvasChromeHidden })
+                        }
+                    }
                     .let { if (vibe.art == Art.GLOW && showCover) it.artGlow(artMotion, dominentColor) else it },
             ) {
                 if (queueSongs.isEmpty()) {
@@ -869,14 +907,15 @@ internal fun PlayerScreen(navController: NavController, canvas: CanvasPreload) {
             }
             //Spacer(modifier = Modifier.padding(30.dp))
 
+            val useCompactControls = compactPlayer || canvasShowing
             Column(
-                verticalArrangement = if (compactPlayer) Arrangement.spacedBy(2.dp) else Arrangement.SpaceBetween,
+                verticalArrangement = if (useCompactControls) Arrangement.spacedBy(2.dp) else Arrangement.SpaceBetween,
                 modifier = if (compactPlayer) {
                     Modifier.padding(0.dp, 0.dp, 0.dp, 6.dp)
                 } else {
                     Modifier
-                        .height(300.dp)
-                        .padding(0.dp, 0.dp, 0.dp, 50.dp)
+                        .height(canvasControlsHeight)
+                        .padding(0.dp, 0.dp, 0.dp, canvasControlsBottomPadding)
                 }
             ){
                 // Reads each 300ms tick (songProgress recomposition) so it reflects
@@ -923,7 +962,7 @@ internal fun PlayerScreen(navController: NavController, canvas: CanvasPreload) {
                     chapters = episodeExtras?.chapters.orEmpty(),
                 )
 
-                if (!compactPlayer) Spacer(modifier = Modifier.padding(5.dp))
+                if (!useCompactControls) Spacer(modifier = Modifier.padding(5.dp))
                 PlayerFull(
                     songPlayingState,
                     spotifyPreparing && showPlaybackLoading,
@@ -932,10 +971,11 @@ internal fun PlayerScreen(navController: NavController, canvas: CanvasPreload) {
                     spotifyShuffleAvailable,
                     spotifyShuffleMode,
                     playerViewModel, context, isLiked, shuffle, repeat, queueSongs,
-                    compact = compactPlayer,
+                    compact = useCompactControls,
                     coverColor = dominentColor,
                     episode = spoken,
                     playbackStarting = rawPlaybackLoading,
+                    positionMs = position.longValue,
                 )
             }
 
@@ -993,17 +1033,36 @@ internal fun PlayerScreen(navController: NavController, canvas: CanvasPreload) {
                 .fillMaxWidth(),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            PlayerTopBar(
-                navController,
-                onMenuClick = { showMenu = true },
-                contextName = playerViewModel.currentSongAlbum.value,
-                compact = compactPlayer,
-                podcastShow = if (episodeId != null) episodeExtras?.show else null,
-                podcast = episodeId != null,
-                audiobook = audiobookRef,
-            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .graphicsLayer {
+                        alpha = canvasChromeAlpha
+                        translationY = canvasTopShift.toPx()
+                    }
+            ) {
+                PlayerTopBar(
+                    navController,
+                    onMenuClick = { showMenu = true },
+                    contextName = playerViewModel.currentSongAlbum.value,
+                    compact = compactPlayer,
+                    podcastShow = if (episodeId != null) episodeExtras?.show else null,
+                    podcast = episodeId != null,
+                    audiobook = audiobookRef,
+                )
+            }
             playerArtwork(Modifier.weight(1f).fillMaxWidth())
-            playerControls()
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .graphicsLayer {
+                        alpha = canvasChromeAlpha
+                        translationY = canvasBottomShift.toPx()
+                    },
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                playerControls()
+            }
         }
         }
         }
@@ -1559,6 +1618,7 @@ fun PlayerFull(
     coverColor: Color = Color.Gray,
     episode: Boolean = false,
     playbackStarting: Boolean = false,
+    positionMs: Long = 0L,
 ) {
     val composer = currentComposer
     val vibe = Vibes.current
@@ -1665,11 +1725,17 @@ fun PlayerFull(
                 }
             }
         }
+        val canGoPrevious = positionMs >= 3_000L ||
+            com.music.spotui.di.PlaybackTransitionGuard.hasPreviousPlayable(
+                queueSongs,
+                playerViewModel.currentSongId.value,
+                playerViewModel.currentSongIndex.value,
+            )
         if (episode) com.music.spotui.podcast.npv.EpisodeSkipButton(forward = false) else VibeControl(
             painter = painterResource(id = R.drawable.ic_player_back),
             contentDescription = "Previous",
             iconSize = 35.dp,
-            tint = Color.White,
+            tint = if (canGoPrevious) Color.White else Color.White.copy(alpha = 0.35f),
             direction = -1,
             cover = coverColor,
             onClick = {

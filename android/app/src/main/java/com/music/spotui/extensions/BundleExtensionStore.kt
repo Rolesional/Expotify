@@ -164,6 +164,10 @@ class BundleExtensionStore(
                 }
             }
             publishNow()
+            if (host != null && chartsEnabled) {
+                runCatching { ensureStockExtensions(host) }
+                    .onFailure { Log.w(TAG, "Stock extension setup failed: ${it.message}") }
+            }
         }
         if (host != null) {
             scope.launch {
@@ -252,6 +256,41 @@ class BundleExtensionStore(
                 },
             )
         }
+    }
+
+    /**
+     * Installs any missing Expotify stock extensions from the catalog once and applies the stock
+     * High-quality playback/download order:
+     * JioSaavn -> Qobuz -> NoteBurner -> Sidify -> Lossless FLAC -> ARCOD -> YT -> Direct.
+     */
+    private suspend fun ensureStockExtensions(host: PluginHost) {
+        if (prefs.getBoolean(KEY_STOCK_EXT_APPLIED, false)) return
+        if (currentCatalog == null) {
+            refreshCatalog(force = true)
+        }
+        val stockOrder = ProviderDefaults.STOCK_EXTENSION_ORDER
+        var allPresent = true
+        for (id in stockOrder) {
+            if (id == ProviderDefaults.DIRECT_ID) continue
+            val alreadyInstalled = if (id.startsWith(OrpheonRuntime.PROVIDER_PREFIX)) {
+                OrpheonRuntime.installedPackages().any { "${OrpheonRuntime.PROVIDER_PREFIX}${it.manifest.id}" == id }
+            } else {
+                host.bundleRepository.findInstalled(id) != null || host.catalog.findById(id) != null
+            }
+            if (!alreadyInstalled) {
+                val ok = runCatching { performInstallOrUpdate(id = id, isUpdate = false) }.getOrDefault(false)
+                if (!ok) allPresent = false
+            }
+        }
+        for (capability in listOf(ProviderCapability.STREAM, ProviderCapability.DOWNLOAD)) {
+            for (tier in listOf(PluginContract.Quality.HIGH, PluginContract.Quality.DATA_SAVER)) {
+                host.orderingStore.setProviderOrder(capability, stockOrder, tier)
+            }
+        }
+        if (allPresent) {
+            prefs.edit().putBoolean(KEY_STOCK_EXT_APPLIED, true).apply()
+        }
+        publishNow()
     }
 
     override suspend fun install(id: String) {
@@ -1771,6 +1810,7 @@ class BundleExtensionStore(
         private const val PUBLISH_INTERVAL_HIDDEN_MS = 5_000L
         private const val PREFS_NAME = "spotishit_extensions"
         private const val KEY_AUTO_UPDATE = "auto_update"
+        private const val KEY_STOCK_EXT_APPLIED = "expotify_stock_ext_v1"
         private const val KEY_DEVELOPER_MODE = "developer_mode"
         private const val KEY_ALLOW_HOST_ACCOUNTS = "allow_host_accounts"
         private const val KEY_INDEX_URL = "extensions_index_url"

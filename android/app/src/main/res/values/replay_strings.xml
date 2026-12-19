@@ -54,10 +54,10 @@
     <string name="rp_biggest_day_note">Your biggest day was %1$s with %2$s of listening.</string>
     <string name="rp_close_replay">Close Replay</string>
     <string name="rp_couldnt_draw_picture">Could not create the picture</string>
-    <string name="rp_counted_on_device_with_bitchord">Counted on this device with Spotishit</string>
+    <string name="rp_counted_on_device_with_bitchord">Counted on this device with Expotify</string>
     <string name="rp_your_listening_experience">Your listening experience</string>
     <string name="rp_member_since">Member since</string>
-    <string name="rp_default_replay_holder">Spotishit listener</string>
+    <string name="rp_default_replay_holder">Expotify listener</string>
     <string name="rp_different_albums">Different albums</string>
     <string name="rp_genres_pending">Genres will appear as your listening history grows</string>
     <string name="rp_hour_am">%1$d AM</string>
@@ -85,7 +85,7 @@
     <string name="rp_replay_artist_focus">One artist</string>
     <string name="rp_replay_artist_start">All month, </string>
     <string name="rp_replay_artist_start_week">This week, </string>
-    <string name="rp_replay_empty_description">Listen a little more and Spotishit will turn your history into a Replay.</string>
+    <string name="rp_replay_empty_description">Listen a little more and Expotify will turn your history into a Replay.</string>
     <string name="rp_replay_genre_end"> shaped your sound.</string>
     <string name="rp_replay_genre_focus">Your genres</string>
     <string name="rp_replay_genre_start">Together, </string>
@@ -137,7 +137,7 @@
     <string name="rp_replay_year_night_owl">Night Owl</string>
     <string name="rp_replay_year_night_owl_detail">So much of your listening happened after 10 pm.</string>
     <string name="rp_replay_year_opener_detail">Let’s look back at what you played.</string>
-    <string name="rp_replay_year_opener_end">in Spotishit</string>
+    <string name="rp_replay_year_opener_end">in Expotify</string>
     <string name="rp_replay_year_opener_start">Your</string>
     <string name="rp_replay_year_song_start">And your song of the year…</string>
     <string name="rp_replay_year_summary_artists">Top artists</string>
@@ -174,13 +174,13 @@
     <string name="rp_replay_summary_lifetime">lifetime</string>
     <string name="rp_replay_summary_end">in music.</string>
     <!-- Notes about where the numbers come from. -->
-    <string name="rp_replay_from_history">Includes listening from Spotishit\'s play history before Replay started counting.</string>
-    <string name="rp_replay_importing">Adding your earlier listening from Spotishit\'s play history…</string>
+    <string name="rp_replay_from_history">Includes listening from Expotify\'s play history before Replay started counting.</string>
+    <string name="rp_replay_importing">Adding your earlier listening from Expotify\'s play history…</string>
     <!-- The "On Spotify" section: Spotify's own ranking, shown apart from Spotishit's counts. -->
     <string name="rp_spotify_top_title">On Spotify</string>
-    <string name="rp_spotify_top_short">Spotify\'s ranking of your top artists and songs over about the last 4 weeks. These are Spotify\'s figures, not minutes or plays counted by Spotishit.</string>
-    <string name="rp_spotify_top_medium">Spotify\'s ranking of your top artists and songs over about the last 6 months. These are Spotify\'s figures, not minutes or plays counted by Spotishit.</string>
-    <string name="rp_spotify_top_long">Spotify\'s ranking of your top artists and songs over about the last year. These are Spotify\'s figures, not minutes or plays counted by Spotishit.</string>
+    <string name="rp_spotify_top_short">Spotify\'s ranking of your top artists and songs over about the last 4 weeks. These are Spotify\'s figures, not minutes or plays counted by Expotify.</string>
+    <string name="rp_spotify_top_medium">Spotify\'s ranking of your top artists and songs over about the last 6 months. These are Spotify\'s figures, not minutes or plays counted by Expotify.</string>
+    <string name="rp_spotify_top_long">Spotify\'s ranking of your top artists and songs over about the last year. These are Spotify\'s figures, not minutes or plays counted by Expotify.</string>
     <string name="rp_spotify_top_artists">Top artists on Spotify</string>
     <string name="rp_spotify_top_songs">Top songs on Spotify</string>
 </resources>

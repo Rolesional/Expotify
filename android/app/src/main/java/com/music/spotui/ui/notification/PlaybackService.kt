@@ -1796,7 +1796,13 @@ class PlaybackService : MediaLibraryService() {
 
         override fun hasNextMediaItem(): Boolean = true
 
-        override fun hasPreviousMediaItem(): Boolean = true
+        override fun hasPreviousMediaItem(): Boolean =
+            SongPlayer.getCurrentPosition() >= 3_000L ||
+                PlaybackTransitionGuard.hasPreviousPlayable(
+                    currentSongState.queue.value,
+                    currentSongState.songId.value,
+                    currentSongState.songIndex.value,
+                )
 
         /**
          * Seeks the current song to [positionMs]. While the session wraps the phone's own player,
@@ -1925,6 +1931,12 @@ class PlaybackService : MediaLibraryService() {
         spotifyShuffleSuccessorFallback = null
         pendingSpotifyShuffleEndSongId = null
         preparedWebTransitionKey = null
+        // Spotify behavior: pressing Previous when playback is >= 3 seconds into the song restarts it.
+        if (!forward && expectedCurrentSongId == null && SongPlayer.getCurrentPosition() >= 3_000L) {
+            SongPlayer.seekTo(0L)
+            return
+        }
+
         // A Next or Previous the listener asked for (no expected song: not an automatic advance)
         // counts as a choice at the request, whichever path below plays it.
         if (expectedCurrentSongId == null) currentSongState.noteUserSelection()
@@ -1966,21 +1978,27 @@ class PlaybackService : MediaLibraryService() {
             forward,
             PlaybackTransitionGuard.skipUnavailable(),
             excluded,
-            wrap = !forward || currentSongState.repeatList,
+            wrap = forward && currentSongState.repeatList,
         )
         if (selection == null && forward) {
-            if (ListEnd.reachedEnd(currentSongState, applicationContext, automatic)) return
+            if (!currentSongState.repeatList && ListEnd.reachedEnd(currentSongState, applicationContext, automatic)) return
             selection = PlaybackTransitionGuard.adjacent(
                 queue,
                 currentId,
                 currentSongState.songIndex.value,
                 true,
                 PlaybackTransitionGuard.skipUnavailable(),
-                excluded,
+                if (currentSongState.repeatList) emptySet() else excluded,
+                wrap = true,
             )
         }
         if (selection == null) {
-            if (automatic) currentSongState.updatePlayingState(false)
+            if (automatic) {
+                currentSongState.updatePlayingState(false)
+            } else if (!forward) {
+                // At the first track in the queue: restart from the beginning instead of wrapping backwards.
+                SongPlayer.seekTo(0L)
+            }
             return
         }
         val song = selection.song

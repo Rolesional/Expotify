@@ -738,6 +738,10 @@ object YTPlayerUtils {
         TailCheck(-1, false)
     }
 
+    /** Only enabled during the last-resort fallback pass when no >= 256 kbps / 320 kbps / FLAC source exists. */
+    @Volatile
+    var allowLowBitrate: Boolean = false
+
     private fun findFormat(
         playerResponse: PlayerResponse,
         audioQuality: AudioQuality,
@@ -745,11 +749,14 @@ object YTPlayerUtils {
     ): PlayerResponse.StreamingData.Format? {
         Timber.tag(logTag).d("Finding format with audioQuality: $audioQuality, network metered: ${connectivityManager.isActiveNetworkMetered}")
 
-        val format = playerResponse.streamingData?.adaptiveFormats
+        val audioFormats = playerResponse.streamingData?.adaptiveFormats
             ?.filter { it.isAudio && it.isOriginal }
-            ?.maxByOrNull {
+            .orEmpty()
+        val highBitrate = audioFormats.filter { it.bitrate >= 250_000 }
+        val candidates = if (highBitrate.isNotEmpty()) highBitrate else if (allowLowBitrate) audioFormats else emptyList()
+        val format = candidates.maxByOrNull {
                 it.bitrate * when (audioQuality) {
-                    AudioQuality.AUTO -> if (connectivityManager.isActiveNetworkMetered) -1 else 1
+                    AudioQuality.AUTO -> 1
                     AudioQuality.HIGH -> 1
                     AudioQuality.LOW -> -1
                 } + (if (it.mimeType.startsWith("audio/webm")) 10240 else 0) // prefer opus stream

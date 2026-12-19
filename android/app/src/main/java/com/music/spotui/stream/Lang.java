@@ -296,14 +296,23 @@ public final class Lang {
     }
     static boolean english() { return DEFAULT.equals(tag); }
 
+    private static String brand(String s) {
+        if (s == null) return null;
+        String out = s;
+        if (out.contains("Spotishit")) out = out.replace("Spotishit", "Expotify");
+        if (out.contains("O.B.L.")) out = out.replace("O.B.L.", "Expectional.dev");
+        if (out.contains("O.B.L")) out = out.replace("O.B.L", "Expectional.dev");
+        return out;
+    }
+
     public static String t(String s) {
         if (s == null || s.isEmpty()) return s;
         ensure();
-        if (table.isEmpty()) return s;
+        if (table.isEmpty()) return brand(s);
         String key = "\u0001" + s, cached;
         synchronized (CACHE) { cached = CACHE.get(key); }
         if (cached != null) return cached;
-        String out = translate(s, 0, true);
+        String out = brand(translate(s, 0, true));
         if (out == s && collect != null) miss(s);
         synchronized (CACHE) { CACHE.put(key, out); }
         return out;

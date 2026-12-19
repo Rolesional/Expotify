@@ -183,16 +183,23 @@ class PlayerViewModel @Inject constructor(
         val following = PlaybackTransitionGuard.adjacent(
             queueSongs, currentSongId.value, cur, true, skip, emptySet(), wrap = currentSongState.repeatList,
         )
-        if (following == null && ListEnd.reachedEnd(currentSongState, context, automatic = false)) return
+        if (following == null && !currentSongState.repeatList && ListEnd.reachedEnd(currentSongState, context, automatic = false)) return
         playGuarded(queueSongs, cur, forward = true, context = context)
     }
 
-    // Function to play the previous song in the album
+    // Function to play the previous song in the album (Spotify behavior: >= 3s restarts current song)
     fun playPreviousSong(queueSongs: List<SongsModel>, context: Context) {
         if (queueSongs.isEmpty()) return
+        if (SongPlayer.getCurrentPosition() >= 3_000L) {
+            SongPlayer.seekTo(0L)
+            return
+        }
         if (SpotifyWebPlayer.previousShuffled()) return
         PlaybackTransitionGuard.refresh(context)
-        playGuarded(queueSongs, currentPositionIn(queueSongs), forward = false, context = context)
+        if (!playGuarded(queueSongs, currentPositionIn(queueSongs), forward = false, context = context, wrap = false)) {
+            // At the first track in the queue: restart the current song instead of wrapping backwards.
+            SongPlayer.seekTo(0L)
+        }
     }
 
     /**
@@ -200,8 +207,22 @@ class PlayerViewModel @Inject constructor(
      * the same rule that automatic advance uses. Returns false, and changes nothing, when no row in
      * [queueSongs] can play, so the caller stops.
      */
-    private fun playGuarded(queueSongs: List<SongsModel>, fromIndex: Int, forward: Boolean, context: Context): Boolean {
-        val selection = PlaybackTransitionGuard.adjacent(queueSongs, currentSongId.value, fromIndex, forward) ?: return false
+    private fun playGuarded(
+        queueSongs: List<SongsModel>,
+        fromIndex: Int,
+        forward: Boolean,
+        context: Context,
+        wrap: Boolean = forward,
+    ): Boolean {
+        val selection = PlaybackTransitionGuard.adjacent(
+            queueSongs,
+            currentSongId.value,
+            fromIndex,
+            forward,
+            PlaybackTransitionGuard.skipUnavailable(),
+            emptySet(),
+            wrap = wrap,
+        ) ?: return false
         val song = selection.song
         updateSongState(song.coverUri, song.title, song.singer, true, song.id, selection.index, song.album)
         SongPlayer.markNextPlayOrigin("user")

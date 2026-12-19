@@ -82,35 +82,15 @@ public final class UpdateNotice {
     }
 
     public static void attach(Activity activity) {
-        try {
-            host = new WeakReference<>(activity);
-            Intent intent = activity.getIntent();
-            String override = intent == null ? null : intent.getStringExtra("spotishit_update_feed");
-            if (local(override)) {
-                feed = override;
-            }
-            show(activity, prefs(activity).getString("latest", ""));
-        } catch (Throwable ignored) {
-        }
+        // App updates disabled.
     }
 
     public static void started(Activity activity) {
-        try {
-            host = new WeakReference<>(activity);
-            SharedPreferences p = prefs(activity);
-            boolean due = !FEED.equals(feed) || System.currentTimeMillis() - p.getLong("checked", 0L) >= PERIOD;
-            if (due) {
-                check(activity);
-            } else {
-                schedule();
-            }
-            show(activity, p.getString("latest", ""));
-        } catch (Throwable ignored) {
-        }
+        // App updates disabled.
     }
 
     public static void stopped() {
-        handler().removeCallbacks(tick);
+        // App updates disabled.
     }
 
     /**

@@ -323,7 +323,7 @@ private fun WelcomeBody(compact: Boolean, onStart: () -> Unit) {
 /** "Spotishit" in large type; each letter drops in a little after the one before it. */
 @Composable
 private fun Wordmark(startDelayMs: Int) {
-    val letters = "Spotishit"
+    val letters = "Expotify"
     Row {
         letters.forEachIndexed { index, char ->
             val progress = remember { Animatable(0f) }

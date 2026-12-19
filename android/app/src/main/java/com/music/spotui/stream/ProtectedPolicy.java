@@ -11,7 +11,10 @@
 
 package com.music.spotui.stream;
 
-final class ProtectedPolicy {
+public final class ProtectedPolicy {
+    /** Only enabled during the last-resort fallback pass when no >= 256 kbps / 320 kbps / FLAC source exists. */
+    public static volatile boolean allowLowBitrate = false;
+
     static boolean current(String str, long j, String str2, long j2) {
         return str != null && str.equals(str2) && j == j2;
     }
@@ -28,7 +31,11 @@ final class ProtectedPolicy {
         if (str == null || !str.matches("[0-9a-fA-F]{40}") || str2 == null) {
             return false;
         }
-        return str2.startsWith("MP4_") || str2.startsWith("AAC_");
+        if (!str2.startsWith("MP4_") && !str2.startsWith("AAC_")) {
+            return false;
+        }
+        int bitrate = Drmare.formatBitrate(str2);
+        return allowLowBitrate || bitrate >= 256;
     }
 
     static boolean canStart(boolean z, boolean z2, long j, long j2) {

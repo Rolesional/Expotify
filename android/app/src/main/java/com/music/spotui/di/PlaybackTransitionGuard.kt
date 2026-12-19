@@ -288,13 +288,27 @@ object PlaybackTransitionGuard {
         val base = (if (current >= 0) current else fallbackIndex).coerceIn(0, queue.lastIndex)
         val size = queue.size
         for (step in 1..size) {
-            if (forward && !wrap && base + step >= size) return null
+            if (!wrap) {
+                if (forward && base + step >= size) return null
+                if (!forward && base - step < 0) return null
+            }
             val candidate = if (forward) (base + step) % size else ((base - step) % size + size) % size
             val song = queue[candidate]
             if (song.id !in excluded && playable(song, skip)) return Selection(candidate, song)
         }
         return null
     }
+
+    /**
+     * Returns true when there is a playable track before the current one in [queue] without
+     * wrapping past the beginning of the queue.
+     */
+    fun hasPreviousPlayable(
+        queue: List<SongsModel>,
+        currentSongId: Int,
+        fallbackIndex: Int,
+        skip: Boolean = switchOn,
+    ): Boolean = adjacent(queue, currentSongId, fallbackIndex, forward = false, skip = skip, excluded = emptySet(), wrap = false) != null
 
     /**
      * Returns the row that follows a request which failed to start: the next row that is not blank,
