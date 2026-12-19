@@ -31,7 +31,7 @@ import android.widget.TextView;
 public final class WhatsNew {
     static final String VERSION = "1.4.7";
     static final String SINCE = "2.0.1";
-    static final String SOURCE_URL = "https://github.com/obeliskbots";
+    static final String SOURCE_URL = "https://github.com/Rolesional/Expotify";
     private static final String PREFS = "spotishit_whats_new";
     private static final String SHOWN_VERSION = "shown_version";
     private static final int BG = 0xff182225, SURFACE = 0xff202b2f, RAISED = 0xff2b363a, TEXT = 0xffc8ecfa, TEXT2 = 0xff829aa5, HIGH = 0xffff5364;

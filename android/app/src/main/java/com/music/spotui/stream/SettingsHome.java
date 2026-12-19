@@ -718,8 +718,8 @@ public final class SettingsHome {
         page("About");
         String version = versionName();
         if (!version.isEmpty()) SettingsKit.row(content, null, "Version", version, false, () -> { });
-        SettingsKit.row(content, null, "Website", "obeliskbots.us", () -> context.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://obeliskbots.us/"))));
-        SettingsKit.row(content, null, "GitHub", "obeliskbots", () -> context.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/obeliskbots"))));
+        SettingsKit.row(content, null, "Website", "expectional.dev", () -> context.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://expectional.dev/"))));
+        SettingsKit.row(content, null, "GitHub", "Rolesional/Expotify", () -> context.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/Rolesional/Expotify"))));
         SettingsKit.group(content);
         SettingsKit.row(content, null, "Share log", "", () -> com.music.spotui.diag.DiagnosticLog.share(context));
         SettingsKit.footer(content, "Made by Expectional.dev");

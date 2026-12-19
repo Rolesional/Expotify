@@ -36,7 +36,7 @@ import kotlin.jvm.functions.Function3;
 
 /** Framework component for github nudge. */
 public final class GithubNudge {
-    static final String URL = "https://github.com/obeliskbots";
+    static final String URL = "https://github.com/Rolesional/Expotify";
     static final String PREFS = "spotishit_github_nudge";
     static final int MIN_OPENS = 15;
     static final int MAX_OPENS = 20;
