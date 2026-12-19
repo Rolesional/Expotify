@@ -457,11 +457,13 @@ class PluginDispatcher(
                 excludedProviderIds = excludedProviderIds,
                 includeCoolingDown = strictTap,
             )
-            // Data Saver: always prioritize 128 kbps sources (Direct & YouTube) first regardless of saved order.
+            // Data Saver: always prioritize 128 kbps sources (Direct & YouTube) first regardless of saved order,
+            // and exclude lossless-only providers so Data Saver never opens FLAC.
             val prioritized = if (tier == PluginContract.Quality.DATA_SAVER && !isPinned) {
                 val fast128 = listOf(ProviderDefaults.DIRECT_ID, ProviderDefaults.YOUTUBE_ID)
-                val first = fast128.mapNotNull { id -> ordered.firstOrNull { it.id == id } }
-                first + ordered.filterNot { it.id in fast128 }
+                val nonLossless = ordered.filterNot { it.id in ProviderDefaults.KNOWN_LOSSLESS }
+                val first = fast128.mapNotNull { id -> nonLossless.firstOrNull { it.id == id } }
+                first + nonLossless.filterNot { it.id in fast128 }
             } else {
                 ordered
             }
@@ -495,8 +497,12 @@ class PluginDispatcher(
                 }
                 val step = pass.consider(index)
                 if (step is PassStep.Done) {
-                    discardHeldLowBitrate(enrichedTrack.spotishitTrackId)
-                    return step.result
+                    if (step.result is PluginHostResult.Success) {
+                        discardHeldLowBitrate(enrichedTrack.spotishitTrackId)
+                        return step.result
+                    }
+                    // Tier pass failed: break so we can fall back to the held <256 kbps stream below.
+                    break
                 }
             }
         }

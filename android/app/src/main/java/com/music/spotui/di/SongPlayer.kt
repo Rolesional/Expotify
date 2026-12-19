@@ -3337,8 +3337,12 @@ object SongPlayer {
     ): ResolvedPlayback? {
         if (!isSpotifyPlaybackCacheEnabled(context)) return null
         val host = PluginRoutes.host() ?: return null
-        val tiers = listOf(preferredTier, PluginContract.Quality.LOSSLESS, PluginContract.Quality.HIGH,
-            PluginContract.Quality.DATA_SAVER).distinct()
+        val tiers = if (preferredTier == PluginContract.Quality.DATA_SAVER) {
+            listOf(PluginContract.Quality.DATA_SAVER, PluginContract.Quality.HIGH)
+        } else {
+            listOf(preferredTier, PluginContract.Quality.LOSSLESS, PluginContract.Quality.HIGH,
+                PluginContract.Quality.DATA_SAVER).distinct()
+        }
         for (tier in tiers) {
             host.dispatcher.resolveCachedPlayback(
                 track = PluginRoutes.descriptor(song, tier, pinned = pinnedProviderId != null),

@@ -29,7 +29,7 @@ import android.widget.TextView;
 
 /** Shows the notes for this release once as a full-screen themed page. */
 public final class WhatsNew {
-    static final String VERSION = "1.4.7";
+    static final String VERSION = "1.4.8";
     static final String SINCE = "2.0.1";
     static final String SOURCE_URL = "https://github.com/Rolesional/Expotify";
     private static final String PREFS = "spotishit_whats_new";
@@ -143,10 +143,15 @@ public final class WhatsNew {
     }
 
     static boolean due(Context context) {
-        return !VERSION.equals(context.getSharedPreferences(PREFS, 0).getString(SHOWN_VERSION, null));
+        return false;
     }
 
     public static void show(Activity activity) {
+        // Startup release-notes popup disabled.
+    }
+
+    @SuppressWarnings("unused")
+    private static void showLegacy(Activity activity) {
         try {
             if (!due(activity)) return;
             activity.getWindow().getDecorView().postDelayed(() -> {

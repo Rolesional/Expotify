@@ -71,10 +71,16 @@ object ProviderDefaults {
     )
 
     /**
-     * Data Saver order: prioritizes 128 kbps sources (Direct & YouTube) first regardless of user order.
+     * Data Saver order: prioritizes 128 kbps compressed sources (Direct & YouTube) first and omits
+     * lossless-only FLAC providers so Data Saver never wastes data on FLAC.
      */
-    val DATA_SAVER_ORDER: List<String> =
-        listOf(DIRECT_ID, YOUTUBE_ID) + STOCK_EXTENSION_ORDER.filterNot { it == DIRECT_ID || it == YOUTUBE_ID }
+    val DATA_SAVER_ORDER: List<String> = listOf(
+        DIRECT_ID,
+        YOUTUBE_ID,
+        JIOSAAVN_ID,
+        NOTEBURNER_ID,
+        SIDIFY_ID,
+    )
 
     /**
      * The lossless sources first-start setup installs, in the order they lead the lossless tiers
