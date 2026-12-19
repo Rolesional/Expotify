@@ -42,7 +42,7 @@ This repository is a fork of **[obeliskbots/spotishit](https://github.com/obelis
 - **Stock High-quality extension order & auto-install:** Automatically installs missing stock extensions from the catalog and orders them as `JioSaavn → Qobuz → NoteBurner → Sidify → Lossless FLAC → ARCOD → YT → Direct`.
 - **2-track background pre-cache:** Gently pre-caches the next 2 tracks in the queue while listening.
 - **Canvas Now Playing bar:** Smoothly slides the controls bar down when a Canvas video is playing, with tap-to-hide fullscreen Canvas mode.
-- **Auto-updates disabled:** Built-in upstream app update checks and Home update banners are disabled.
+- **GitHub Releases update checker:** Automatically checks `Rolesional/Expotify` GitHub Releases for newer versions and offers direct per-ABI APK downloads on Home.
 - **Branding:** Renamed to **Expotify** (`Expectional.dev`).
 
 ## Overview

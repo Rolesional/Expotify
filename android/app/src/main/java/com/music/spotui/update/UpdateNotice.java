@@ -39,6 +39,7 @@ import java.lang.ref.WeakReference;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
@@ -52,13 +53,13 @@ import org.json.JSONObject;
  * build it opens the download page.
  */
 public final class UpdateNotice {
-    static final String FEED = "https://obeliskbots.us/spotishit/version.json";
-    static final String PAGE = "https://obeliskbots.us/spotishit";
+    static final String FEED = "https://api.github.com/repos/Rolesional/Expotify/releases/latest";
+    static final String PAGE = "https://github.com/Rolesional/Expotify/releases/latest";
     static final long PERIOD = 6L * 60L * 60L * 1000L;
     static final long REVEAL = 520L;
     static final long HIDE = 380L;
     static final long REVEAL_DELAY = 650L;
-    private static final String PREFS = "spotishit_update";
+    private static final String PREFS = "expotify_update";
     private static final String DISMISSED = "dismissed";
     private static final String DOWNLOAD = "download";
     private static final int SURFACE = 0xff202b2f, RAISED = 0xff2b363a, TEXT = 0xffc8ecfa, TEXT2 = 0xff829aa5, HIGH = 0xffff5364;
@@ -82,15 +83,35 @@ public final class UpdateNotice {
     }
 
     public static void attach(Activity activity) {
-        // App updates disabled.
+        try {
+            host = new WeakReference<>(activity);
+            Intent intent = activity.getIntent();
+            String override = intent == null ? null : intent.getStringExtra("spotishit_update_feed");
+            if (local(override)) {
+                feed = override;
+            }
+            show(activity, prefs(activity).getString("latest", ""));
+        } catch (Throwable ignored) {
+        }
     }
 
     public static void started(Activity activity) {
-        // App updates disabled.
+        try {
+            host = new WeakReference<>(activity);
+            SharedPreferences p = prefs(activity);
+            boolean due = !FEED.equals(feed) || System.currentTimeMillis() - p.getLong("checked", 0L) >= PERIOD;
+            if (due) {
+                check(activity);
+            } else {
+                schedule();
+            }
+            show(activity, p.getString("latest", ""));
+        } catch (Throwable ignored) {
+        }
     }
 
     public static void stopped() {
-        // App updates disabled.
+        handler().removeCallbacks(tick);
     }
 
     /**
@@ -235,6 +256,16 @@ public final class UpdateNotice {
         return trimmed.startsWith("https://") ? trimmed : null;
     }
 
+    private static String assetSuffixForBuild() {
+        switch (buildKey()) {
+            case "phone-arm64": return "mobile-arm64-v8a.apk";
+            case "phone-armv7": return "mobile-armeabi-v7a.apk";
+            case "tv-arm64": return "tv-arm64-v8a.apk";
+            case "tv-armv7": return "tv-armeabi-v7a.apk";
+            default: return ".apk";
+        }
+    }
+
     /** Returns the feed's version and the download link for this build (null when absent). */
     private static String[] fetch(String source) throws Exception {
         HttpURLConnection c = (HttpURLConnection) new URL(source).openConnection();
@@ -242,19 +273,45 @@ public final class UpdateNotice {
             c.setConnectTimeout(8000);
             c.setReadTimeout(8000);
             c.setUseCaches(false);
-            c.setRequestProperty("Accept", "application/json");
+            c.setRequestProperty("Accept", "application/vnd.github+json");
+            c.setRequestProperty("User-Agent", "Expotify");
             c.setRequestProperty("Cache-Control", "no-cache");
             if (c.getResponseCode() != 200) {
                 return null;
             }
             try (InputStream in = c.getInputStream()) {
-                JSONObject json = new JSONObject(new String(read(in, 16384), StandardCharsets.UTF_8));
-                String v = json.optString("version", "").trim();
+                JSONObject json = new JSONObject(new String(read(in, 131072), StandardCharsets.UTF_8));
+                String v = json.optString("tag_name", "").trim();
+                if (v.startsWith("v") || v.startsWith("V")) {
+                    v = v.substring(1).trim();
+                }
+                if (v.isEmpty()) {
+                    v = json.optString("version", "").trim();
+                }
                 if (!valid(v)) {
                     return null;
                 }
-                JSONObject downloads = json.optJSONObject("downloads");
-                String link = downloads == null ? null : safeDownload(downloads.optString(buildKey(), null));
+                String link = null;
+                JSONArray assets = json.optJSONArray("assets");
+                if (assets != null) {
+                    String wantSuffix = assetSuffixForBuild();
+                    for (int i = 0; i < assets.length(); i++) {
+                        JSONObject asset = assets.optJSONObject(i);
+                        if (asset == null) continue;
+                        String name = asset.optString("name", "");
+                        if (name.endsWith(wantSuffix)) {
+                            link = safeDownload(asset.optString("browser_download_url", null));
+                            if (link != null) break;
+                        }
+                    }
+                }
+                if (link == null) {
+                    JSONObject downloads = json.optJSONObject("downloads");
+                    link = downloads == null ? null : safeDownload(downloads.optString(buildKey(), null));
+                }
+                if (link == null) {
+                    link = safeDownload(json.optString("html_url", null));
+                }
                 return new String[] {v, link};
             }
         } finally {

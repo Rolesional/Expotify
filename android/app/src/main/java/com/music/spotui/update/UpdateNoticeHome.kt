@@ -22,5 +22,8 @@ import androidx.compose.ui.viewinterop.AndroidView
  */
 @Composable
 fun UpdateNoticeCard() {
-    // App updates disabled.
+    AndroidView(
+        factory = { context -> UpdateNotice.card(context) },
+        modifier = Modifier.fillMaxWidth(),
+    )
 }

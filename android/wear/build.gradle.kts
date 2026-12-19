@@ -29,8 +29,8 @@ android {
         applicationId = "com.music.spotishit"
         minSdk = 30
         targetSdk = 34
-        versionCode = 19
-        versionName = "1.4.5"
+        versionCode = 20
+        versionName = "1.4.6"
     }
 
     sourceSets.getByName("main").java.srcDir("shared")

@@ -29,7 +29,7 @@ import android.widget.TextView;
 
 /** Shows the notes for this release once as a full-screen themed page. */
 public final class WhatsNew {
-    static final String VERSION = "2.1.0";
+    static final String VERSION = "1.4.6";
     static final String SINCE = "2.0.1";
     static final String SOURCE_URL = "https://github.com/obeliskbots";
     private static final String PREFS = "spotishit_whats_new";
